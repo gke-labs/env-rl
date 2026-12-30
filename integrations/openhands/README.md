@@ -230,6 +230,8 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 | `api_key` | none | the agent-server's session key | `api_key` |
 | `create_timeout` | `600` | seconds for the create (a new image pulls and snapshots) | `sandbox_ready_timeout` |
 | `health_check_timeout` | `600` | seconds for `/health`; the first use of a task image on a cluster bakes its golden snapshot and pulls the image (minutes for a large image), later uses take seconds | `health_check_timeout` |
+| `attach_health_timeout` | none | optional override `/health` wait budget in seconds when attaching to an existing `env_id` (`OH-46`); strict mode drops the 1 s floor, rejects late 200s past the deadline, and omits the post-deadline 5 s state read (`resume()` still uses `health_check_timeout` with the final state read) | none |
+| `probe_on_persistent_5xx` | `False` | opt-in strict mode: probe `ProbeEnvironment` on the second consecutive HTTP `500`/`502`/`503`/`504` response (including non-empty JSON 500s) to classify crashed, deleting, deleted, unreachable, replaced, or restarted sandboxes (`OH-48`); does not read the task rootfs | none |
 | `delete_on_exit` | created: yes, attached: no | delete in `cleanup()` | always deletes the claim |
 
 - `pause()` suspends the environment; its filesystem stays in Substrate's snapshot.
@@ -321,11 +323,13 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   (`PermissionError`: a missing or wrong `api_token`, or a refused origin), 400 (`ValueError`: the
   proxy refused the port or the id), and 404 when the environment no longer exists. While it
   retries, it also reads the environment's state over gRPC, at most once every 5 s (plus once more
-  before timing out), and stops on CRASHED (`SandboxStartError` with `reason == "crashed"`),
-  DELETING (`SandboxUnavailableError`), or a deleted environment (`SandboxUnavailableError`). A
-  refused or reset connection during the health wait is retried and ends as `RuntimeError` if the
-  deadline passes (unlike on `workspace.client`, where it raises `SandboxUnavailableError`
-  immediately).
+  before timing out on cold creates, unset `attach_health_timeout`, and `resume()`; omitted on
+  strict `attach_health_timeout` attaches), and stops on CRASHED (`SandboxStartError` with
+  `reason == "crashed"`), DELETING (`SandboxUnavailableError`), or a deleted environment
+  (`SandboxUnavailableError`). A refused or reset connection during the health wait is retried and
+  ends as `HealthTimeoutError` (subclass of both `SandboxStartError` and `RuntimeError`, chained
+  `from TimeoutError(...)` with `reason=None`, `OH-47`) if the deadline passes (unlike on
+  `workspace.client`, where it raises `SandboxUnavailableError` immediately).
   The Substrate router holds each request while the environment wakes, up to about 10 s; a longer
   wake gets 503 with `Retry-After` and `X-Env-State` from the port proxy, and the wait retries it.
   Thus, after `pause()`, call `resume()` before other requests. A direct call while the wake takes longer than about 10 s, usually only the first wake
@@ -351,6 +355,16 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   For fleet callers, `alive` does not mark a `SandboxHandle` for deletion on recycle. Call
   `handle.is_alive()` or `handle.is_alive_async()` to mark an unhealthy handle so
   `fleet.recycle(handle)` deletes it instead of pooling it.
+- `assert_alive(timeout=ALIVE_PROBE_TIMEOUT, require_identity=True)` (and its pre-grading alias
+  `ensure_alive_for_grading(timeout=ALIVE_PROBE_TIMEOUT)`, `OH-49`) runs `Client.probe` and
+  `GET /health` under one shared monotonic `timeout` budget and raises typed `InfrastructureError`
+  on failure. It fails closed on `UNIMPLEMENTED`, rejects non-`RUNNING` states with
+  `SandboxUnavailableError` (call `resume()` first for suspended/paused sandboxes), requires
+  `GuestProbe.REACHABLE`, and enforces recorded startup `(uid, guest_boot_id)` identity when
+  `require_identity=True` (raising `SandboxUnavailableError` on missing identity and
+  `SandboxLostError` on mismatch). Neither `ProbeEnvironment` nor `/health` reads the task rootfs,
+  so callers must still check patch-extraction exit status and errors for live-guest rootfs `EIO`.
+  Like `alive`, `assert_alive()` does not mark a `SandboxHandle` for deletion on recycle.
 - Requests through `workspace.client` classify a lost sandbox with zero retries. A crashed
   environment (`410`, `X-Env-State: CRASHED`, or control-plane state `CRASHED`) raises
   `SandboxStartError` (`reason == "crashed"`, `retryable=True`). A deleting or deleted environment
@@ -383,7 +397,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `RemoteConversation.run()` surfaces them as `ConversationRunError.__cause__`, and other
   `RemoteConversation` calls raise them directly. Live agent-server read timeouts
   (`httpx.TimeoutException`), fatal TLS errors, client protocol errors (`httpx.LocalProtocolError`,
-  `httpx.UnsupportedProtocol`), and agent-server JSON errors pass through unchanged. In-guest
+  `httpx.UnsupportedProtocol`), and agent-server JSON errors pass through unchanged (unless
+  `probe_on_persistent_5xx=True` triggers a `ProbeEnvironment` check on the second consecutive
+  `500`/`502`/`503`/`504`, `OH-48`). In-guest
   command failures and timeouts stay `CommandResult` values. Cleanup calls (`release_runtime()` and
   `RemoteConversation.close()`) ignore lost-sandbox errors so they never mask the original error.
 - A 401 or 403 from the port proxy in the session-key check names `api_token`, not the session key,
@@ -465,9 +481,11 @@ results = fleet.run(rollout)
   including `""` opt-out) default from the handle (its data plane, its backend's atespace, and the
   fleet's `auth_token` or `auth_token_file`). Passing either `api_token` or `api_token_file` in
   `kw` overrides both handle-derived auth defaults cleanly without a conflict; `api_key`,
-  `proxy_url`, and the timeouts also pass through. Checking `workspace.alive` does not mark
-  `handle` for deletion on recycle. Call `handle.is_alive()` (or `handle.is_alive_async()`) when
-  using `fleet.recycle(handle)`.
+  `proxy_url`, and the timeouts also pass through. Because `make_handle_workspace` and
+  `make_fleet_workspace` attach via `env_id`, `attach_health_timeout` applies to every acquired
+  sandbox (including a freshly created, unwoken one). Checking `workspace.alive` or
+  `workspace.assert_alive()` does not mark `handle` for deletion on recycle. Call
+  `handle.is_alive()` (or `handle.is_alive_async()`) when using `fleet.recycle(handle)`.
 - `make_fleet_workspace(fleet, task, **kw)`: acquires on construction and calls
   `fleet.release(handle)` from `cleanup()`, so `with make_fleet_workspace(...) as ws:` owns one
   episode; a failed start (health, session key) releases the handle before the error is raised.

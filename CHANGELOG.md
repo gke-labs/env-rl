@@ -7,6 +7,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/openhands`: added `AteEnvWorkspace.attach_health_timeout` (strict bounded `/health`
+  wait on attach), `HealthTimeoutError(SandboxStartError, RuntimeError)` (chained from
+  `TimeoutError` with `pickle`/`copy` preservation), opt-in `probe_on_persistent_5xx` on
+  `_LostSandboxTransport`, and `assert_alive()` / `ensure_alive_for_grading()` for pre-grading
+  liveness and identity checks (`OH-46` to `OH-49`, #411).
 - `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
   `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
   through `BackendDriver`, track `shared=False` snapshots for teardown, and merge

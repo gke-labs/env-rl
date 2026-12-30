@@ -12,45 +12,54 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for bounded attach health timeout, persistent 5xx probing, and grading liveness (OH-46..OH-49)."""
+"""Unit tests for bounded attach health timeout, persistent 5xx probing, and pre-grading liveness (OH-46..OH-49)."""
 
 from __future__ import annotations
 
+import copy
+import pickle
+import ssl
+import time as _stdlib_time
+from types import SimpleNamespace
+
 import grpc
+import httpx
 import pytest
 from ate_env_rl import (
     EnvironmentStatus,
     GuestProbe,
     InfrastructureError,
+    RpcError,
     SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
 )
+from ate_env_rl.faults import classify_fault, format_fault_detail
+from pydantic import ValidationError
 
-from ate_env_openhands import (
-    START_FAILURE_HEALTH_TIMEOUT,
-    AteEnvWorkspace,
-    HealthTimeoutError,
-)
+import ate_env_openhands.workspace as ws_mod
+from ate_env_openhands import AteEnvWorkspace, HealthTimeoutError
 
 from .conftest import SESSION_KEY
 from .fakes import FakeAteEnv, serve
 from .test_workspace import make
 
 
-def test_oh46_attach_health_timeout_bounds_existing_env_only(stack, tmp_path, monkeypatch):
+def test_oh46_attach_health_timeout_bounds_existing_env_only(
+    stack, tmp_path, monkeypatch
+):
     """OH-46: attach_health_timeout bounds _wait_for_health only when attaching to env_id."""
     api_url, state = stack
-    seen_timeouts: list[float] = []
+    seen_calls: list[tuple[float, bool]] = []
     real_wait = AteEnvWorkspace._wait_for_health
 
-    def _recording_wait(self, *, timeout: float) -> None:
-        seen_timeouts.append(timeout)
-        real_wait(self, timeout=timeout)
+    def _recording_wait(self, *, timeout: float, strict: bool = False) -> None:
+        seen_calls.append((timeout, strict))
+        real_wait(self, timeout=timeout, strict=strict)
 
     monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", _recording_wait)
 
-    # Create path ignores attach_health_timeout and uses health_check_timeout.
+    # Create path ignores attach_health_timeout and uses health_check_timeout with strict=False.
     with make(
         api_url,
         state,
@@ -58,8 +67,23 @@ def test_oh46_attach_health_timeout_bounds_existing_env_only(stack, tmp_path, mo
         health_check_timeout=120.0,
         attach_health_timeout=12.0,
     ) as created:
-        assert seen_timeouts == [120.0]
-        # Attach path uses attach_health_timeout when provided.
+        assert seen_calls == [(120.0, False)]
+        # Attach with attach_health_timeout=None preserves health_check_timeout and strict=False.
+        attached_unset = AteEnvWorkspace(
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            env_id=created.env_id,
+            working_dir=str(tmp_path),
+            api_key=SESSION_KEY,
+            health_check_timeout=120.0,
+            delete_on_exit=False,
+        )
+        try:
+            assert seen_calls == [(120.0, False), (120.0, False)]
+        finally:
+            attached_unset.cleanup()
+
+        # Attach with attach_health_timeout set uses it with strict=True.
         attached = AteEnvWorkspace(
             api_url=api_url,
             proxy_url=state.proxy_url,
@@ -71,22 +95,234 @@ def test_oh46_attach_health_timeout_bounds_existing_env_only(stack, tmp_path, mo
             delete_on_exit=False,
         )
         try:
-            assert seen_timeouts == [120.0, 12.0]
+            assert seen_calls == [(120.0, False), (120.0, False), (12.0, True)]
         finally:
             attached.cleanup()
 
 
-def test_oh47_health_timeout_raises_typed_sandbox_start_and_runtime_error(no_finalizer, tmp_path):
-    """OH-47: /health timeout raises HealthTimeoutError (SandboxStartError + RuntimeError)."""
+def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
+    stack, tmp_path, monkeypatch
+):
+    """OH-46: strict attach drops 1 s floor on HTTP/state reads, skips post-deadline reads, and rejects late 200."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as created:
+        env_id = created.env_id
+
+        # Sub-second budget on 503, 404, and hanging /health: no 1 s floor and zero post-deadline gets.
+        for mode in ("503", "404", "hang"):
+            recorded_httpx_timeouts: list[float] = []
+            recorded_state_timeouts: list[float] = []
+            clock = [100.0]
+
+            def _monotonic() -> float:
+                return clock[0]
+
+            def _sleep(sec: float) -> None:
+                clock[0] += sec
+
+            def _fake_httpx_get(url, *, headers, verify, timeout, _mode=mode):
+                recorded_httpx_timeouts.append(timeout.read)
+                if _mode == "hang":
+                    clock[0] += 0.15
+                    raise httpx.ReadTimeout("timed out")
+                clock[0] += 0.15
+                code = 503 if _mode == "503" else 404
+                return httpx.Response(code, text="busy")
+
+            def _fake_state_check(self, last: str, timeout: float) -> None:
+                recorded_state_timeouts.append(timeout)
+
+            monkeypatch.setattr(
+                ws_mod, "time", SimpleNamespace(monotonic=_monotonic, sleep=_sleep)
+            )
+            monkeypatch.setattr(ws_mod.httpx, "get", _fake_httpx_get)
+            monkeypatch.setattr(
+                AteEnvWorkspace, "_raise_if_state_is_final", _fake_state_check
+            )
+
+            with pytest.raises(HealthTimeoutError):
+                AteEnvWorkspace(
+                    api_url=api_url,
+                    proxy_url=state.proxy_url,
+                    env_id=env_id,
+                    working_dir=str(tmp_path),
+                    api_key=SESSION_KEY,
+                    attach_health_timeout=0.1,
+                    delete_on_exit=False,
+                )
+            assert recorded_httpx_timeouts == [pytest.approx(0.1)]
+            assert recorded_state_timeouts == []
+
+        # Strict attach rejects HTTP 200 arriving after deadline.
+        clock2 = [200.0]
+
+        def _late_200(url, *, headers, verify, timeout):
+            clock2[0] += 0.25
+            return httpx.Response(200, json={"status": "ok"})
+
+        monkeypatch.setattr(
+            ws_mod,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock2[0], sleep=lambda s: None),
+        )
+        monkeypatch.setattr(ws_mod.httpx, "get", _late_200)
+        monkeypatch.setattr(
+            AteEnvWorkspace, "_raise_if_state_is_final", lambda self, last, t: None
+        )
+        with pytest.raises(HealthTimeoutError, match="arrived after 0.1s deadline"):
+            AteEnvWorkspace(
+                api_url=api_url,
+                proxy_url=state.proxy_url,
+                env_id=env_id,
+                working_dir=str(tmp_path),
+                api_key=SESSION_KEY,
+                attach_health_timeout=0.1,
+                delete_on_exit=False,
+            )
+
+
+def test_oh46_cold_create_and_resume_preserve_non_strict_wait(
+    stack, tmp_path, monkeypatch
+):
+    """OH-46: cold create, unset attach_health_timeout, and resume() keep 1 s floor, late-200 acceptance, and OH-18 final state check."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        # 1. Cold create / non-strict wait keeps 1 s floor and accepts a late 200 arriving past deadline.
+        clock = [300.0]
+        seen_budgets: list[float] = []
+
+        def _late_200(url, *, headers, verify, timeout):
+            seen_budgets.append(timeout.read)
+            clock[0] += 0.25
+            return httpx.Response(200, json={"status": "ok"})
+
+        monkeypatch.setattr(
+            ws_mod,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None),
+        )
+        monkeypatch.setattr(ws_mod.httpx, "get", _late_200)
+        ws._wait_for_health(timeout=0.15, strict=False)
+        assert seen_budgets == [1.0]
+
+        # 2. resume() passes strict=False and runs OH-18 final state check on CRASHED/DELETING/deleted.
+        for final_case, exc_type in (
+            ("crashed", SandboxStartError),
+            ("deleting", SandboxUnavailableError),
+            ("deleted", SandboxUnavailableError),
+        ):
+            orig_env = dict(state.envs[ws.env_id])
+            try:
+                clock_r = [400.0]
+                poll_idx = [0]
+
+                def _503_then_expire(
+                    url, *, headers, verify, timeout, _case=final_case
+                ):
+                    poll_idx[0] += 1
+                    if poll_idx[0] == 1:
+                        return httpx.Response(503, text="starting")
+                    # Transition inside STATE_CHECK_INTERVAL before deadline expires.
+                    if _case == "crashed":
+                        state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                    elif _case == "deleting":
+                        state.envs[ws.env_id]["status"] = int(
+                            EnvironmentStatus.DELETING
+                        )
+                    else:
+                        del state.envs[ws.env_id]
+                    clock_r[0] += 2.0
+                    return httpx.Response(503, text="starting")
+
+                monkeypatch.setattr(
+                    ws_mod,
+                    "time",
+                    SimpleNamespace(
+                        monotonic=lambda: clock_r[0],
+                        sleep=lambda s: clock_r.__setitem__(0, clock_r[0] + 0.1),
+                    ),
+                )
+                monkeypatch.setattr(ws_mod.httpx, "get", _503_then_expire)
+                ws.health_check_timeout = 1.5
+                ws.attach_health_timeout = 0.5
+                with pytest.raises(exc_type):
+                    ws.resume()
+            finally:
+                state.envs[ws.env_id] = dict(orig_env)
+
+
+def test_oh46_attach_health_timeout_validation(stack, tmp_path):
+    """OH-46: invalid attach_health_timeout values fail validation before GetEnvironment and delete nothing."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as created:
+        env_id = created.env_id
+        deletes_before = list(state.deletes)
+        for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), 1e300, True):
+            with pytest.raises(ValidationError):
+                AteEnvWorkspace(
+                    api_url=api_url,
+                    proxy_url=state.proxy_url,
+                    env_id=env_id,
+                    working_dir=str(tmp_path),
+                    api_key=SESSION_KEY,
+                    attach_health_timeout=bad,  # type: ignore[arg-type]
+                    delete_on_exit=True,
+                )
+        assert state.deletes == deletes_before
+
+
+def test_oh47_health_timeout_raises_typed_sandbox_start_and_runtime_error(
+    no_finalizer, tmp_path
+):
+    """OH-47: /health timeout raises HealthTimeoutError (SandboxStartError + RuntimeError) and cleans up created env."""
     with serve(FakeAteEnv()) as (api_url, state):
-        with pytest.raises(HealthTimeoutError, match="did not answer /health") as caught:
+        with pytest.raises(
+            HealthTimeoutError, match="did not answer /health"
+        ) as caught:
             make(api_url, state, tmp_path, health_check_timeout=0.3)
         err = caught.value
         assert isinstance(err, SandboxStartError)
         assert isinstance(err, InfrastructureError)
         assert isinstance(err, RuntimeError)
-        assert err.reason == START_FAILURE_HEALTH_TIMEOUT
+        assert err.reason is None
+        assert isinstance(err.__cause__, TimeoutError)
         assert err.sandbox_id == state.creates[0]["id"]
+        assert state.deletes == [state.creates[0]["id"]]
+
+
+def test_oh47_health_timeout_pickle_copy_and_classification():
+    """OH-47: HealthTimeoutError preserves class across pickle/copy and classifies per AC-26.2."""
+    cause = TimeoutError("timed out waiting for /health")
+    err = HealthTimeoutError("did not answer /health", sandbox_id="env-1")
+    err.__cause__ = cause
+
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        rt = pickle.loads(pickle.dumps(err, protocol=proto))
+        assert type(rt) is HealthTimeoutError
+        assert isinstance(rt, RuntimeError)
+        assert isinstance(rt, SandboxStartError)
+        assert rt.sandbox_id == "env-1"
+        assert rt.status == "health_timeout"
+        assert rt.reason is None
+        assert rt.retryable is True
+
+    for copied in (copy.copy(err), copy.deepcopy(err)):
+        assert type(copied) is HealthTimeoutError
+        assert isinstance(copied, RuntimeError)
+        assert copied.sandbox_id == "env-1"
+
+    assert classify_fault(err, phase="before_episode") == (
+        "tier1_before_episode",
+        "create_timeout",
+    )
+    assert classify_fault(err, phase="during_episode") == (
+        "tier3_during_episode",
+        "wake_resume_failure",
+    )
+    assert (
+        format_fault_detail(err, "tier1_before_episode")
+        == "HealthTimeoutError(cause=TimeoutError)"
+    )
 
 
 def test_oh48_persistent_5xx_probes_and_classifies_lost_sandbox(stack, tmp_path):
@@ -94,102 +330,385 @@ def test_oh48_persistent_5xx_probes_and_classifies_lost_sandbox(stack, tmp_path)
     assert AteEnvWorkspace.model_fields["probe_on_persistent_5xx"].default is False
 
     api_url, state = stack
-    # Default False: consecutive JSON 500s do zero probes (OH-17 preserved).
     with make(api_url, state, tmp_path) as ws_default:
         orig_env = dict(state.envs[ws_default.env_id])
         try:
             state.envs[ws_default.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            state.refuse = (500, '{"detail":"io error"}', {"Content-Type": "application/json"})
+            state.refuse = (
+                500,
+                '{"detail":"io error"}',
+                {"Content-Type": "application/json"},
+            )
             probes_before = state.probes
-            assert ws_default.client.get("/api/bash/bash_events/search").status_code == 500
-            assert ws_default.client.get("/api/bash/bash_events/search").status_code == 500
+            assert (
+                ws_default.client.get("/api/bash/bash_events/search").status_code == 500
+            )
+            assert (
+                ws_default.client.get("/api/bash/bash_events/search").status_code == 500
+            )
             assert state.probes == probes_before
+            # Counter is not incremented while probe_on_persistent_5xx is False.
+            assert ws_default.client._transport._consecutive_5xx == 0
         finally:
             state.refuse = None
             state.envs[ws_default.env_id] = dict(orig_env)
 
-    # Opt-in True: 1st JSON 500 passes through; 2nd consecutive 500 probes and raises.
-    with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws_strict:
-        orig_env = dict(state.envs[ws_strict.env_id])
+    # Opt-in True: 1st JSON 5xx passes through; 2nd consecutive 500/502/503/504 probes and raises.
+    for code in (500, 502, 503, 504):
+        with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws_strict:
+            orig_env = dict(state.envs[ws_strict.env_id])
+            try:
+                state.envs[ws_strict.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                state.refuse = (
+                    code,
+                    '{"detail":"io error"}',
+                    {"Content-Type": "application/json"},
+                )
+
+                probes_before = state.probes
+                resp1 = ws_strict.client.get("/api/bash/bash_events/search")
+                assert resp1.status_code == code
+                assert state.probes == probes_before
+
+                with pytest.raises(SandboxStartError) as caught:
+                    ws_strict.client.get("/api/bash/bash_events/search")
+                assert state.probes == probes_before + 1
+                assert caught.value.sandbox_id == ws_strict.env_id
+            finally:
+                state.refuse = None
+                state.envs[ws_strict.env_id] = dict(orig_env)
+
+
+def test_oh48_persistent_5xx_resets_throttle_and_outcomes(stack, tmp_path):
+    """OH-48: <500 and waking 503 reset counter, 501/507 do not, RUNNING+REACHABLE passes through, and all lost states classify."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws:
+        orig_env = dict(state.envs[ws.env_id])
         try:
-            state.envs[ws_strict.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            state.refuse = (500, '{"detail":"io error"}', {"Content-Type": "application/json"})
-
+            # 1. RUNNING + REACHABLE passes through consecutive JSON 500s (does not read task rootfs).
+            state.refuse = (
+                500,
+                '{"detail":"io error"}',
+                {"Content-Type": "application/json"},
+            )
             probes_before = state.probes
-            resp1 = ws_strict.client.get("/api/bash/bash_events/search")
-            assert resp1.status_code == 500
-            assert state.probes == probes_before
-
-            with pytest.raises(SandboxStartError) as caught:
-                ws_strict.client.get("/api/bash/bash_events/search")
+            assert ws.client.get("/api/bash/bash_events/search").status_code == 500
+            assert ws.client.get("/api/bash/bash_events/search").status_code == 500
             assert state.probes == probes_before + 1
-            assert caught.value.sandbox_id == ws_strict.env_id
+
+            # 2. < 500 (200, 404) resets _consecutive_5xx so a following 500 does not probe.
+            state.refuse = None
+            assert ws.client.get("/health").status_code == 200
+            assert ws.client._transport._consecutive_5xx == 0
+            state.refuse = (
+                404,
+                '{"detail":"missing"}',
+                {"Content-Type": "application/json"},
+            )
+            assert ws.client.get("/api/bash/bash_events/search").status_code == 404
+            assert ws.client._transport._consecutive_5xx == 0
+
+            # 3. Waking 503 resets _consecutive_5xx.
+            state.refuse = (
+                500,
+                '{"detail":"err"}',
+                {"Content-Type": "application/json"},
+            )
+            assert ws.client.get("/api/bash/bash_events/search").status_code == 500
+            assert ws.client._transport._consecutive_5xx == 1
+            state.refuse = (503, "waking", {"X-Env-State": "SUSPENDED"})
+            assert ws.client.get("/api/bash/bash_events/search").status_code == 503
+            assert ws.client._transport._consecutive_5xx == 0
         finally:
             state.refuse = None
-            state.envs[ws_strict.env_id] = dict(orig_env)
+            state.envs[ws.env_id] = dict(orig_env)
+
+    # 4. 501 / 507 do NOT reset _consecutive_5xx, so 500 -> 501 -> 500 triggers probe.
+    with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws_501:
+        orig_env = dict(state.envs[ws_501.env_id])
+        try:
+            state.envs[ws_501.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            state.refuse = (
+                500,
+                '{"detail":"err"}',
+                {"Content-Type": "application/json"},
+            )
+            assert ws_501.client.get("/api/bash/bash_events/search").status_code == 500
+            state.refuse = (
+                501,
+                '{"detail":"not impl"}',
+                {"Content-Type": "application/json"},
+            )
+            assert ws_501.client.get("/api/bash/bash_events/search").status_code == 501
+            assert ws_501.client._transport._consecutive_5xx == 1
+            state.refuse = (
+                500,
+                '{"detail":"err"}',
+                {"Content-Type": "application/json"},
+            )
+            with pytest.raises(SandboxStartError):
+                ws_501.client.get("/api/bash/bash_events/search")
+        finally:
+            state.refuse = None
+            state.envs[ws_501.env_id] = dict(orig_env)
+
+    # 5. UNREACHABLE, replaced, restarted, DELETING, and NOT_FOUND all raise typed errors on 2nd 500.
+    for mutation, expected_exc in (
+        (
+            lambda env: env.__setitem__("guest_probe", int(GuestProbe.UNREACHABLE)),
+            SandboxLostError,
+        ),
+        (lambda env: env.__setitem__("uid", "other-uid"), SandboxLostError),
+        (lambda env: env.__setitem__("guest_boot_id", "other-boot"), SandboxLostError),
+        (
+            lambda env: env.__setitem__("status", int(EnvironmentStatus.DELETING)),
+            SandboxUnavailableError,
+        ),
+    ):
+        with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws_m:
+            orig_env = dict(state.envs[ws_m.env_id])
+            try:
+                mutation(state.envs[ws_m.env_id])
+                state.refuse = (
+                    500,
+                    '{"detail":"err"}',
+                    {"Content-Type": "application/json"},
+                )
+                assert (
+                    ws_m.client.get("/api/bash/bash_events/search").status_code == 500
+                )
+                with pytest.raises(expected_exc):
+                    ws_m.client.get("/api/bash/bash_events/search")
+            finally:
+                state.refuse = None
+                state.envs[ws_m.env_id] = dict(orig_env)
 
 
-def test_oh49_assert_alive_and_ensure_alive_for_grading_raise_typed_errors(stack, tmp_path):
-    """OH-49: assert_alive / ensure_alive_for_grading fail closed on UNIMPLEMENTED, guest, and identity."""
+def test_oh49_assert_alive_and_ensure_alive_for_grading_raise_typed_errors(
+    stack, tmp_path
+):
+    """OH-49: assert_alive / ensure_alive_for_grading fail closed on UNIMPLEMENTED, guest, identity, and /health."""
     api_url, state = stack
     with make(api_url, state, tmp_path) as ws:
-        # Healthy sandbox passes.
         ws.assert_alive()
         ws.ensure_alive_for_grading()
 
         orig_env = dict(state.envs[ws.env_id])
         try:
-            # UNIMPLEMENTED fails closed (no /health-only fallback).
+            # UNIMPLEMENTED fails closed with zero /health requests and retryable=False.
             state.probe_code = grpc.StatusCode.UNIMPLEMENTED
-            with pytest.raises(SandboxUnavailableError, match="liveness probe failed"):
+            received_before = len(state.received)
+            with pytest.raises(
+                SandboxUnavailableError, match="liveness probe failed"
+            ) as caught_unimpl:
                 ws.ensure_alive_for_grading()
+            assert caught_unimpl.value.retryable is False
+            assert len(state.received) == received_before
             state.probe_code = None
 
-            # Non-REACHABLE guest probe (NOT_PROBED) raises SandboxLostError.
-            state.envs[ws.env_id]["guest_probe"] = int(GuestProbe.NOT_PROBED)
-            with pytest.raises(SandboxLostError, match="NOT_PROBED"):
+            # RUNNING + UNREACHABLE guest probe raises SandboxLostError(reason="unreachable").
+            state.envs[ws.env_id]["guest_probe"] = int(GuestProbe.UNREACHABLE)
+            with pytest.raises(SandboxLostError, match="UNREACHABLE") as caught_unreach:
                 ws.ensure_alive_for_grading()
+            assert caught_unreach.value.reason == "unreachable"
 
-            # Healthy ws.alive works and does not raise NameError.
+            # Restoring healthy env passes ws.alive.
+            state.envs[ws.env_id] = dict(orig_env)
             assert ws.alive is True
 
-            # Failed startup probe followed by successful ws.alive still fails closed on grading.
-            state.probe_code = grpc.StatusCode.UNAVAILABLE
-            with make(api_url, state, tmp_path) as ws_no_init:
-                state.probe_code = None
-                assert ws_no_init.alive is True  # late probe populates _uid/_guest_boot_id
-                assert ws_no_init._uid and ws_no_init._guest_boot_id
-                with pytest.raises(SandboxLostError, match="startup identity"):
-                    ws_no_init.ensure_alive_for_grading()
-
-            # Missing current probe identity raises SandboxLostError.
-            state.envs[ws.env_id] = dict(orig_env)
+            # Missing current probe identity raises SandboxUnavailableError (not SandboxLostError).
             state.envs[ws.env_id]["uid"] = ""
-            with pytest.raises(SandboxLostError, match="identity"):
+            with pytest.raises(
+                SandboxUnavailableError, match="identity"
+            ) as caught_missing:
                 ws.ensure_alive_for_grading()
+            assert not isinstance(caught_missing.value, SandboxLostError)
 
-            # Replaced sandbox (UID mismatch) raises SandboxLostError.
+            # Older guest returning guest_boot_id="" fails require_identity=True, passes require_identity=False.
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["guest_boot_id"] = ""
+            with pytest.raises(SandboxUnavailableError, match="identity"):
+                ws.ensure_alive_for_grading()
+            ws.assert_alive(require_identity=False)
+
+            # Replaced sandbox (UID mismatch) raises SandboxLostError(reason="replaced").
             state.envs[ws.env_id] = dict(orig_env)
             state.envs[ws.env_id]["uid"] = "replaced-uid-999"
-            with pytest.raises(SandboxLostError, match="replaced"):
+            with pytest.raises(SandboxLostError, match="replaced") as caught_rep:
                 ws.ensure_alive_for_grading()
+            assert caught_rep.value.reason == "replaced"
 
-            # Restarted guest (boot ID mismatch) raises SandboxLostError.
+            # Restarted guest (boot ID mismatch) raises SandboxLostError(reason="restarted").
             state.envs[ws.env_id] = dict(orig_env)
             state.envs[ws.env_id]["guest_boot_id"] = "new-boot-id-999"
-            with pytest.raises(SandboxLostError, match="restarted"):
+            with pytest.raises(SandboxLostError, match="restarted") as caught_rst:
                 ws.assert_alive()
+            assert caught_rst.value.reason == "restarted"
 
-            # Crashed sandbox raises SandboxStartError.
+            # Unhealthy /health (500 and 410) raises typed errors and records infra error.
             state.envs[ws.env_id] = dict(orig_env)
-            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            state.refuse = (500, "internal error", {})
+            with pytest.raises(SandboxUnavailableError, match="unhealthy status"):
+                ws.assert_alive()
+            state.refuse = (410, "gone", {})
             with pytest.raises(SandboxStartError, match="crashed"):
-                ws.ensure_alive_for_grading()
+                with ws._propagate_infra_error():
+                    try:
+                        ws.assert_alive()
+                    except SandboxStartError:
+                        pass
+            state.refuse = None
 
             # Deleted sandbox raises SandboxUnavailableError.
             del state.envs[ws.env_id]
             with pytest.raises(SandboxUnavailableError, match="no longer exists"):
                 ws.ensure_alive_for_grading()
         finally:
+            state.refuse = None
             state.probe_code = None
             state.envs[ws.env_id] = dict(orig_env)
+
+
+def test_oh49_assert_alive_ordering_non_running_and_identity_flags(stack, tmp_path):
+    """OH-49: CRASHED/DELETING beat missing startup identity; non-RUNNING raises SandboxUnavailableError."""
+    api_url, state = stack
+    # Failed startup probe followed by CRASHED / DELETING raises CRASHED / DELETING (not missing_identity).
+    state.probe_code = grpc.StatusCode.UNAVAILABLE
+    with make(api_url, state, tmp_path) as ws_no_init:
+        state.probe_code = None
+        orig_env = dict(state.envs[ws_no_init.env_id])
+        try:
+            state.envs[ws_no_init.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            with pytest.raises(
+                SandboxStartError, match="delete it and create a new one"
+            ):
+                ws_no_init.ensure_alive_for_grading()
+
+            state.envs[ws_no_init.env_id] = dict(orig_env)
+            state.envs[ws_no_init.env_id]["status"] = int(EnvironmentStatus.DELETING)
+            with pytest.raises(SandboxUnavailableError, match="DELETING"):
+                ws_no_init.ensure_alive_for_grading()
+
+            # Healthy RUNNING env with missing startup baseline fails closed with SandboxUnavailableError.
+            state.envs[ws_no_init.env_id] = dict(orig_env)
+            assert ws_no_init.alive is True
+            with pytest.raises(
+                SandboxUnavailableError, match="startup identity"
+            ) as caught_base:
+                ws_no_init.ensure_alive_for_grading()
+            assert not isinstance(caught_base.value, SandboxLostError)
+        finally:
+            state.envs[ws_no_init.env_id] = dict(orig_env)
+
+    # Non-RUNNING states (SUSPENDED via pause(), PAUSED, RESUMING, SUSPENDING) raise SandboxUnavailableError.
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            ws.pause()
+            with pytest.raises(
+                SandboxUnavailableError, match="SUSPENDED"
+            ) as caught_susp:
+                ws.ensure_alive_for_grading()
+            assert not isinstance(caught_susp.value, SandboxLostError)
+
+            for st in (
+                EnvironmentStatus.PAUSED,
+                EnvironmentStatus.RESUMING,
+                EnvironmentStatus.SUSPENDING,
+            ):
+                state.envs[ws.env_id]["status"] = int(st)
+                state.envs[ws.env_id]["guest_probe"] = int(GuestProbe.NOT_PROBED)
+                with pytest.raises(SandboxUnavailableError, match=st.name) as caught_st:
+                    ws.assert_alive()
+                assert not isinstance(caught_st.value, SandboxLostError)
+        finally:
+            state.envs[ws.env_id] = dict(orig_env)
+
+
+def test_oh49_assert_alive_timeout_budget_and_non_retryable_errors(
+    stack, tmp_path, monkeypatch
+):
+    """OH-49: validates timeout, shares deadline across probe and /health, sets retryable=False on permanent/auth/TLS errors, and redacts secrets."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        # Invalid timeout rejected before RPC.
+        probes_before = state.probes
+        for bad_type in (None, True, "5"):
+            with pytest.raises(TypeError, match="timeout"):
+                ws.assert_alive(timeout=bad_type)  # type: ignore[arg-type]
+        for bad_val in (-1.0, 0.0, float("nan"), float("inf"), 1e300):
+            with pytest.raises(ValueError, match="timeout"):
+                ws.assert_alive(timeout=bad_val)
+        assert state.probes == probes_before
+
+        # Non-retryable gRPC codes set retryable=False; RpcError(code=None) uses "grpc RpcError" and redacts secrets.
+        for code in (
+            grpc.StatusCode.UNAUTHENTICATED,
+            grpc.StatusCode.PERMISSION_DENIED,
+            grpc.StatusCode.INVALID_ARGUMENT,
+            grpc.StatusCode.FAILED_PRECONDITION,
+        ):
+            state.probe_code = code
+            with pytest.raises(SandboxUnavailableError) as caught:
+                ws.assert_alive()
+            assert caught.value.retryable is False
+        state.probe_code = None
+
+        def _raise_rpc(coro, timeout=None):
+            coro.close()
+            raise RpcError("failed with ate-env-capability:SECRET_TOKEN", code=None)
+
+        monkeypatch.setattr(ws, "_call", _raise_rpc)
+        with pytest.raises(SandboxUnavailableError) as caught_none:
+            ws.assert_alive()
+        assert caught_none.value.status == "grpc RpcError"
+        assert "SECRET_TOKEN" not in str(caught_none.value)
+
+        # SandboxStartError from _call is re-raised directly without wrapping.
+        def _raise_start(coro, timeout=None):
+            coro.close()
+            raise SandboxStartError("crashed", sandbox_id=ws.env_id, reason="crashed")
+
+        monkeypatch.setattr(ws, "_call", _raise_start)
+        with pytest.raises(SandboxStartError, match="crashed"):
+            ws.assert_alive()
+        monkeypatch.undo()
+
+    # /health 400/401/403 and fatal TLS set retryable=False; shared deadline skips /health if probe exhausted budget.
+    with make(api_url, state, tmp_path) as ws2:
+        for code in (400, 401, 403):
+            state.refuse = (code, "refused", {})
+            with pytest.raises(SandboxUnavailableError) as caught_http:
+                ws2.assert_alive()
+            assert caught_http.value.retryable is False
+        state.refuse = None
+
+        tls_exc = httpx.ConnectError("tls failed")
+        tls_exc.__cause__ = ssl.SSLCertVerificationError("bad cert")
+        monkeypatch.setattr(
+            ws_mod.httpx, "get", lambda *a, **kw: (_ for _ in ()).throw(tls_exc)
+        )
+        with pytest.raises(SandboxUnavailableError) as caught_tls:
+            ws2.assert_alive()
+        assert caught_tls.value.retryable is False
+
+        # Shared deadline: probe consuming entire timeout skips /health and raises SandboxUnavailableError(TimeoutError).
+        clock = [500.0]
+        orig_call = ws2._call
+
+        def _slow_probe_call(coro, timeout=None):
+            res = orig_call(coro, timeout=timeout)
+            clock[0] += 1.0
+            return res
+
+        monkeypatch.setattr(ws2, "_call", _slow_probe_call)
+        monkeypatch.setattr(
+            ws_mod,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock[0], sleep=_stdlib_time.sleep),
+        )
+        with pytest.raises(
+            SandboxUnavailableError, match="budget expired"
+        ) as caught_budget:
+            ws2.assert_alive(timeout=0.5)
+        assert caught_budget.value.status == "TimeoutError"
