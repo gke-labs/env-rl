@@ -126,7 +126,10 @@ and for the microVM class:
 2. Do the containers share `localhost`, and can `main` open a port of a sidecar?
 3. Do the golden snapshot, a suspend and a resume keep each container's processes and files?
 4. Which container limits does each class enforce?
-5. Can the guest listen on a port other than 80 (see `HC-E`)?
+5. Can the guest listen on a port other than 80, and can the ingress of the actor reach a port of a
+   service guest directly (see `HC-E`)?
+6. Do the `/etc/hosts` file and the change of user of `HC-D` work in an image with a non-root
+   `USER`, and does the file survive the golden snapshot and a resume?
 
 The result goes on issue #46. It decides `HC-B`:
 
@@ -143,7 +146,7 @@ no fallback to a Docker daemon.
 
 Harbor `0.25.0` also accepts Compose files on the job (`--extra-docker-compose`) and merges them
 after the task file. The provider refuses a task when `extra_docker_compose_paths` is not empty, and
-the reason names the files. A merge is a later step (open question 9).
+the reason names the files. A merge is a later step (open question 8).
 
 | Compose key                                                                              | Handling                                                                                              |
 | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -157,7 +160,7 @@ the reason names the files. A merge is a later step (open question 9).
 | `network_mode: service:<name>`                                                           | No effect: the namespace is shared already.                                                           |
 | `ports`, `expose`                                                                        | Not published. The provider uses them to find a port that two services declare, and refuses the task. |
 | Named volumes, also shared by services                                                   | A `durableDir` volume, mounted in each service that names it.                                         |
-| A bind mount of a path in the task directory                                             | Copied into the container at start. Changes do not go back.                                           |
+| A bind mount of a path in the task directory                                             | Copied into the container before the service starts (`HC-F`). Changes do not go back.                 |
 | `cap_add`                                                                                | Passed when Substrate can add the capability. Refused otherwise.                                      |
 | `deploy.resources.limits`, `cpus`, `mem_limit`                                           | Container limits. The actor size is the sum.                                                          |
 | `user`                                                                                   | Passed to the service. `main` keeps the rule of `HB-16`.                                              |
@@ -191,6 +194,26 @@ the reasons, and the totals. It needs no cluster.
 Each container gets an `/etc/hosts` file that maps each service name, `hostname` and alias to
 `127.0.0.1`. The DNS relay does not know these names, thus the file is the only source.
 
+Substrate `v1.1.0` has no field for host aliases. It writes `/etc/hosts` as root with mode `0644`,
+and runs the container as the `USER` of the image. A guest in an image with a non-root `USER` thus
+cannot add the names. `securityContext.runAsUser` solves this: `ate-env-api` starts the guest as
+`0:0`, and the guest changes the user after the write.
+
+- In a sidecar the guest stays root. It starts the service command as the Compose `user`, or as the
+  `USER` of the image. It resolves a name and its groups from `/etc/passwd` and `/etc/group` of the
+  image.
+- In `main` the guest writes the file at its start, before it listens. It then changes to the `USER`
+  of the image for good, thus `HB-16` does not change. The create names this user, and only a `main`
+  with a non-root `USER` needs it.
+- The change of user needs `SETUID` and `SETGID`. Substrate does not grant them by default, and it
+  can add them. After the change the effective set is empty, but a setuid-root program in the image
+  can gain the two capabilities.
+
+The entrypoint of an official database image often starts as root, changes the owner of its data
+directory and then drops to its own user (`postgres` does this with `gosu`). It needs more than the
+default set of Substrate (`AUDIT_WRITE`, `KILL`, `NET_BIND_SERVICE`). A sidecar thus also gets
+`CHOWN`, `DAC_OVERRIDE` and `FOWNER`, which Docker grants by default and Substrate can add.
+
 Two limits follow from the shared namespace, and the README states them:
 
 - Two services cannot listen on the same port. The classifier refuses the declared cases. An
@@ -202,25 +225,60 @@ Two limits follow from the shared namespace, and the README states them:
 The guest volume is mounted in each container, and the guest is the command of each container.
 
 - In `main` the guest serves the API of today.
-- In each other container the guest runs in service mode. It starts the service command, runs the
-  health check, keeps the output, and reports the state.
-- Harbor needs three more calls on a sidecar (see `HC-I`): run a command, read a file or a
-  directory, and stop. The service guest serves them. It has no PTY, no port forward and no upload.
-- The service guests listen on `localhost` ports that `ate-env-api` assigns. The guest in `main`
-  forwards a service call from `ate-env-api` to that port.
-- `ate-env-api` puts a random token for each actor into the environment of the service containers
-  only. A service guest refuses a call without it. `ate-env-api` sends the token with each service
-  call. The token is as safe as a sidecar's environment, which the spike measures (question 1).
+- In each sidecar the guest runs in service mode. It gets the bind mount files, starts the service
+  command, runs the health check, keeps the output, and reports the state.
+- Harbor needs more calls on a sidecar (see `HC-I`): run a command, read a file or a directory, and
+  stop. The service guest serves them. It has no PTY and no port forward.
+- The service guests listen on `127.0.0.1`, on the ports 19080 to 19088 in the order of the entries.
+  The range is below the default range of Linux for outgoing connections. The classifier refuses a
+  service that declares one of these ports. The guests bind before a service command starts, thus an
+  undeclared use of the port fails in the service, and the start error names the port.
+- The guest in `main` forwards a service call from `ate-env-api` to the port of the service guest.
 
-The forward has one known weak point. The agent runs in `main` beside the guest that forwards the
-call, and the agent can be root. A root process can read the token while the call passes, and then
-run a command in a sidecar. Two answers are possible, and the spike chooses (open question 8):
+#### The service calls
 
-- The ingress of the actor reaches the port of a service guest directly. The call then does not pass
-  through `main`.
-- The provider calls a sidecar only after it stops the processes of `main`. Harbor does this before
-  it collects evidence from a sidecar. The service start needs the token earlier, thus the start
-  token and the collect token are two values.
+A new gRPC service, `ServiceContainerService` in `proto/ateenv/v1alpha/guest.proto`, has the calls
+below. `ate-env-api` serves it and forwards it, as it does for `ProcessService`. Each request names
+the environment and the Compose service.
+
+| Call               | Content                                                                                                  | Token |
+| ------------------ | -------------------------------------------------------------------------------------------------------- | ----- |
+| `WriteServiceFile` | A file of a bind mount, with its mode. Accepted before `StartService` only.                              | no    |
+| `StartService`     | Command, environment, working directory, user, health check, and the hash of the token. Accepted once.   | no    |
+| `GetServiceState`  | Starting, healthy, unhealthy or exited, with the exit code. The output only when the token is present.   | no    |
+| `ExecInService`    | Run a command, with a user and a time limit. It streams the output and the exit code.                    | yes   |
+| `ReadServiceFile`  | Stream a file.                                                                                           | yes   |
+| `StopService`      | Stop the service command. For `main`, the guest in `main` stops the processes of the container (`HC-I`). | yes   |
+
+Each call needs an entry in `authzRules`, a method in the Go and the Python client, and an entry in
+`proto/testdata/client-parity/rpc_coverage.json`. The checks of the repository fail without them.
+
+#### The token
+
+A token cannot come from the template: all actors of a service set share it, and Substrate has no
+environment per actor. The provider thus makes a random token for each environment and keeps it in
+memory. `ate-env-api` passes it on and stores nothing, thus each replica can serve each call.
+`StartService` carries only the SHA-256 of the token. A service guest keeps the hash and refuses a
+call that needs the token and does not have it.
+
+The token is the only control on these calls. The listener of the guest in `main` has no
+authentication, and a process in the environment can reach it and the ports of the service guests.
+No guest can tell a call of `ate-env-api` from a local call. The calls without a token are safe for
+this reason only: they close with `StartService`, which the provider sends to each sidecar before
+the agent runs, or they return a state that a port check also shows.
+
+The forward has one known weak point. A root process in `main` can read the token while a call with
+the token passes through the guest in `main`. The rules are:
+
+- The provider sends no call with the token before the agent runs, except after a failed start.
+- With a separate verifier, Harbor stops `main` before the last collection from the sidecars. The
+  token passes after that.
+- In the other modes (a shared verifier, or a step that is not the last) Harbor collects from a
+  sidecar while `main` runs. A root process that the agent left can then read the token and run a
+  command in a sidecar. This plan does not close that gap.
+
+A direct ingress port for each service guest closes it, because the call then does not pass through
+`main`. The spike tests this (open question 9).
 
 Port 80 belongs to the guest in `main`. A task whose service declares port 80 is refused until the
 guest port can change (open question 1).
@@ -232,8 +290,9 @@ guests: a service guest starts its command when a `StartService` call arrives.
 
 `start()` of the provider does this after the create:
 
-1. It sorts the services by `depends_on`.
-2. It starts each service whose dependencies meet their condition.
+1. It copies the files of the bind mounts into each sidecar (`WriteServiceFile`).
+2. It sorts the services by `depends_on`, and starts each service whose dependencies meet their
+   condition (`StartService`).
 3. It reads the state until each service is healthy, or started when it has no health check. A
    service with `service_completed_successfully` must exit with code 0.
 4. It fails the start when a service exits, or when its health check fails after `start_period` and
@@ -303,8 +362,16 @@ The provider reuses the build modes of `images.py` for each build context.
 - `build=local` stays for a machine with Docker.
 - `build=none` refuses a service with `build` and no image.
 
-The provider reads the `ENTRYPOINT`, `CMD`, `ENV`, `WORKDIR` and `USER` of each service image from
-the registry, because the template sets the command of each container.
+The provider reads the configuration of each service image from the registry, because the template
+sets the command of each container. Each field is inherited on its own, as in Compose:
+
+| Field        | Result                                                                             |
+| ------------ | ---------------------------------------------------------------------------------- |
+| `ENTRYPOINT` | From the image, unless `entrypoint` is set.                                        |
+| `CMD`        | From the image, unless `command` or `entrypoint` is set.                           |
+| `ENV`        | From the image. `environment` and `env_file` add or replace each variable by name. |
+| `WORKDIR`    | From the image, unless `working_dir` is set.                                       |
+| `USER`       | From the image, unless `user` is set.                                              |
 
 ### What the provider declares (HC-I)
 
@@ -315,13 +382,15 @@ and before the create, when the server does not list `compose_services`. `exec`,
 and the verifier use `main`.
 
 Harbor requires more from a provider that reports `docker_compose` (`EnvironmentCapabilities` in
-Harbor `0.25.0`). The trial runs collect hooks in a sidecar, downloads artifacts from a sidecar, and
-stops `main` before it collects them. The provider thus implements these calls:
+Harbor `0.25.0`). The trial runs collect hooks in a sidecar and downloads artifacts from a sidecar.
+With a separate verifier it stops `main` before the last collection. The provider thus implements
+these calls:
 
 - `service_exec`, `service_download_file`, `service_download_dir` and `service_is_dir` for a
   sidecar, through the service guest.
 - `stop_service("main")`: the guest in `main` stops each process of the container. The guest stays,
-  because it is the ingress of the actor.
+  because it is the ingress of the actor. In an image with a non-root `USER` the guest cannot signal
+  a root process that `sudo` started. The call then fails and names the process, and Harbor logs it.
 - `stop_service` for a sidecar: the service guest stops the service command.
 
 `ate_env.json` lists the services with their state at the end of the start.
@@ -335,7 +404,7 @@ stops `main` before it collects them. The provider thus implements these calls:
 | A sidecar exits during the trial                        | The state shows it. The provider logs it at `stop`. The trial is not interrupted.                  |
 | Two services bind one port                              | The second service fails to start. The error names the port and both services.                     |
 | A resume after a suspend                                | Each service process continues. The provider reads the state once and logs a service that is down. |
-| The server has no `compose_services` feature            | The task is refused before start, as today.                                                        |
+| The server has no `compose_services` feature            | `start` refuses the task before a build and before the create.                                     |
 | The class template is gVisor and `HC-B` needs a microVM | The task is refused before start. The reason names the template.                                   |
 
 ## Compatibility and upgrade
@@ -352,13 +421,17 @@ stops `main` before it collects them. The provider thus implements these calls:
 This plan changes the core API and the guest. Pull requests 3 and 4 update
 `docs/security/threat-model.md`.
 
-- New wire fields: `services` on create. A caller can now choose the command, the environment and
-  the capabilities of more containers. The same admission rules apply to each container.
+- New wire fields and calls: `services` and the user of `main` on create, and
+  `ServiceContainerService`. A caller can now choose the command, the environment and the
+  capabilities of more containers. The same admission rules apply to each container.
+- Capabilities and users: the guest of a sidecar runs as root with five more capabilities, and a
+  `main` with a non-root `USER` gets `SETUID` and `SETGID` (`HC-D`).
 - Trust between containers: a sidecar can hold an answer or a key. The spike measures what `main`
   can read. `HC-B` restricts the sandbox class when it must.
-- The service guests add listeners on `localhost`. They accept calls with the actor token only. A
-  call can run a command in a sidecar, thus the token is a secret of the same weight as the
-  sidecar's own data. `HC-E` names the weak point of the forward through `main`.
+- The service guests add listeners on `127.0.0.1`. A call that runs a command, reads a file or stops
+  a service needs the token, which is the only control. The token is thus a secret of the same
+  weight as the sidecar's own data. `HC-E` names the calls without a token and the weak point of the
+  forward through `main`.
 - The agent can reach each service port, as it can under Compose on one network. It can also bind a
   free port that a service expects. The start order binds the service ports before the agent runs.
 - Egress is one policy for the actor. A sidecar gets no wider egress than `main`.
@@ -368,7 +441,9 @@ This plan changes the core API and the guest. Pull requests 3 and 4 update
 - Unit tests of the parser and the classifier with fixture Compose files, one per row of the table.
 - Unit tests of the provider against the fake `ate-env-api` in `tests/fakes.py`, with a fake service
   state.
-- Go tests of the derived template, the hash, and the service guest (order, health check, token).
+- Go tests of the derived template, the hash, and the service guest (order, health check, token,
+  user).
+- The parity tests of the Go and the Python client for each new call.
 - A Kind end-to-end test with a two-service task: `main` reads a value from a sidecar by its service
   name, then a suspend and a resume.
 - A GKE check on a microVM pool and on a gVisor pool that repeats question 1 of the spike.
@@ -376,16 +451,16 @@ This plan changes the core API and the guest. Pull requests 3 and 4 update
 
 ## Pull requests
 
-| #   | Content                                                                                                | Criteria           |
-| --- | ------------------------------------------------------------------------------------------------------ | ------------------ |
-| 0   | The spike report on issue #46. No code.                                                                | decides `HC-B`     |
-| 1   | This plan and the criteria.                                                                            | all added          |
-| 2   | Provider: the Compose parser, the classifier and the `check` command. A Compose task is still refused. | `HC-1` to `HC-9`   |
-| 3   | Proto and `ate-env-api`: `services`, the derived template, the feature name, the threat model.         | `HC-10` to `HC-16` |
-| 4   | Guest: service mode, the service calls, the hosts file, the token.                                     | `HC-17` to `HC-23` |
-| 5   | Provider: start, order, state, the service calls, capabilities. Changes `HB-20`.                       | `HC-24` to `HC-33` |
-| 6   | Builds: a build per service, tag resolution without `docker`.                                          | `HC-34` to `HC-36` |
-| 7   | The Kind end-to-end test, the GKE check, the README and an example.                                    | `HC-37`, `HC-38`   |
+| #   | Content                                                                                                                                                                                                                                            | Criteria                             |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| 0   | The spike report on issue #46. No code.                                                                                                                                                                                                            | decides `HC-B`                       |
+| 1   | This plan and the criteria.                                                                                                                                                                                                                        | all added                            |
+| 2   | Provider: the Compose parser, the classifier and the `check` command. A Compose task is still refused.                                                                                                                                             | `HC-1` to `HC-9`, `HC-39`, `HC-40`   |
+| 3   | Proto and `ate-env-api`: `services`, the derived template and its rule, the feature name. `ServiceContainerService` in the proto, the server, `authzRules`, and the Go and Python clients. The service set in `PreflightWarmer`. The threat model. | `HC-10` to `HC-16`, `HC-41`          |
+| 4   | Guest: service mode, the service calls, the stop of `main`, the hosts file, the user, the token.                                                                                                                                                   | `HC-17` to `HC-23`, `HC-42`, `HC-43` |
+| 5   | Provider: start, order, state, the service calls, capabilities. Changes `HB-20`.                                                                                                                                                                   | `HC-24` to `HC-33`                   |
+| 6   | Builds: a build per service, tag resolution without `docker`.                                                                                                                                                                                      | `HC-34` to `HC-36`                   |
+| 7   | The Kind end-to-end test, the GKE check, the README and an example.                                                                                                                                                                                | `HC-37`, `HC-38`                     |
 
 ## Open questions
 
@@ -405,6 +480,7 @@ This plan changes the core API and the guest. Pull requests 3 and 4 update
    caller in this plan.
 8. Can the provider merge the files of `--extra-docker-compose`? Proposal: a later pull request. The
    merge must follow the rules of Compose for each key. Until then, refuse.
-9. How does a call reach a service guest without a pass through `main` (`HC-E`)? Proposal: test a
-   direct ingress port in the spike. If there is none, use the two tokens and call a sidecar for
-   evidence only after `main` is stopped.
+9. Can a call reach a service guest without a pass through `main` (`HC-E`)? Proposal: test a direct
+   ingress port in the spike. If there is none, choose between two answers for the modes in which
+   `main` runs during the collection: accept the gap and document it, or refuse a sidecar collection
+   in these modes.
