@@ -707,6 +707,11 @@ the type. `RuntimeGuestHook.initialize()` runs `["bash", "-c", init_script]` as 
 command form maps. Thus `PodExecRuntime` must override `initialize()` and send `init_script` as a
 string command (`AD-23`). The R2E-Gym and SWE-bench adapters assume bash and stay Linux-only.
 
+The GPU page has one template for each GPU shape that it documents, a shape being a GPU model and a
+count. For each shape it states the isolation, the snapshot support (none on this driver) and the
+limits of that isolation layer that a run confirmed. A limit that no run confirmed is named as not
+verified. PR 5 selects the shapes.
+
 Isolation is the isolation of the pod. A Windows container shares the kernel of its node, and a pod
 with a KVM device has more privilege than a gVisor pod. Each type's page states its isolation.
 
