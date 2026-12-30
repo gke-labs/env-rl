@@ -205,8 +205,9 @@ python3 benchmarking/trellis/verify.py \
     `verl-live-trace.jsonl`, and `results/traces/*.jsonl`).
 - **Arm trace requirement**:
   - An arm is marked traced if `report.json` `trace_captured == true` (`bool`, rejecting non-bool),
-    `run_window.json` `metadata.trace_captured == true` (`bool`), or any trace file contains at
-    least one record.
+    `run_window.json` `metadata.trace_captured == "true"` (string `"true"` per
+    `v1/run_window.schema.json` `additionalProperties: string`, `validate.go:479`
+    `strconv.FormatBool`, and `bundle.go:69`), or any trace file contains at least one record.
   - Empty trace sets are permitted only on untraced Go OTLP arms: arm directory name is `go` or
     starts with `go-` and the arm is not marked traced. Any non-`go`/`go-*` Python or fleet arm with
     an empty trace set (even with `trace_captured: false`) fails `TB-4`.
@@ -216,16 +217,21 @@ python3 benchmarking/trellis/verify.py \
     [`internal/benchmarking/schema/v1/`](../../../internal/benchmarking/schema/v1/) to prevent
     current-directory shadowing and `jsonschema` 4.26.0 missing `date-time` / float-as-int gaps. It
     enforces ASCII strict RFC 3339Nano timestamps with 9-digit nanosecond ordering on Python 3.10+.
-  - Because `VL-6` (`#395`) adds optional `worker` and `tags` to `v1/trace_event.schema.json` and
-    `schema.TraceEvent`, `verify.py` never routes on `worker`/`tags` alone. A trace row is validated
-    against `v1/trace_event.schema.json` and `ValidTraceOps` unless its `op` is a Go-only
-    `rawTraceRecord` op (`grade`, `episode`, `rollout`, `init_env`, `acquire`, `prewarm`, `destroy`,
-    `close`, `snapshot`, `reap`, `execute`, `run_command`, `resume`, `restore`) or it carries a
-    `rawTraceRecord`-only field (`run_id`, `size_mb`, `deleted_count`, `orphan_count`, `reward`,
-    `snapshot`) from
+  - Planned `VL-6` (`#395`,
+    [`docs/plans/verl-integration/acceptance-criteria.md`](../verl-integration/acceptance-criteria.md);
+    not yet added to `v1/trace_event.schema.json`) introduces optional `worker` (`str`) and `tags`
+    (`dict[str, str]`) on `TraceEvent`. Accordingly, `verify.py` never routes on `worker`/`tags`
+    alone: on SDK `v1` `TraceEvent` rows it validates optional forward-compatible `worker` (`str`)
+    and `tags` (`dict[str, str]`), strips them, and enforces the remaining
+    `v1/trace_event.schema.json` schema and `ValidTraceOps`. A row is routed to `rawTraceRecord`
+    validation only when its `op` is a Go-only `rawTraceRecord` op (`grade`, `episode`, `rollout`,
+    `init_env`, `acquire`, `prewarm`, `destroy`, `close`, `snapshot`, `reap`, `execute`,
+    `run_command`, `resume`, `restore`) or it carries a `rawTraceRecord`-only field (`run_id`,
+    `size_mb`, `deleted_count`, `orphan_count`, `reward`, `snapshot`) from
     [`internal/benchmarking/job/telemetry.go`](../../../internal/benchmarking/job/telemetry.go).
-    Extended `rawTraceRecord` rows are restricted to that exact field/type set and must have
-    `run_id` in the arm's allowed runs.
+    Extended `rawTraceRecord` rows are restricted to that exact field/type set; they may carry
+    either `run_id` or `run` (or both), and any present run identifier must belong to the arm's
+    allowed runs.
   - `Event` streams are validated against `event.go` + `validate_schema.py` (`v1/event.schema.json`)
     after normalizing `source: "cold_start"` and optional `schema_version`, allowing signed finite
     `prefetch_lead_margin_ms` and `release_overlap_ms`, paired with a `ValidTraceOps` parity test.
@@ -373,7 +379,8 @@ python3 benchmarking/trellis/verify.py \
   - `prefix` must be a single folder segment (no `/`, control bytes, whitespace, or `.` segments)
     satisfying `schema.CheckFolderName` (anchored with `\A...\Z` and `re.ASCII`). For multi-arm
     staged bundles, `verify.py` treats `_traced` as required if any staged arm has trace evidence
-    (non-empty trace files or `trace_captured == true`), noting that `bench upload` checks only the
+    (non-empty trace files, `report.trace_captured == true`, or
+    `run_window.metadata.trace_captured == "true"`), noting that `bench upload` checks only the
     bundle root.
   - Manifest paths must be canonical, unique, relative (no `..` or leading `/`), cover every regular
     file under `--bundle-dir` except top-level dot-entries (both dotfiles and dot-directories,
