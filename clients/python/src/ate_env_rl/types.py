@@ -1143,6 +1143,9 @@ class _InstanceLifetime:
     deleted: bool = False
     reaping: int = 0
     delete_only: bool = False
+    create_time: datetime | None = None
+    delete_attempted: bool = False
+    release_deferred: bool = False
 
 
 @dataclass

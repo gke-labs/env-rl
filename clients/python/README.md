@@ -494,6 +494,13 @@ If cancellation interrupts a command, retrying the recycle deletes it.
 On Substrate, cancelling during suspend after a successful reset closes the
 runtime. Retrying the recycle then deletes the sandbox as well.
 
+Wait for cleanup to finish before reusing an explicit fork ID. After an
+uncertain delete, the Substrate client checks the server creation time
+before retrying. A different creation time means the old actor is gone.
+If the creation time cannot be verified, cleanup reports a failure.
+The check and the delete are separate requests, so reusing the ID during
+cleanup can still race a retry.
+
 On a stalled guest, the Substrate client allows five extra seconds for a
 response. For an argv command it can then wait up to 30 seconds for the kill
 request. Budget for both waits when setting a wall-clock deadline.

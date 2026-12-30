@@ -291,6 +291,57 @@ async def test_fl11_pending_reap_preserves_new_fork(fake_stack, lifecycle_rpc_sp
         assert ("ate-env", old.sandbox_id) in fakes.environments.environments
 
 
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_fl12_lost_delete_reply_preserves_new_fork(
+    fake_stack, lifecycle_rpc_spy, monkeypatch, shared, cancel
+):
+    client, fakes = fake_stack
+    async with (
+        AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, run_id="first")) as fleet,
+        AsyncSandboxFleet(
+            FleetConfig(endpoint=client.endpoint, run_id="other"),
+            driver=fleet.backend if shared else None,
+        ) as other,
+    ):
+        seed = await other.acquire(TASK)
+        old = await fleet.acquire(TASK)
+        sid = old.sandbox_id
+        fakes.environments.delete_fail.add(sid)
+        with pytest.raises(InfrastructureError):
+            await fleet.teardown()
+        fakes.environments.delete_fail.clear()
+        delete = fleet.backend.client.delete
+        landed, resume = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            await delete(*args, **kwargs)
+            if not landed.is_set():
+                landed.set()
+                await asyncio.wait_for(resume.wait(), timeout=5)
+                raise TimeoutError("lost delete reply")
+
+        monkeypatch.setattr(fleet.backend.client, "delete", delayed)
+        release = asyncio.create_task(fleet.release_all())
+        try:
+            await asyncio.wait_for(landed.wait(), timeout=5)
+            child, = await other.fork(seed, ids=[sid])
+        finally:
+            if cancel:
+                release.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await release
+            else:
+                resume.set()
+                await release
+        await asyncio.gather(*list(fleet.backend._background_deletes))
+        await fleet.release_all()
+        assert lifecycle_rpc_spy == ([], [sid, sid])
+        assert ("ate-env", sid) in fakes.environments.environments
+        await other.release(child)
+        assert ("ate-env", sid) not in fakes.environments.environments
+
+
 async def test_fl12_cancel_setup_yields_to_background_delete(fake_stack, monkeypatch):
     client, fakes = fake_stack
     entered = asyncio.Event()

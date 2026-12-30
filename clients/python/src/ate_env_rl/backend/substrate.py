@@ -30,7 +30,7 @@ import weakref
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import grpc
@@ -1755,6 +1755,7 @@ class SubstrateBackendDriver(BackendDriver):
                         previous = self._owned_actors.get(actor_id)
                         if previous is not None:
                             instance.recycle_count = previous.recycle_count
+                            instance._lifetime.create_time = previous._lifetime.create_time
                         run_reaped = self._run_reaped_since(run_id, entry_teardowns)
                         if run_reaped:
                             self._own_for_any_reap(actor_id, instance)
@@ -1818,11 +1819,12 @@ class SubstrateBackendDriver(BackendDriver):
                     self._inflight_cold_creates += 1
                 cold_counted = True
                 create_started_at = self._ttl.now()
+                created_env = None
                 try:
                     try:
                         for attempt in range(4):
                             try:
-                                await self._client_for(actor_id).create(
+                                created_env = await self._client_for(actor_id).create(
                                     actor_id,
                                     template_name=None if source_snapshot is not None else template_id,
                                     atespace=self.atespace,
@@ -1977,6 +1979,7 @@ class SubstrateBackendDriver(BackendDriver):
                         source_snapshot=source_snapshot,
                         recyclable=False if source_snapshot is not None else None,
                     )
+                    instance._lifetime.create_time = getattr(created_env, "_create_time", None)
                     # The key computed before the create, as for a warm claim (FL-27).
                     instance.egress_policy_key = pool_key[2]
                     instance.metadata["claim_source"] = claim_source
@@ -2184,6 +2187,7 @@ class SubstrateBackendDriver(BackendDriver):
                     recyclable=False,
                     include_labels=False,
                 )
+                inst._lifetime.create_time = getattr(env, "_create_time", None)
                 inst.metadata["claim_source"] = "direct"
                 instances.append(inst)
             with self._lock:
@@ -2382,6 +2386,7 @@ class SubstrateBackendDriver(BackendDriver):
                 raise
 
         entered_suspends: set[str] = set()
+        create_times: dict[str, datetime | None] = {}
 
         async def _suspend_and_pool(actor_id: str) -> None:
             entered_suspends.add(actor_id)
@@ -2437,6 +2442,7 @@ class SubstrateBackendDriver(BackendDriver):
                     egress_policy=egress_policy,
                     source_snapshot=source_snapshot,
                 )
+                self._owned_actors[actor_id]._lifetime.create_time = create_times.get(actor_id)
                 if not (torn_down or drained):
                     self._warm_paused_pool.setdefault(pool_key, []).append(actor_id)
             if torn_down or drained:
@@ -2486,7 +2492,7 @@ class SubstrateBackendDriver(BackendDriver):
                     try:
                         drv_tok = in_driver_span.set(True)
                         try:
-                            await self._client_for(actor_id).create(
+                            created_env = await self._client_for(actor_id).create(
                                 actor_id,
                                 template_name=None if source_snapshot is not None else template_id,
                                 atespace=self.atespace,
@@ -2501,6 +2507,7 @@ class SubstrateBackendDriver(BackendDriver):
                                     else {}
                                 ),
                             )
+                            create_times[actor_id] = getattr(created_env, "_create_time", None)
                         finally:
                             in_driver_span.reset(drv_tok)
                     except FailedPreconditionError as e:
@@ -2731,6 +2738,7 @@ class SubstrateBackendDriver(BackendDriver):
                         egress_policy=egress_policy,
                         source_snapshot=source_snapshot,
                     )
+                    self._owned_actors[aid]._lifetime.create_time = create_times.get(aid)
                     if not (torn_down or drained):
                         self._warm_paused_pool.setdefault(pool_key, []).append(aid)
             if torn_down or drained:
@@ -2966,7 +2974,7 @@ class SubstrateBackendDriver(BackendDriver):
                 restore_on_cancel=can_restore_on_cancel,
                 teardown_gen=delete_seq,
             )
-            await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
+            await self._delete_owned(actor_id, owner)
         except NotFoundError:
             pass
         except Exception as e:
@@ -2993,6 +3001,31 @@ class SubstrateBackendDriver(BackendDriver):
         with self._lock:
             self._record_delete_locked(actor_id, owner)
         return True
+
+    async def _delete_owned(self, actor_id: str, owner: RawSandboxInstance | None) -> None:
+        """A lost reply may mean the name now belongs to another actor.
+
+        Get and Delete are separate RPCs. This detects observed replacements,
+        not a replacement racing the final RPC. No extra call on first delete.
+        """
+        client = self._client_for(actor_id)
+        if owner is not None:
+            lifetime = owner._lifetime
+            if lifetime.delete_attempted and (
+                lifetime.create_time is not None or isinstance(client, Client)
+            ):
+                info = await client.get(actor_id, atespace=self.atespace)
+                if lifetime.create_time is None or info.create_time is None:
+                    raise InfrastructureError(f"Cannot verify creation time for {actor_id}")
+                if lifetime.create_time != info.create_time:
+                    raise NotFoundError(f"Original environment {actor_id} was replaced")
+            with self._lock:
+                current = self._owned_actors.get(actor_id)
+                if lifetime.deleted or (current is not None and current._lifetime is not lifetime):
+                    raise NotFoundError(f"Original environment {actor_id} is no longer owned")
+                lifetime.delete_attempted = True
+                lifetime.delete_only = True
+        await client.delete(actor_id, atespace=self.atespace)
 
     def _record_delete_locked(self, actor_id: str, owner: RawSandboxInstance | None) -> None:
         """Retire this claim and its cleanup copies, never a new fork with the same ID."""
@@ -3022,6 +3055,10 @@ class SubstrateBackendDriver(BackendDriver):
         callers do not re-read teardown state under a second lock hold.
         """
         with self._lock:
+            current = self._owned_actors.get(actor_id)
+            if current is not None and current._lifetime is not instance._lifetime:
+                instance._lifetime.deleted = True
+                return False
             torn_down = teardowns is None or self._closing or not self._may_pool(teardowns)
             if torn_down:
                 self._own_for_any_reap(actor_id, instance)
@@ -3440,7 +3477,7 @@ class SubstrateBackendDriver(BackendDriver):
                 # A delete may have landed before its response. Never send
                 # another RPC by ID while the reap owns this claim.
                 if claim.instance is not None and claim.instance._lifetime.reaping:
-                    claim.instance._lifetime.delete_only = True
+                    claim.instance._lifetime.release_deferred = True
                     claim.state = "pending"
                     return
                 if self._has_pending_background_delete_locked(instance_id):
@@ -3527,7 +3564,10 @@ class SubstrateBackendDriver(BackendDriver):
                     restore_on_cancel=can_restore_on_cancel,
                     teardown_gen=delete_seq,
                 )
-                await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
+                owner = instance
+                if owner is None and claim is not None and claim.instance_id == instance_id:
+                    owner = claim.instance
+                await self._delete_owned(instance_id, owner)
             except NotFoundError:
                 logger.info("Environment %s was already deleted", instance_id)
             except BaseException as exc:
@@ -3651,7 +3691,7 @@ class SubstrateBackendDriver(BackendDriver):
                     self._stop_if_closing()
                     failed = False
                     try:
-                        await self._client_for(aid).delete(aid, atespace=self.atespace)
+                        await self._delete_owned(aid, owners[aid])
                         async with reap_lock:
                             reaped_count += 1
                     except NotFoundError:
@@ -3666,7 +3706,7 @@ class SubstrateBackendDriver(BackendDriver):
                         if not failed:
                             self._record_delete_locked(aid, owner)
                         elif owner is not None and self._owned_actors.get(aid) is owner:
-                            if owner._lifetime.delete_only:
+                            if owner._lifetime.release_deferred:
                                 # A concurrent release deferred to us. Keep
                                 # its failed delete retryable by any reap.
                                 self._own_for_any_reap(aid, owner)
