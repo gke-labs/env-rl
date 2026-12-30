@@ -35,9 +35,9 @@ import (
 
 	"cloud.google.com/go/compute/metadata"
 	"cloud.google.com/go/storage"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/reporter"
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/reporter"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 	"go.ate.dev/substrate/pkg/client/clientset/versioned"
 	"go.opentelemetry.io/otel"
 	"k8s.io/client-go/kubernetes"

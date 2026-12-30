@@ -20,7 +20,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // MetricBound defines optional absolute and relative bounds for a custom metric.

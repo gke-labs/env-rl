@@ -23,7 +23,8 @@ What it does:
   5. Compiles container images (ateworker-gvisor, ate-env-api, ate-env-guest, ate-env-reporter, ate-env) using ko to target registry.
   6. Applies Kubernetes manifests (atespace, access policy, caller auth Secret, WorkerPool, and ate-env-api with metrics
      and its NetworkPolicy, whose API port admits only the namespace ate-env-mh13-probe). ate-env-api keeps the
-     manifest's default --api-tls=podcert and serves TLS (CA-19).
+     manifest's default --api-tls=podcert and serves TLS (CA-19). With TG39_TEMPLATE_GC=1 it also passes
+     --api-template-gc-idle=1h and --api-template-gc-failed-idle=20m.
   7. Registers the ActorTemplate (snapshots under the cluster snapshot location) with an environment marker, and waits for its golden snapshot.
      Reads the securityContext back from the live ate-env-api pods (MH-5), and dry-runs the
      ate-env-api and ate-env-reporter Deployments into a fresh namespace under Pod Security
@@ -38,16 +39,29 @@ What it does:
      Then runs the resume tests (RS-30, RS-31): a process survives a suspend, and Go Run and Python shell() return
      the whole output of a command that a second client suspends. With RS32_ROUTE_TIMEOUT=1 it lowers the router's
      --route-timeout to 30s, runs the RS-32 tests, and restores the router.
+     Then runs the interactive attach checks (AT-33, AT-34) with bin/ate-env under a PTY: initial size
+     (30x100), resize (40x120), exit 7 and restored terminal state, then a session that sets a shell
+     variable and prints before SuspendEnvironment, prints the variable once after it, and exits 0.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
       Reads the securityContext back from the live ate-env-reporter pod (MH-5).
-  11. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
-      NetworkPolicy, which the OIDC flag refuses. Caller pods in ate-env-ca21 run the ate-env CLI with projected
+  11. With TG39_TEMPLATE_GC=1, runs the derived-template GC check (TG-39): creates two environments with
+      distinct missing digests in the local registry (one deleted by the caller, one given time_to_live
+      with no caller delete), closes the port-forward, confirms the deadline sweep removes the TTL
+      environment, and waits one shared window of 20m plus up to 5m30s (plus 60s delete RPC grace)
+      until both derived templates, their golden actors, golden tags, and template record ConfigMaps
+      are gone.
+  12. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer, a policy, and
+      --network-policy with --network-policy-kube-api for the cluster API server endpoints. Caller pods in ate-env-ca21 run the ate-env CLI with projected
       ServiceAccount tokens: the bound one creates an environment in the namespace's atespace and gets
       PermissionDenied in another, an unbound one gets PermissionDenied, and another audience Unauthenticated (CA-21).
+      The redeploy also has the port proxy and the key Secret of port capabilities. With a token of the bound
+      ServiceAccount, test_ca76_kind_oidc_minted_capability mints a capability, echoes over a WebSocket through
+      the port proxy, and gets PermissionDenied for a mint in another atespace (CA-76).
       A KEEP_CLUSTER cluster ends with this deployment.
 
 When it runs:
   - CI: .github/workflows/ci.yaml in job `e2e-kind` on PR and push to main.
+  - CI: .github/workflows/template-gc-e2e.yaml in job `template-gc-e2e` (weekly, on demand, and on PRs changing that workflow) with TG39_TEMPLATE_GC=1.
   - Wrapped by `make ci-e2e`.
   - Nix app: `nix run .#ci-e2e` (or `nix develop -c ci-e2e`).
 
@@ -78,6 +92,7 @@ Environment variables:
   PYTEST_BIN                      (auto)              Path to pytest binary or python test runner
   HARBOR_PYTEST_BIN               (auto)              Path to pytest binary with harbor installed (defaults to .#python-env-harbor or host PATH)
   RS32_ROUTE_TIMEOUT              0                   Set to 1 to run RS-32 with the router's --route-timeout lowered to 30s
+  TG39_TEMPLATE_GC                0                   Set to 1 to enable template GC (1h idle, 20m failed idle) and run TG-39 (about 26 min)
 
 Outputs / exit codes:
   - Provisions test cluster and Docker containers; publishes images to target registry.
@@ -104,19 +119,31 @@ import argparse
 import base64
 import concurrent.futures
 import contextlib
+import errno
+import fcntl
 import ipaddress
 import json
 import os
+import pty
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lib
@@ -323,6 +350,8 @@ def deploy_manifests(
     ns: str,
     tmpl: str,
     imgs: dict[str, str],
+    *,
+    template_gc: bool = False,
 ) -> str:
     ctl_str, env_str = str(ate_ctl), str(ate_env)
     lib.step("Ensuring atespace and access-policy in Substrate...")
@@ -411,6 +440,14 @@ def deploy_manifests(
                 "--port-proxy-atespaces",
                 ns,
                 "--environment-metadata",
+                *(
+                    [
+                        f"--api-template-gc-idle={TG39_GC_IDLE}",
+                        f"--api-template-gc-failed-idle={TG39_GC_FAILED_IDLE}",
+                    ]
+                    if template_gc
+                    else []
+                ),
                 "--default-egress-policy-file",
                 str(policy_file),
                 # CA-19: no --api-tls, so ate-env-api serves TLS with the
@@ -1071,6 +1108,11 @@ CA21_OTHER_ATESPACE = "ca21-other"
 CA21_TOKEN_PATH = "/var/run/secrets/ca21/token"
 CA21_CA_PATH = "/run/servicedns-ca/trust-bundle.pem"
 CA21_POD_TIMEOUT = 180.0
+# CA-76 (docs/plans/caller-auth/port-capabilities.md): the same phase deploys
+# the key Secret of v2 port capabilities and the port proxy, and the bound
+# ServiceAccount mints a capability and opens a WebSocket with it.
+CA76_SECRET = "ate-env-api-port-capability"
+CA76_TEST = "test_ca76_kind_oidc_minted_capability"
 
 
 def ca21_principal(sa: str) -> str:
@@ -1224,18 +1266,84 @@ def ca21_run_callers(kctl: list[str], cases: list[tuple[str, dict, list[str] | N
     return failures, codes
 
 
-def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str, imgs: dict[str, str]) -> None:
-    """CA-21: OIDC with the cluster's issuer and a policy, in Kind.
+def ensure_ca76_key_secret(kctl: list[str], ate_env: Path, ns: str) -> None:
+    """Creates the Secret CA76_SECRET of `ate-env manifest
+    port-capability-secret` in ns unless it exists. Each run of the command
+    prints a new key, so a rerun on REUSE_CLUSTER keeps the key that the pods
+    mount. After a change of the key file format, delete the Secret by hand:
+    kubectl -n <ns> delete secret ate-env-api-port-capability."""
+    if lib.run(*kctl, "-n", ns, "get", "secret", CA76_SECRET, check=False).returncode == 0:
+        return
+    secret = lib.run(str(ate_env), "manifest", "port-capability-secret", "--namespace", ns, "--name", CA76_SECRET).stdout
+    lib.run(*kctl, "create", "-f", "-", input=secret)
+
+
+def check_ca76_minted_capability(root: Path, target: KindTarget, ns: str, tmpl: str, port: int, ca_pem: str) -> None:
+    """CA-76: a pod's OIDC principal mints a port capability, in Kind.
+
+    It runs CA76_TEST of test_full_stack.py over a port-forward and TLS as
+    run_tests does. Its token is a TokenRequest of CA21_BOUND_SA for
+    CA21_AUDIENCE, thus the client calls as the OIDC principal of a pod of
+    that ServiceAccount, as ca21-create does in CA-21. The test mints in
+    CA21_OTHER_ATESPACE and expects PermissionDenied, then mints for port 8888
+    of an environment in ns, echoes a message over a WebSocket through the
+    port proxy, and gets 401 with a changed MAC. Its echo server needs
+    python3, thus it does not run without a rootfs image, like the
+    create-from-image test.
+    """
+    if not target.rootfs_image:
+        lib.step("WARNING: CA-76 NOT RUN: the echo server needs python3 from ATE_ENV_ROOTFS_IMAGE")
+        return
+    lib.step("CA-76: an OIDC principal mints a port capability and opens a WebSocket with it...")
+    kctl = ["kubectl", f"--context={target.context}"]
+    token = lib.run(
+        *kctl, "-n", CA21_NS, "create", "token", CA21_BOUND_SA, "--audience", CA21_AUDIENCE,
+        "--duration", "10m",
+    ).stdout.strip()
+    with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+        ca_file = Path(ca_dir) / "ca.pem"
+        ca_file.write_text(ca_pem)
+        env = dict(
+            os.environ,
+            NAMESPACE=ns,
+            ATE_ENV_API_TARGET=f"https://127.0.0.1:{port}",
+            SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+            SUBSTRATE_ENV_AUTH_TOKEN=token,
+            ATE_ENV_TEMPLATE=tmpl,
+            ATE_ENV_ROOTFS_IMAGE=target.rootfs_image,
+            ATE_ENV_CA76_PRINCIPAL=ca21_principal(CA21_BOUND_SA),
+            ATE_ENV_CA76_DENIED_ATESPACE=CA21_OTHER_ATESPACE,
+            REPO_ROOT=str(root),
+        )
+        junit = Path(ca_dir) / f"{CA76_TEST}.xml"
+        res = lib.run(
+            *pytest_cmd(), str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", "-rs", "-k", CA76_TEST,
+            f"--junitxml={junit}", env=env, capture=False, check=False,
+        )
+        if res.returncode != 0:
+            api_logs = lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=100", check=False).stdout
+            raise RuntimeError(f"CA-76: pytest -k {CA76_TEST} exited {res.returncode}\nate-env-api logs:\n{api_logs}")
+        require_ran(junit, CA76_TEST)
+
+
+def check_ca21_oidc_policy(
+    root: Path, target: KindTarget, ate_env: Path, ns: str, tmpl: str, imgs: dict[str, str], port: int, ca_pem: str
+) -> None:
+    """CA-21: OIDC with the cluster's issuer and a policy, in Kind, then
+    CA-76 under the same deployment.
 
     It redeploys ate-env-api in ns with --api-tls podcert,
-    --api-oidc-config-file for the cluster's own issuer and
-    --api-authz-policy-file (ca21_policy). The render keeps the template, the
-    images and WORKER_REPLICAS of deploy_manifests and drops its other flags
-    (metrics, port proxy, environment metadata, default egress policy), which
-    the create does not need. `ate-env manifest` refuses the OIDC flag with
-    --network-policy, so this phase renders no NetworkPolicy and deletes the
-    one of MH-13. It runs after every other check for that reason, and a
-    KEEP_CLUSTER cluster ends with this deployment.
+    --api-oidc-config-file for the cluster's own issuer,
+    --api-authz-policy-file (ca21_policy), --port-proxy-atespaces ns,
+    --api-port-capability-secret CA76_SECRET (which it creates first), and
+    --network-policy with --network-policy-kube-api for the cluster API
+    server endpoints. The render keeps the template, the images and
+    WORKER_REPLICAS of deploy_manifests and drops its other flags (metrics,
+    environment metadata, template GC, default egress policy,
+    --network-policy-ingress-namespaces), which neither check needs. It runs
+    after every other check, and a KEEP_CLUSTER cluster ends with this
+    deployment.
     Caller pods in CA21_NS run the ate-env CLI against the Service over TLS
     with projected ServiceAccount tokens:
     - the bound ServiceAccount creates an environment in ns, and gets
@@ -1244,11 +1352,16 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
     - a token of the bound ServiceAccount with another audience gets
       Unauthenticated.
     The bound ServiceAccount then deletes its environment when it created one.
+    When every caller passed, check_ca76_minted_capability runs before the
+    namespace CA21_NS is deleted.
     """
     lib.step("CA-21: redeploying ate-env-api with an OIDC provider for the cluster's issuer and a policy...")
     kctl = ["kubectl", f"--context={target.context}"]
     issuer = json.loads(lib.run(*kctl, "get", "--raw", "/.well-known/openid-configuration").stdout)["issuer"]
     lib.step(f"  cluster issuer: {issuer}")
+    kube_api = kube_api_endpoints(
+        json.loads(lib.run(*kctl, "-n", "default", "get", "endpointslice", "kubernetes", "-o", "json").stdout)
+    )
     with tempfile.TemporaryDirectory() as tmp_dir:
         oidc_file, policy_file = Path(tmp_dir) / "oidc.yaml", Path(tmp_dir) / "policy.yaml"
         # JSON is valid YAML.
@@ -1260,8 +1373,12 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
             "--api-tls", "podcert",
             "--api-oidc-config-file", str(oidc_file),
             "--api-authz-policy-file", str(policy_file),
+            "--port-proxy-atespaces", ns,
+            "--api-port-capability-secret", CA76_SECRET,
+            "--network-policy",
+            *[arg for ep in kube_api for arg in ("--network-policy-kube-api", ep)],
         ).stdout
-    lib.run(*kctl, "-n", ns, "delete", "networkpolicy", "ate-env-api", "--ignore-not-found")
+    ensure_ca76_key_secret(kctl, ate_env, ns)
     lib.run(*kctl, "apply", "-f", "-", input=manifest)
     lib.run(*kctl, "-n", ns, "rollout", "status", "deploy/ate-env-api", "--timeout=180s", capture=False)
 
@@ -1306,6 +1423,7 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
             # ate-env-api logs why it refused a token, e.g. a failed key fetch.
             api_logs = lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=100", check=False).stdout
             raise RuntimeError("CA-21: OIDC callers under the policy:\n" + "\n".join(failures) + "\nate-env-api logs:\n" + api_logs)
+        check_ca76_minted_capability(root, target, ns, tmpl, port, ca_pem)
     finally:
         lib.run(*kctl, "delete", "namespace", CA21_NS, "--ignore-not-found", "--wait=false", check=False)
 
@@ -1436,6 +1554,1647 @@ def check_rs_resumable_exec(
             raise
 
 
+# AT-33 and AT-34 (docs/plans/interactive-attach): run bin/ate-env <id> attach
+# under pty.fork() so the CLI owns the PTY as its controlling terminal and
+# TIOCSWINSZ on the master descriptor raises a real SIGWINCH.
+AT_INITIAL_SIZE = (30, 100)
+AT_RESIZED_SIZE = (40, 120)
+# First attach wakes a newly created actor, matching the 180s E2E ready budget.
+AT_START_TIMEOUT = 180.0
+AT_STEP_TIMEOUT = 60.0
+AT_RESUME_TIMEOUT = 180.0
+AT_CLI_TIMEOUT = 30.0
+AT_POLL_INTERVAL = 0.25
+AT_RESUME_POLL_INTERVAL = 0.5
+AT_STOP_GRACE = 10.0
+AT_HANDSHAKE_TIMEOUT = 10.0
+AT_POST_EXIT_DRAIN_TIMEOUT = 0.5
+AT_DIAG_OUTPUT_BYTES = 4096
+AT_MAX_OUTPUT_BYTES = 1 << 20
+# AT-34 sets an unexported shell variable before the suspend and prints its
+# value after the resume. A reconnect that starts a fresh shell prints an empty
+# value, so the check fails when the original shell state is gone.
+AT34_STATE_VALUE = b"KEPT"
+AT34_BEFORE_CMD = b"at34_state=KEPT; printf 'AT34_BEFORE_%s\\n' \"$at34_state\"\n"
+AT34_BEFORE_MARKER = b"AT34_BEFORE_" + AT34_STATE_VALUE
+AT34_AFTER_CMD = b"printf 'AT34_AFTER_%s\\n' \"$at34_state\"\n"
+AT34_AFTER_MARKER = b"AT34_AFTER_" + AT34_STATE_VALUE
+# Optional leading CSI sequences cover readline bracketed-paste toggles such as
+# ESC[?2004l right before a command's output line.
+_AT_LINE_PREFIX = rb"(?:^|[\r\n])(?:\x1b\[[0-?]*[ -/]*[@-~])*"
+_AT_STTY_SIZE_RE = re.compile(_AT_LINE_PREFIX + rb"(\d+) (\d+)\r?\n")
+_AT34_BEFORE_RE = re.compile(_AT_LINE_PREFIX + re.escape(AT34_BEFORE_MARKER) + rb"\r?\n")
+# Matches any value, so a lost variable fails with its own message instead of a timeout.
+_AT34_AFTER_RE = re.compile(_AT_LINE_PREFIX + rb"AT34_AFTER_([A-Za-z0-9]*)\r?\n")
+_AT_WAIT_SLICE = 0.05
+_AT_CLEANUP_DRAIN_CHUNK = 65536
+
+
+def _close_fd(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _set_pty_size(fd: int, rows: int, cols: int) -> None:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def _format_wait_status(status: int | None) -> str:
+    if status is None:
+        return "still running"
+    if os.WIFEXITED(status):
+        return f"exit code {os.WEXITSTATUS(status)}"
+    if os.WIFSIGNALED(status):
+        return f"signal {os.WTERMSIG(status)}"
+    return f"raw wait status {status}"
+
+
+def _poll_fd(fd: int, events: int, timeout: float) -> int:
+    poller = select.poll()
+    poller.register(fd, events)
+    ready = poller.poll(max(0.0, timeout) * 1000.0)
+    return ready[0][1] if ready else 0
+
+
+def _read_pipe_all(fd: int, timeout: float, limit: int = 4096) -> bytes:
+    """Reads fd until EOF within timeout seconds."""
+    os.set_blocking(fd, False)
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"timed out reading PTY slave path after {timeout:g}s")
+        if not _poll_fd(fd, select.POLLIN, remaining):
+            continue
+        try:
+            chunk = os.read(fd, 256)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return bytes(data)
+        data.extend(chunk)
+        if len(data) > limit:
+            raise RuntimeError(f"PTY slave path exceeded {limit} bytes")
+
+
+def _exec_pty_child(argv: list[str], env: dict[str, str], info_r: int, info_w: int, go_r: int, go_w: int) -> None:
+    """Child side of _open_pty_session. Always calls execve or os._exit."""
+    try:
+        os.close(info_r)
+        os.close(go_w)
+        view = memoryview(os.fsencode(os.ttyname(0)))
+        while view:
+            view = view[os.write(info_w, view):]
+        os.close(info_w)
+        go = os.read(go_r, 1)
+        os.close(go_r)
+        if go != b"1":
+            os._exit(126)
+        os.execve(argv[0], argv, env)
+    except BaseException as exc:  # noqa: BLE001 - forked child must exit without unwinding into parent cleanup
+        try:
+            os.write(2, f"pty child setup/exec failed: {exc}\n".encode("utf-8", "replace"))
+        finally:
+            os._exit(127)
+
+
+class _PTYSession:
+    """Manages a child started under pty.fork() and its master and slave fds.
+
+    Keeping a non-controlling slave fd open preserves the slave side until final
+    termios is read after the child exits. Reads use non-blocking I/O with
+    select.poll and waitpid(WNOHANG) so the open slave fd never blocks waiting
+    for EIO.
+    """
+
+    def __init__(self, pid: int, master_fd: int) -> None:
+        self.pid = pid
+        self._master_fd: int | None = master_fd
+        self._slave_fd: int | None = None
+        self.initial_termios: list[Any] | None = None
+        self.final_termios: list[Any] | None = None
+        self.output = bytearray()
+        self.status: int | None = None
+        self._eof = False
+
+    def poll(self) -> int | None:
+        if self.status is None:
+            waited, status = os.waitpid(self.pid, os.WNOHANG)
+            if waited != 0:
+                self.status = status
+        return self.status
+
+    def diagnostics(self) -> str:
+        total = len(self.output)
+        if total > AT_DIAG_OUTPUT_BYTES:
+            omitted = total - AT_DIAG_OUTPUT_BYTES
+            tail = bytes(self.output[-AT_DIAG_OUTPUT_BYTES:])
+            prefix = f"... ({omitted} earlier bytes omitted) "
+        else:
+            tail = bytes(self.output)
+            prefix = ""
+        rendered = repr(tail.decode("utf-8", errors="replace"))
+        return f"status: {_format_wait_status(self.status)}, output: {prefix}{rendered}"
+
+    def drain(self, *, enforce_limit: bool = True) -> None:
+        """Reads currently available bytes from the PTY master without blocking."""
+        if self._master_fd is None or self._eof:
+            return
+        read_bytes = 0
+        while True:
+            try:
+                chunk = os.read(self._master_fd, 4096)
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    self._eof = True
+                    return
+                raise
+            if not chunk:
+                self._eof = True
+                return
+            read_bytes += len(chunk)
+            if len(self.output) + len(chunk) > AT_MAX_OUTPUT_BYTES:
+                keep = max(0, AT_MAX_OUTPUT_BYTES - len(self.output))
+                self.output.extend(chunk[:keep])
+                if enforce_limit:
+                    raise RuntimeError(
+                        f"PTY output exceeded {AT_MAX_OUTPUT_BYTES} bytes ({self.diagnostics()})"
+                    )
+            else:
+                self.output.extend(chunk)
+            if not enforce_limit and read_bytes >= _AT_CLEANUP_DRAIN_CHUNK:
+                return
+
+    def _drain_after_exit(self, *, strict: bool) -> None:
+        self.drain(enforce_limit=strict)
+        # Wait briefly with the slave fd open so the kernel PTY flip buffer can
+        # flush bytes written right before exit before closing triggers EIO.
+        if self._master_fd is not None and not self._eof and _poll_fd(self._master_fd, select.POLLIN, _AT_WAIT_SLICE):
+            self.drain(enforce_limit=strict)
+        if self._slave_fd is not None:
+            try:
+                if self.final_termios is None:
+                    try:
+                        self.final_termios = termios.tcgetattr(self._slave_fd)
+                    except termios.error as exc:
+                        if strict:
+                            raise RuntimeError(
+                                f"reading final PTY termios failed: {exc} ({self.diagnostics()})"
+                            ) from exc
+            finally:
+                fd, self._slave_fd = self._slave_fd, None
+                _close_fd(fd)
+        if self._master_fd is None or self._eof:
+            return
+        deadline = time.monotonic() + AT_POST_EXIT_DRAIN_TIMEOUT
+        while not self._eof:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if _poll_fd(self._master_fd, select.POLLIN, remaining):
+                self.drain(enforce_limit=strict)
+
+    def _wait_slice(self, remaining: float) -> None:
+        wait = min(_AT_WAIT_SLICE, remaining)
+        if self._master_fd is not None and not self._eof:
+            _poll_fd(self._master_fd, select.POLLIN, wait)
+        else:
+            time.sleep(wait)
+
+    def require_alive(self, what: str) -> None:
+        self.drain()
+        if self.poll() is not None:
+            self._drain_after_exit(strict=False)
+            raise RuntimeError(f"{what} ({self.diagnostics()})")
+
+    def sleep_alive(self, duration: float, *, what: str) -> None:
+        deadline = time.monotonic() + duration
+        while True:
+            self.require_alive(f"{what}: attach exited early")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._wait_slice(remaining)
+
+    def _wait_for(self, pred: Callable[[], Any], *, timeout: float, what: str) -> Any:
+        deadline = time.monotonic() + timeout
+        while True:
+            self.require_alive(f"{what}: attach exited early")
+            if (found := pred()) is not None:
+                return found
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{what}: timed out after {timeout:g}s ({self.diagnostics()})")
+            self._wait_slice(remaining)
+
+    def wait_for_output(self, *, timeout: float, what: str) -> None:
+        self._wait_for(lambda: True if self.output else None, timeout=timeout, what=what)
+
+    def wait_for_line(self, pattern: re.Pattern[bytes], *, start: int, timeout: float, what: str) -> re.Match[bytes]:
+        def find() -> re.Match[bytes] | None:
+            # Search the full buffer so ^ matches only byte 0, and step back one
+            # byte when start follows a line break so [\r\n] can anchor on it.
+            pos = start - 1 if start > 0 and self.output[start - 1] in (10, 13) else start
+            return pattern.search(self.output, pos)
+
+        return self._wait_for(find, timeout=timeout, what=what)
+
+    def resize(self, rows: int, cols: int) -> None:
+        if self._master_fd is None:
+            raise RuntimeError(f"PTY master is closed ({self.diagnostics()})")
+        _set_pty_size(self._master_fd, rows, cols)
+
+    def send(self, data: bytes, *, timeout: float, what: str) -> None:
+        if self._master_fd is None:
+            raise RuntimeError(f"{what}: PTY master is closed ({self.diagnostics()})")
+        deadline = time.monotonic() + timeout
+        view = memoryview(data)
+        while view:
+            self.require_alive(f"{what}: attach exited before input was sent")
+            try:
+                written = os.write(self._master_fd, view)
+            except BlockingIOError:
+                written = 0
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    self.poll()
+                    self._drain_after_exit(strict=False)
+                    raise RuntimeError(f"{what}: PTY write failed with EIO ({self.diagnostics()})") from exc
+                raise
+            if written > 0:
+                view = view[written:]
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{what}: timed out writing to PTY after {timeout:g}s ({self.diagnostics()})")
+            events = select.POLLOUT | (0 if self._eof else select.POLLIN)
+            _poll_fd(self._master_fd, events, min(_AT_WAIT_SLICE, remaining))
+
+    def wait_exit(self, *, timeout: float, what: str) -> int:
+        deadline = time.monotonic() + timeout
+        while True:
+            self.drain()
+            if (status := self.poll()) is not None:
+                self._drain_after_exit(strict=True)
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"{what}: timed out waiting for attach to exit after {timeout:g}s ({self.diagnostics()})"
+                )
+            self._wait_slice(remaining)
+
+    def _signal_group(self, sig: int) -> None:
+        try:
+            os.killpg(self.pid, sig)
+        except ProcessLookupError:
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def _stop_child(self) -> None:
+        try:
+            self._signal_group(signal.SIGTERM)
+            deadline = time.monotonic() + AT_STOP_GRACE
+            while self.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait = min(_AT_WAIT_SLICE, remaining)
+                if self._master_fd is not None and not self._eof:
+                    if _poll_fd(self._master_fd, select.POLLIN, wait):
+                        try:
+                            self.drain(enforce_limit=False)
+                        except OSError:
+                            self._eof = True
+                else:
+                    time.sleep(wait)
+        finally:
+            if self.poll() is None:
+                self._signal_group(signal.SIGKILL)
+                _, self.status = os.waitpid(self.pid, 0)
+
+    def close(self) -> None:
+        try:
+            if self.poll() is None:
+                self._stop_child()
+        finally:
+            slave_fd, self._slave_fd = self._slave_fd, None
+            master_fd, self._master_fd = self._master_fd, None
+            _close_fd(slave_fd)
+            _close_fd(master_fd)
+
+
+@contextlib.contextmanager
+def _open_pty_session(argv: list[str], env: dict[str, str], rows: int, cols: int):
+    """Starts argv under pty.fork() at (rows, cols) and yields a _PTYSession.
+
+    The child sends its slave path and waits on a pipe before execve. The parent
+    opens a non-controlling slave fd, sets TIOCSWINSZ, and saves initial termios
+    before releasing the child, avoiding a race with ate-env reading the size or
+    entering raw mode.
+    """
+    info_r = info_w = go_r = go_w = None
+    session: _PTYSession | None = None
+    try:
+        info_r, info_w = os.pipe()
+        go_r, go_w = os.pipe()
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            _exec_pty_child(argv, env, info_r, info_w, go_r, go_w)
+        session = _PTYSession(pid, master_fd)
+        os.set_inheritable(master_fd, False)
+        os.set_blocking(master_fd, False)
+        fd, info_w = info_w, None
+        _close_fd(fd)
+        fd, go_r = go_r, None
+        _close_fd(fd)
+        slave_path = _read_pipe_all(info_r, AT_HANDSHAKE_TIMEOUT)
+        fd, info_r = info_r, None
+        _close_fd(fd)
+        if not slave_path:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"PTY child did not report a slave path ({session.diagnostics()})")
+        session._slave_fd = os.open(slave_path, os.O_RDWR | os.O_NOCTTY)
+        _set_pty_size(master_fd, rows, cols)
+        try:
+            session.initial_termios = termios.tcgetattr(session._slave_fd)
+        except termios.error as exc:
+            raise RuntimeError(f"reading initial PTY termios failed: {exc}") from exc
+        try:
+            os.write(go_w, b"1")
+        except BrokenPipeError as exc:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"PTY child exited before exec ({session.diagnostics()})") from exc
+        fd, go_w = go_w, None
+        _close_fd(fd)
+        yield session
+    finally:
+        for fd in (info_r, info_w, go_r, go_w):
+            _close_fd(fd)
+        if session is not None:
+            session.close()
+
+
+def _require_exit_code(session: _PTYSession, status: int, want: int, label: str) -> None:
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != want:
+        raise RuntimeError(
+            f"{label}: attach ended with {_format_wait_status(status)}, want exit code {want} ({session.diagnostics()})"
+        )
+
+
+def _require_marker_once(session: _PTYSession, marker: bytes, label: str) -> None:
+    count = session.output.count(marker)
+    if count != 1:
+        raise RuntimeError(
+            f"{label}: marker {marker.decode()} appeared {count} times, want 1 ({session.diagnostics()})"
+        )
+
+
+def _check_at33_pty_session(attach_argv: list[str], cli_env: dict[str, str]) -> None:
+    """AT-33: checks initial 30x100 size, SIGWINCH resize to 40x120, exit 7,
+    and restored PTY termios."""
+    init_rows, init_cols = AT_INITIAL_SIZE
+    new_rows, new_cols = AT_RESIZED_SIZE
+    want_init = f"{init_rows} {init_cols}"
+    want_new = f"{new_rows} {new_cols}"
+    lib.step(f"  AT-33: attach at {want_init}, resize to {want_new}, exit 7, check termios...")
+    with _open_pty_session(attach_argv, cli_env, init_rows, init_cols) as session:
+        # Wait for the shell prompt so ate-env has entered raw mode before input.
+        session.wait_for_output(timeout=AT_START_TIMEOUT, what="AT-33: initial shell output")
+        session.drain()
+        mark = len(session.output)
+        session.send(b"stty size\n", timeout=AT_STEP_TIMEOUT, what="AT-33: initial stty size")
+        match = session.wait_for_line(
+            _AT_STTY_SIZE_RE, start=mark, timeout=AT_STEP_TIMEOUT, what="AT-33: initial stty size"
+        )
+        got_init = f"{match.group(1).decode()} {match.group(2).decode()}"
+        if got_init != want_init:
+            raise RuntimeError(
+                f"AT-33: initial stty size printed {got_init!r}, want {want_init!r} ({session.diagnostics()})"
+            )
+
+        session.resize(new_rows, new_cols)
+        deadline = time.monotonic() + AT_STEP_TIMEOUT
+        last_size = got_init
+
+        def remaining_or_fail() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise RuntimeError(
+                    f"AT-33: stty size stayed {last_size!r}, want {want_new!r} "
+                    f"within {AT_STEP_TIMEOUT:g}s ({session.diagnostics()})"
+                )
+            return rem
+
+        while True:
+            remaining = remaining_or_fail()
+            session.drain()
+            mark = len(session.output)
+            what = f"AT-33: stty size after resize to {want_new} within {AT_STEP_TIMEOUT:g}s (last {last_size!r})"
+            session.send(b"stty size\n", timeout=remaining, what=what)
+            match = session.wait_for_line(_AT_STTY_SIZE_RE, start=mark, timeout=remaining_or_fail(), what=what)
+            last_size = f"{match.group(1).decode()} {match.group(2).decode()}"
+            if last_size == want_new:
+                break
+            pause = min(AT_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))
+            if pause > 0:
+                session.sleep_alive(pause, what=what)
+
+        session.send(b"exit 7\n", timeout=AT_STEP_TIMEOUT, what="AT-33: exit 7")
+        status = session.wait_exit(timeout=AT_STEP_TIMEOUT, what="AT-33: exit 7")
+        _require_exit_code(session, status, 7, "AT-33")
+        if session.final_termios != session.initial_termios:
+            raise RuntimeError(
+                f"AT-33: PTY termios changed: before={session.initial_termios!r}, "
+                f"after={session.final_termios!r} ({session.diagnostics()})"
+            )
+    lib.step(f"  AT-33: passed (stty size {want_init} -> {want_new}, exit 7, termios restored)")
+
+
+def _env_status(
+    ate_env: Path, env_id: str, endpoint: str, ns: str, cli_env: dict[str, str], *, timeout: float
+) -> tuple[str, str]:
+    res = lib.run(
+        str(ate_env), "get", env_id, "--json", "--api", endpoint, "--atespace", ns, env=cli_env, timeout=timeout
+    )
+    try:
+        doc = json.loads(res.stdout)
+        if not isinstance(doc, dict):
+            raise TypeError(f"got {type(doc).__name__}, want object")
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(f"AT-34: ate-env get {env_id} --json is invalid JSON: {exc}: {res.stdout[:200]!r}") from exc
+    return str(doc.get("status") or ""), str(doc.get("crash_reason") or "")
+
+
+def _wait_for_attach_resume(
+    session: _PTYSession, ate_env: Path, env_id: str, endpoint: str, ns: str, cli_env: dict[str, str]
+) -> list[str]:
+    """Waits until the environment returns to RUNNING after a durable suspend.
+
+    GetEnvironment reads the control plane without waking the actor. Because
+    ate-env suspend commits SUSPENDED before returning, RUNNING shows that
+    Attach started a StreamProcessOutput reopen that woke the actor (RS-J).
+    Within the 4-minute output window, that reopen follows a resumable output
+    failure that already dropped the pre-suspend input stream (AT-38). RUNNING
+    does not prove the reopened output stream has settled, so a second resumable
+    failure during the next send can still drop that input stream.
+    """
+    deadline = time.monotonic() + AT_RESUME_TIMEOUT
+    seen: list[str] = []
+
+    def remaining_or_fail() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise RuntimeError(
+                f"AT-34: environment {env_id} did not return to ENVIRONMENT_STATUS_RUNNING "
+                f"within {AT_RESUME_TIMEOUT:g}s after SuspendEnvironment (statuses {seen}, {session.diagnostics()})"
+            )
+        return rem
+
+    while True:
+        session.require_alive("AT-34: attach exited while waiting for resume after SuspendEnvironment")
+        remaining = remaining_or_fail()
+        try:
+            status, crash_reason = _env_status(
+                ate_env, env_id, endpoint, ns, cli_env, timeout=min(AT_CLI_TIMEOUT, remaining)
+            )
+        except RuntimeError as exc:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"{exc} (statuses {seen}, {session.diagnostics()})") from exc
+        if not seen or seen[-1] != status:
+            seen.append(status)
+        session.require_alive("AT-34: attach exited while waiting for resume after SuspendEnvironment")
+        if status == "ENVIRONMENT_STATUS_RUNNING":
+            return seen
+        if status in ("ENVIRONMENT_STATUS_CRASHED", "ENVIRONMENT_STATUS_DELETING"):
+            detail = f" ({crash_reason})" if crash_reason else ""
+            raise RuntimeError(
+                f"AT-34: environment {env_id} became {status}{detail} after SuspendEnvironment "
+                f"(statuses {seen}, {session.diagnostics()})"
+            )
+        session.sleep_alive(
+            min(AT_RESUME_POLL_INTERVAL, remaining_or_fail()),
+            what="AT-34: waiting for resume after SuspendEnvironment",
+        )
+
+
+def _check_at34_suspend_session(
+    ate_env: Path, env_id: str, endpoint: str, ns: str, attach_argv: list[str], cli_env: dict[str, str]
+) -> None:
+    """AT-34: checks output before SuspendEnvironment, survival across suspend,
+    single-copy output after resume of a shell variable set before the suspend,
+    and exit 0."""
+    rows, cols = AT_INITIAL_SIZE
+    lib.step("  AT-34: attach across SuspendEnvironment, print once after resume, exit 0...")
+    with _open_pty_session(attach_argv, cli_env, rows, cols) as session:
+        session.wait_for_output(timeout=AT_START_TIMEOUT, what="AT-34: initial shell output")
+        session.drain()
+        before_mark = len(session.output)
+        session.send(AT34_BEFORE_CMD, timeout=AT_STEP_TIMEOUT, what="AT-34: command before suspend")
+        session.wait_for_line(
+            _AT34_BEFORE_RE, start=before_mark, timeout=AT_STEP_TIMEOUT, what="AT-34: output before suspend"
+        )
+        session.require_alive("AT-34: attach exited before SuspendEnvironment")
+
+        try:
+            lib.run(
+                str(ate_env), "suspend", env_id, "--api", endpoint, "--atespace", ns,
+                env=cli_env, timeout=AT_RESUME_TIMEOUT,
+            )
+        except RuntimeError as exc:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"AT-34: {exc} ({session.diagnostics()})") from exc
+        session.require_alive("AT-34: attach exited during SuspendEnvironment")
+        seen = _wait_for_attach_resume(session, ate_env, env_id, endpoint, ns, cli_env)
+        lib.step(f"  AT-34: statuses after suspend: {' -> '.join(seen)}")
+
+        session.drain()
+        after_mark = len(session.output)
+        session.send(AT34_AFTER_CMD, timeout=AT_STEP_TIMEOUT, what="AT-34: command after suspend")
+        after = session.wait_for_line(
+            _AT34_AFTER_RE, start=after_mark, timeout=AT_STEP_TIMEOUT, what="AT-34: output after suspend"
+        )
+        if after.group(1) != AT34_STATE_VALUE:
+            raise RuntimeError(
+                f"AT-34: shell state lost across SuspendEnvironment: printed "
+                f"AT34_AFTER_{after.group(1).decode()}, want {AT34_AFTER_MARKER.decode()}; "
+                f"attach reached a new shell ({session.diagnostics()})"
+            )
+        _require_marker_once(session, AT34_AFTER_MARKER, "AT-34")
+
+        session.send(b"exit 0\n", timeout=AT_STEP_TIMEOUT, what="AT-34: exit 0")
+        status = session.wait_exit(timeout=AT_STEP_TIMEOUT, what="AT-34: exit 0")
+        _require_exit_code(session, status, 0, "AT-34")
+        _require_marker_once(session, AT34_BEFORE_MARKER, "AT-34")
+        _require_marker_once(session, AT34_AFTER_MARKER, "AT-34")
+    lib.step("  AT-34: passed (before and after markers printed once, shell state kept, exit 0)")
+
+
+def check_at_attach(
+    target: KindTarget, ate_env: Path, ns: str, tmpl: str, port: int, auth_token: str, ca_pem: str
+) -> None:
+    """AT-33 and AT-34: interactive attach over TLS under a real PTY.
+
+    Creates one environment in ns, runs the AT-33 size/resize/exit/termios step
+    and the AT-34 suspend/resume step with bin/ate-env <id> attach, and deletes
+    the environment in finally. Prints ate-env-api logs on RuntimeError.
+    """
+    lib.step("AT-33, AT-34: running interactive attach checks under a PTY...")
+    endpoint = f"https://127.0.0.1:{port}"
+    kctl = ["kubectl", f"--context={target.context}"]
+    env_id = f"at-attach-{os.urandom(3).hex()}"
+    attach_argv = [str(ate_env), env_id, "attach", "--api", endpoint, "--atespace", ns]
+    with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+        ca_file = Path(ca_dir) / "ca.pem"
+        ca_file.write_text(ca_pem)
+        cli_env = dict(
+            os.environ,
+            SUBSTRATE_ENV_API=endpoint,
+            SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+            SUBSTRATE_ENV_AUTH_TOKEN=auth_token,
+        )
+        # ate-env refuses both SUBSTRATE_ENV_AUTH_TOKEN and
+        # SUBSTRATE_ENV_AUTH_TOKEN_FILE when neither flag is set.
+        cli_env.pop("SUBSTRATE_ENV_AUTH_TOKEN_FILE", None)
+
+        try:
+            lib.run(
+                str(ate_env), "create", env_id, "--api", endpoint, "--atespace", ns, "--template", tmpl,
+                env=cli_env, timeout=AT_STEP_TIMEOUT,
+            )
+            passed = False
+            try:
+                _check_at33_pty_session(attach_argv, cli_env)
+                _check_at34_suspend_session(ate_env, env_id, endpoint, ns, attach_argv, cli_env)
+                passed = True
+            finally:
+                delete_err = ""
+                try:
+                    deleted = lib.run(
+                        str(ate_env), "delete", env_id, "--api", endpoint, "--atespace", ns,
+                        env=cli_env, check=False, timeout=AT_STEP_TIMEOUT,
+                    )
+                    if deleted.returncode != 0:
+                        delete_err = f"exit {deleted.returncode}: {(deleted.stderr or '').strip()}"
+                except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+                    delete_err = str(exc)
+                if delete_err:
+                    if passed:
+                        raise RuntimeError(f"AT: deleting {env_id} failed ({delete_err})")
+                    lib.step(f"WARNING: AT: deleting {env_id} failed ({delete_err})")
+        except RuntimeError:
+            lib.step("AT: the logs of ate-env-api after the failure:")
+            try:
+                lib.run(
+                    *kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=200",
+                    check=False, capture=False, timeout=AT_CLI_TIMEOUT,
+                )
+            except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+                lib.step(f"WARNING: AT: reading ate-env-api logs failed: {exc}")
+            raise
+
+
+# TG-39 (docs/plans/ate-env-api/template-gc.md): opt-in check that two
+# missing-digest CreateEnvironment calls (one deleted by the caller, one removed
+# by the deadline sweep via time_to_live) leave no derived template, golden
+# actor, golden tag, or template record after one shared wait of F (20m) plus
+# up to one jittered sweep interval (5m30s). The scheduled workflow
+# .github/workflows/template-gc-e2e.yaml sets TG39_TEMPLATE_GC=1.
+TG39_TEMPLATE_GC_ENV = "TG39_TEMPLATE_GC"
+TG39_GC_IDLE = "1h"
+TG39_GC_FAILED_IDLE = "20m"
+TG39_FAILED_IDLE_SECONDS = 20 * 60.0
+# Matches envstore.TemplateSweepInterval (5m) + TemplateSweepJitter (30s).
+TG39_MAX_SWEEP_INTERVAL_SECONDS = 5 * 60.0 + 30.0
+# Practical single-sweep slack on Kind (equal to one templateGCDeleteTimeout in
+# internal/apiservice/templatesweep.go; processBatch runs deletes sequentially,
+# each capped at 60s) for normal RPC completion and one poll when a sweep
+# starts near F + 5m30s. The heartbeat check still requires the sweep to start
+# within F + 5m30s, and 60s stays well below a second sweep interval (4m30s).
+TG39_SWEEP_GRACE_SECONDS = 60.0
+# Covers minor host-to-container clock drift and RFC 3339 sub-second truncation
+# on single-node Kind (narrower than template-gc.md's 30s multi-replica bound).
+# Because observed_utc is recorded after each snapshot, a deletion in the last
+# poll interval before F can land after the premature-delete cutoff.
+TG39_CLOCK_SKEW_SECONDS = 5.0
+# Matches envstore.TemplateEpochStaleAfter (3 * 5m).
+TG39_EPOCH_STALE_SECONDS = 15 * 60.0
+# Covers one worst-case create (60s) plus one snapshot (4 * 30s) so case (b)'s
+# actor and deadline ConfigMap remain observable right after create, while the
+# 30s deadline sweep (envstore.SweepInterval) still removes it well before F.
+TG39_ENV_TTL_SECONDS = 180
+TG39_TTL_WAIT_TIMEOUT = 420.0
+TG39_GOLDEN_OBSERVE_TIMEOUT = 300.0
+TG39_SETUP_TIMEOUT = 60.0
+TG39_POLL_INTERVAL = 15.0
+# Reduces kubectl-ate port-forward churn once both golden actors have failed,
+# switching back to TG39_POLL_INTERVAL 30s before the earliest F boundary.
+TG39_IDLE_POLL_INTERVAL = 60.0
+TG39_IDLE_POLL_LEAD_SECONDS = 30.0
+TG39_RETRY_INTERVAL = 5.0
+TG39_PROGRESS_LOG_INTERVAL = 60.0
+TG39_RPC_TIMEOUT = 60.0
+TG39_CMD_TIMEOUT = 30.0
+TG39_MAX_POLL_ERRORS = 5
+TG39_EPOCH_CONFIGMAP = "ate-env-template-gc"
+TG39_TEMPLATE_LABEL = "ate-env.dev/template-atespace"
+TG39_ENV_LABEL = "ate-env.dev/atespace"
+TG39_DEADLINE_LABEL = "ate-env.dev/deadline"
+# Matches internal/apiservice/pullcheck.go (AE-44) for a missing digest,
+# omitting NAME_UNKNOWN because build_images already pushed ate-env-guest.
+_TG39_MISSING_DIGEST_RE = re.compile(r"MANIFEST_UNKNOWN|(?i:\b(?:status code:?|http)\s+404\b)")
+_TG39_LOG_FLAGS = ("--all-pods", "--all-containers", "--ignore-errors", "--pod-running-timeout=5s")
+
+# bin/ate-env create has no time_to_live flag, so both CreateEnvironment calls
+# run through ate_env_rl.Client in a short-lived subprocess. The request rides
+# on stdin and TLS/auth settings ride in the child environment, keeping e2e.py
+# stdlib-only and keeping the bearer token out of argv.
+#
+# ALREADY_EXISTS exits with _TG39_CREATE_ALREADY_EXISTS_EXIT. CreateEnvironment
+# returns it only when Substrate refused the actor create because the id is
+# taken, or when it already deleted the actor it created (egress policy
+# rollback), so no actor of this run is left and cleanup must not delete the
+# id. Every other failure, including a timeout, may have left an actor.
+_TG39_CREATE_ALREADY_EXISTS_EXIT = 3
+_TG39_CREATE_ENV_PY = """\
+import asyncio
+import json
+import sys
+
+import grpc
+from ate_env_rl import Client, RpcError
+
+
+async def main() -> int:
+    req = json.loads(sys.stdin.read())
+    async with Client(req["endpoint"]) as client:
+        try:
+            env = await client.create(
+                req["id"],
+                atespace=req["atespace"],
+                template_name=req["template"],
+                template_atespace=req["atespace"],
+                rootfs_image=req["rootfs_image"],
+                time_to_live=req["time_to_live"],
+            )
+        except RpcError as exc:
+            if exc.code != grpc.StatusCode.ALREADY_EXISTS:
+                raise
+            print(f"ALREADY_EXISTS: {exc}", file=sys.stderr)
+            return 3
+    print(json.dumps({"id": env.id, "atespace": env.atespace}))
+    return 0
+
+
+sys.exit(asyncio.run(main()))
+"""
+
+
+class _TG39PollError(RuntimeError):
+    """Raised when reading one TG-39 cluster snapshot fails."""
+
+
+@dataclass
+class _TG39Snapshot:
+    templates: dict[str, dict[str, Any]]
+    actors: dict[str, dict[str, Any]]
+    tags: dict[str, dict[str, Any]]
+    configmaps: dict[str, dict[str, Any]]
+    observed_utc: datetime
+    started_utc: datetime | None = None
+
+
+@dataclass
+class _TG39Case:
+    label: str
+    env_id: str
+    image: str
+    template: str
+    record_name: str
+    env_record_name: str
+    uid: str = ""
+    create_time: datetime | None = None
+    last_used: datetime | None = None
+    effective_last_use: datetime | None = None
+    create_started_utc: datetime | None = None
+    create_finished_utc: datetime | None = None
+    create_refused: bool = False
+    created_mono: float = 0.0
+    expire_time: datetime | None = None
+    caller_deleted: bool = False
+    env_gone_at: datetime | None = None
+    golden_seen: bool = False
+    golden_state: str = ""
+    golden_crash: str = ""
+    golden_error: str = ""
+    cleared_at: datetime | None = None
+
+    @property
+    def failed_ready(self) -> bool:
+        return self.golden_seen and self.golden_state == "ACTOR_STATE_CRASHED" and bool(self.golden_error)
+
+    def eligible_at(self) -> datetime:
+        assert self.effective_last_use is not None
+        return self.effective_last_use + timedelta(seconds=TG39_FAILED_IDLE_SECONDS)
+
+    def deadline_at(self) -> datetime:
+        return self.eligible_at() + timedelta(seconds=TG39_MAX_SWEEP_INTERVAL_SECONDS + TG39_SWEEP_GRACE_SECONDS)
+
+
+def _tg39_utc_now() -> datetime:
+    return datetime.fromtimestamp(time.time(), tz=UTC)
+
+
+def _tg39_fmt_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _tg39_parse_rfc3339(raw: Any, what: str) -> datetime:
+    """Parses an RFC 3339 timestamp (including Go's RFC3339Nano) into UTC."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise RuntimeError(f"TG-39: {what} is missing or empty ({raw!r})")
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"TG-39: {what} is invalid RFC 3339 ({raw!r}): {exc}") from exc
+    if dt.tzinfo is None:
+        raise RuntimeError(f"TG-39: {what} lacks a timezone offset ({raw!r})")
+    return dt.astimezone(UTC)
+
+
+def _tg39_require_in_window(dt: datetime, low: datetime, high: datetime, what: str) -> None:
+    skew = timedelta(seconds=TG39_CLOCK_SKEW_SECONDS)
+    if dt < low - skew or dt > high + skew:
+        raise RuntimeError(
+            f"TG-39: {what} {_tg39_fmt_utc(dt)} is outside expected window "
+            f"[{_tg39_fmt_utc(low - skew)}, {_tg39_fmt_utc(high + skew)}]"
+        )
+
+
+def _tg39_python_bin() -> str:
+    """Returns the Python next to PYTEST_BIN when set, else sys.executable."""
+    if raw := os.environ.get("PYTEST_BIN"):
+        cand = Path(raw).expanduser()
+        resolved = cand if cand.is_file() else Path(shutil.which(raw) or "")
+        if resolved.is_file():
+            for bin_dir in _candidate_bin_dirs(resolved):
+                for name in ("python3", "python"):
+                    py = bin_dir / name
+                    if py.is_file() and os.access(py, os.X_OK):
+                        return str(py)
+    return sys.executable
+
+
+def _tg39_make_case(label: str, prefix: str, run_id: str, registry: str, ns: str, tmpl: str) -> _TG39Case:
+    """Builds a TG-39 case with a missing digest in the local ate-env-guest repo."""
+    digest = f"{prefix}{run_id}{'0' * (64 - len(prefix) - len(run_id))}"
+    derived = f"{tmpl}-{digest[:12]}"
+    env_id = f"tg39-{prefix[:1]}-{run_id}"
+    return _TG39Case(
+        label=label,
+        env_id=env_id,
+        image=f"{registry}/ate-env-guest@sha256:{digest}",
+        template=derived,
+        record_name=f"ate-env-tmpl.{ns}.{derived}",
+        env_record_name=f"ate-env.{ns}.{env_id}",
+    )
+
+
+def _tg39_parse_list(stdout: str, key: str, what: str, *, require_key: bool = False) -> dict[str, dict[str, Any]]:
+    if not stdout.strip():
+        raise _TG39PollError(f"{what} returned empty output")
+    try:
+        doc = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise _TG39PollError(f"{what} returned invalid JSON: {exc}: {stdout[:200]!r}") from exc
+    if not isinstance(doc, dict):
+        raise _TG39PollError(f"{what} returned {type(doc).__name__}, want JSON object")
+    if key not in doc:
+        # protojson emits {} for an empty list; reject unknown keys so a
+        # renamed field never reads as an empty list.
+        if require_key or doc:
+            raise _TG39PollError(f"{what} JSON lacks {key!r} (keys={sorted(doc)})")
+        return {}
+    raw_items = [] if doc[key] is None else doc[key]
+    if not isinstance(raw_items, list):
+        raise _TG39PollError(f"{what} field {key!r} is {type(raw_items).__name__}, want list")
+    by_name: dict[str, dict[str, Any]] = {}
+    for item in raw_items:
+        meta = item.get("metadata") if isinstance(item, dict) else None
+        name = meta.get("name") if isinstance(meta, dict) else None
+        if not isinstance(name, str) or not name:
+            raise _TG39PollError(f"{what} contains an entry without metadata.name")
+        by_name[name] = item
+    return by_name
+
+
+def _read_tg39_snapshot(target: KindTarget, ate_ctl: Path, ns: str) -> _TG39Snapshot:
+    """Reads templates, actors, tags, and ConfigMaps without a long port-forward."""
+    started_utc = _tg39_utc_now()
+    ctl = [str(ate_ctl), f"--context={target.context}"]
+    kctl = ["kubectl", f"--context={target.context}", "-n", ns]
+    queries = (
+        ("templates", [*ctl, "get", "actor-template", "-a", ns, "-o", "json"], "actorTemplates", False),
+        ("actors", [*ctl, "get", "actor", "-a", ns, "-o", "json"], "actors", False),
+        ("tags", [*ctl, "get", "tag", "-a", ns, "-o", "json"], "tags", False),
+        ("configmaps", [*kctl, "get", "configmap", "-o", "json"], "items", True),
+    )
+    parsed: dict[str, dict[str, dict[str, Any]]] = {}
+    for field_name, cmd, key, require_key in queries:
+        what = f"TG-39 {field_name} list"
+        try:
+            res = lib.run(*cmd, capture=True, check=True, timeout=TG39_CMD_TIMEOUT)
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+            raise _TG39PollError(f"{what} failed: {exc}") from exc
+        parsed[field_name] = _tg39_parse_list(res.stdout or "", key, what, require_key=require_key)
+    return _TG39Snapshot(
+        templates=parsed["templates"],
+        actors=parsed["actors"],
+        tags=parsed["tags"],
+        configmaps=parsed["configmaps"],
+        observed_utc=_tg39_utc_now(),
+        started_utc=started_utc,
+    )
+
+
+def _tg39_parse_epoch(snap: _TG39Snapshot) -> tuple[datetime, datetime]:
+    cm = snap.configmaps.get(TG39_EPOCH_CONFIGMAP)
+    if cm is None:
+        raise RuntimeError(f"TG-39: epoch ConfigMap {TG39_EPOCH_CONFIGMAP} is missing")
+    data = cm.get("data") or {}
+    enabled_since = _tg39_parse_rfc3339(data.get("enabled_since"), f"{TG39_EPOCH_CONFIGMAP}.data.enabled_since")
+    heartbeat = _tg39_parse_rfc3339(data.get("heartbeat"), f"{TG39_EPOCH_CONFIGMAP}.data.heartbeat")
+    latest = snap.observed_utc + timedelta(seconds=TG39_CLOCK_SKEW_SECONDS)
+    for field_name, dt in (("enabled_since", enabled_since), ("heartbeat", heartbeat)):
+        if dt > latest:
+            raise RuntimeError(
+                f"TG-39: {TG39_EPOCH_CONFIGMAP}.data.{field_name} {_tg39_fmt_utc(dt)} "
+                f"is in the future (observed {_tg39_fmt_utc(snap.observed_utc)})"
+            )
+    return enabled_since, heartbeat
+
+
+def _tg39_check_epoch(
+    snap: _TG39Snapshot, expected_enabled_since: datetime, last_heartbeat: datetime | None
+) -> datetime:
+    enabled_since, heartbeat = _tg39_parse_epoch(snap)
+    if enabled_since != expected_enabled_since:
+        raise RuntimeError(
+            f"TG-39: epoch {TG39_EPOCH_CONFIGMAP} enabled_since changed from "
+            f"{_tg39_fmt_utc(expected_enabled_since)} to {_tg39_fmt_utc(enabled_since)}"
+        )
+    age = (snap.observed_utc - heartbeat).total_seconds()
+    if age > TG39_EPOCH_STALE_SECONDS:
+        raise RuntimeError(
+            f"TG-39: epoch {TG39_EPOCH_CONFIGMAP} heartbeat {_tg39_fmt_utc(heartbeat)} "
+            f"went stale ({age:.1f}s old, limit {TG39_EPOCH_STALE_SECONDS:g}s)"
+        )
+    if last_heartbeat is not None and heartbeat < last_heartbeat:
+        raise RuntimeError(
+            f"TG-39: epoch {TG39_EPOCH_CONFIGMAP} heartbeat moved backward from "
+            f"{_tg39_fmt_utc(last_heartbeat)} to {_tg39_fmt_utc(heartbeat)}"
+        )
+    if last_heartbeat is not None and heartbeat > last_heartbeat:
+        lib.step(
+            f"  TG-39: sweep heartbeat updated to {_tg39_fmt_utc(heartbeat)} "
+            f"(enabled_since={_tg39_fmt_utc(enabled_since)})"
+        )
+    return heartbeat
+
+
+def _tg39_poll(
+    target: KindTarget,
+    ate_ctl: Path,
+    ns: str,
+    *,
+    what: str,
+    remaining_fn: Callable[[], float],
+    check: Callable[[_TG39Snapshot], tuple[bool, str, float]],
+    initial_snap: _TG39Snapshot | None = None,
+    sleep_first: bool = False,
+) -> _TG39Snapshot:
+    """Polls snapshots until check returns done or remaining_fn() reaches zero.
+
+    remaining_fn() is read again after a pending check, since check can
+    extend it, so a poll after the deadline times out only when no budget is
+    left.
+
+    Allows up to TG39_MAX_POLL_ERRORS - 1 consecutive transient snapshot
+    errors, including a short retry at the deadline so one transient error does
+    not abort an otherwise complete wait.
+    """
+    if sleep_first and (remaining := remaining_fn()) > 0:
+        time.sleep(min(TG39_POLL_INTERVAL, remaining))
+    consecutive_errors = 0
+    pending_snap = initial_snap
+    while True:
+        expired = remaining_fn() <= 0
+        if pending_snap is not None:
+            snap, pending_snap = pending_snap, None
+        else:
+            try:
+                snap = _read_tg39_snapshot(target, ate_ctl, ns)
+            except _TG39PollError as exc:
+                consecutive_errors += 1
+                if consecutive_errors >= TG39_MAX_POLL_ERRORS:
+                    if expired:
+                        raise RuntimeError(f"TG-39: timed out waiting for {what}; last poll error: {exc}") from exc
+                    raise RuntimeError(
+                        f"TG-39: {consecutive_errors} consecutive poll errors while waiting for {what}; "
+                        f"last error: {exc}"
+                    ) from exc
+                lib.step(
+                    f"WARNING: TG-39: transient poll error ({consecutive_errors}/{TG39_MAX_POLL_ERRORS}) "
+                    f"during {what}: {exc}"
+                )
+                remaining = remaining_fn()
+                time.sleep(min(TG39_POLL_INTERVAL, remaining) if remaining > 0 else TG39_RETRY_INTERVAL)
+                continue
+            consecutive_errors = 0
+        done, reason, interval = check(snap)
+        if done:
+            return snap
+        # check can extend the deadline (a case cleared, so a later case's
+        # deadline applies): time out only when no budget is left after it.
+        if expired and remaining_fn() <= 0:
+            raise RuntimeError(f"TG-39: timed out waiting for {what}: {reason}")
+        if (remaining := remaining_fn()) > 0:
+            time.sleep(min(interval, remaining))
+
+
+def _tg39_create_env(
+    endpoint: str,
+    ns: str,
+    tmpl: str,
+    case: _TG39Case,
+    cli_env: dict[str, str],
+    *,
+    time_to_live: int | None,
+) -> None:
+    payload = json.dumps({
+        "endpoint": endpoint,
+        "id": case.env_id,
+        "atespace": ns,
+        "template": tmpl,
+        "rootfs_image": case.image,
+        "time_to_live": time_to_live,
+    })
+    case.create_started_utc = _tg39_utc_now()
+    res = lib.run(
+        _tg39_python_bin(), "-c", _TG39_CREATE_ENV_PY,
+        input=payload, env=cli_env, capture=True, check=False, timeout=TG39_RPC_TIMEOUT,
+    )
+    case.create_finished_utc = _tg39_utc_now()
+    case.created_mono = time.monotonic()
+    stderr = (res.stderr or "").strip()
+    if res.returncode == _TG39_CREATE_ALREADY_EXISTS_EXIT:
+        case.create_refused = True
+        raise RuntimeError(
+            f"TG-39: CreateEnvironment for {case.env_id} was refused with ALREADY_EXISTS; "
+            f"the actor with this id is not this run's, so cleanup leaves it: {stderr}"
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"TG-39: CreateEnvironment for {case.env_id} failed (exit {res.returncode}): {stderr}")
+    try:
+        doc = json.loads(res.stdout)
+        if not isinstance(doc, dict):
+            raise TypeError(f"got {type(doc).__name__}, want object")
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(f"TG-39: CreateEnvironment for {case.env_id} printed invalid JSON: {exc}") from exc
+    if doc.get("id") != case.env_id or doc.get("atespace") != ns:
+        raise RuntimeError(f"TG-39: CreateEnvironment returned {doc!r}, want id={case.env_id!r} atespace={ns!r}")
+
+
+def _tg39_verify_case_created(case: _TG39Case, snap: _TG39Snapshot, enabled_since: datetime) -> None:
+    assert case.create_started_utc is not None and case.create_finished_utc is not None
+    tmpl_doc = snap.templates.get(case.template)
+    if tmpl_doc is None:
+        raise RuntimeError(f"TG-39: {case.label} derived template {case.template} was not created")
+    meta = tmpl_doc.get("metadata") or {}
+    uid = meta.get("uid")
+    if not isinstance(uid, str) or not uid:
+        raise RuntimeError(f"TG-39: {case.label} derived template {case.template} has no uid")
+    case.uid = uid
+    case.create_time = _tg39_parse_rfc3339(meta.get("createTime"), f"template {case.template} metadata.createTime")
+    _tg39_require_in_window(
+        case.create_time, case.create_started_utc, case.create_finished_utc,
+        f"template {case.template} metadata.createTime",
+    )
+
+    rec_doc = snap.configmaps.get(case.record_name)
+    if rec_doc is None:
+        raise RuntimeError(f"TG-39: {case.label} template record ConfigMap {case.record_name} is missing")
+    data = rec_doc.get("data") or {}
+    if data.get("uid") != uid:
+        raise RuntimeError(
+            f"TG-39: {case.label} template record {case.record_name} has uid {data.get('uid')!r}, want {uid!r}"
+        )
+    case.last_used = _tg39_parse_rfc3339(data.get("last_used"), f"{case.record_name}.data.last_used")
+    _tg39_require_in_window(
+        case.last_used, case.create_started_utc, case.create_finished_utc,
+        f"{case.record_name}.data.last_used",
+    )
+    case.effective_last_use = max(case.last_used, enabled_since)
+    lib.step(
+        f"  TG-39: {case.label} ready: env={case.env_id} template={case.template} uid={case.uid} "
+        f"create_time={_tg39_fmt_utc(case.create_time)} last_used={_tg39_fmt_utc(case.last_used)} "
+        f"enabled_since={_tg39_fmt_utc(enabled_since)} "
+        f"effective_last_use={_tg39_fmt_utc(case.effective_last_use)} "
+        f"eligible_at={_tg39_fmt_utc(case.eligible_at())} deadline={_tg39_fmt_utc(case.deadline_at())}"
+    )
+
+
+def _tg39_observe_case(case: _TG39Case, snap: _TG39Snapshot, now_mono: float) -> None:
+    """Tracks golden-actor failure and rejects drift, stuck bakes, or early GC."""
+    assert case.effective_last_use is not None
+    observed = snap.observed_utc
+    observed_text = _tg39_fmt_utc(observed)
+
+    golden_doc = snap.actors.get(case.uid)
+    if golden_doc is not None:
+        status = golden_doc.get("status") or {}
+        state = str(status.get("state") or "")
+        crash_msg = str((status.get("crash") or {}).get("message") or "")
+        if not case.golden_seen or state != case.golden_state or crash_msg != case.golden_crash:
+            case.golden_seen, case.golden_state, case.golden_crash = True, state, crash_msg
+            crash_part = f" crash={crash_msg!r}" if crash_msg else ""
+            lib.step(
+                f"  TG-39: {case.label} golden actor {case.uid} observed at "
+                f"{observed_text}: state={state or '(unset)'}{crash_part}"
+            )
+
+    tmpl_doc = snap.templates.get(case.template)
+    if tmpl_doc is not None:
+        uid = (tmpl_doc.get("metadata") or {}).get("uid")
+        if uid != case.uid:
+            raise RuntimeError(f"TG-39: {case.label} template {case.template} changed uid from {case.uid!r} to {uid!r}")
+        golden_status = (tmpl_doc.get("status") or {}).get("goldenSnapshotStatus") or {}
+        if golden_tag := (golden_status.get("goldenTag") or {}).get("name"):
+            raise RuntimeError(
+                f"TG-39: {case.label} missing-digest template {case.template} "
+                f"built unexpected golden tag {golden_tag!r}"
+            )
+        err_msg = str(golden_status.get("errorMessage") or "")
+        if err_msg and err_msg != case.golden_error:
+            case.golden_error = err_msg
+            lib.step(
+                f"  TG-39: {case.label} template {case.template} entered failed mode at "
+                f"{observed_text}: errorMessage={err_msg!r}"
+            )
+            if not (_TG39_MISSING_DIGEST_RE.search(err_msg) or _TG39_MISSING_DIGEST_RE.search(case.golden_crash)):
+                raise RuntimeError(
+                    f"TG-39: {case.label} template {case.template} failed without a missing-digest error "
+                    f"(errorMessage={err_msg!r}, crash={case.golden_crash!r})"
+                )
+
+    rec_doc = snap.configmaps.get(case.record_name)
+    rec_data = (rec_doc.get("data") or {}) if rec_doc is not None else {}
+    if rec_doc is not None:
+        if rec_data.get("uid") != case.uid:
+            raise RuntimeError(
+                f"TG-39: {case.label} template record {case.record_name} changed uid "
+                f"from {case.uid!r} to {rec_data.get('uid')!r}"
+            )
+        if rec_data.get("gc") == "failed":
+            raise RuntimeError(
+                f"TG-39: {case.label} template record {case.record_name} marked gc=failed "
+                f"(delete_failures={rec_data.get('delete_failures')!r})"
+            )
+
+    if observed < case.eligible_at() - timedelta(seconds=TG39_CLOCK_SKEW_SECONDS):
+        age = (observed - case.effective_last_use).total_seconds()
+        ctx = (
+            f"at {observed_text} ({age:.1f}s after effective_last_use "
+            f"{_tg39_fmt_utc(case.effective_last_use)}, before F={TG39_GC_FAILED_IDLE})"
+        )
+        if tmpl_doc is None:
+            raise RuntimeError(f"TG-39: {case.label} template {case.template} deleted prematurely {ctx}")
+        if delete_time := (tmpl_doc.get("metadata") or {}).get("deleteTime"):
+            raise RuntimeError(
+                f"TG-39: {case.label} template {case.template} got deleteTime={delete_time!r} prematurely {ctx}"
+            )
+        if rec_doc is None:
+            raise RuntimeError(f"TG-39: {case.label} template record {case.record_name} deleted prematurely {ctx}")
+        if rec_data.get("gc") == "deleting":
+            raise RuntimeError(
+                f"TG-39: {case.label} template record {case.record_name} marked gc=deleting prematurely {ctx}"
+            )
+        if case.golden_seen and golden_doc is None:
+            raise RuntimeError(f"TG-39: {case.label} golden actor {case.uid} deleted prematurely {ctx}")
+
+    if not case.failed_ready and now_mono - case.created_mono >= TG39_GOLDEN_OBSERVE_TIMEOUT:
+        if not case.golden_seen:
+            raise RuntimeError(
+                f"TG-39: {case.label} golden actor {case.uid} was never observed "
+                f"within {TG39_GOLDEN_OBSERVE_TIMEOUT:g}s of create"
+            )
+        raise RuntimeError(
+            f"TG-39: {case.label} template {case.template} did not enter failed mode "
+            f"within {TG39_GOLDEN_OBSERVE_TIMEOUT:g}s (golden_state={case.golden_state or '(unset)'}, "
+            f"errorMessage={case.golden_error!r}, crash={case.golden_crash!r})"
+        )
+
+
+def _tg39_case_leftovers(case: _TG39Case, snap: _TG39Snapshot) -> list[str]:
+    checks = (
+        (case.template in snap.templates, f"template {case.template}"),
+        (case.uid in snap.actors, f"golden actor {case.uid}"),
+        (case.uid in snap.tags, f"golden tag {case.uid}"),
+        (case.record_name in snap.configmaps, f"template record {case.record_name}"),
+        (case.env_id in snap.actors, f"environment actor {case.env_id}"),
+        (case.env_record_name in snap.configmaps, f"environment record {case.env_record_name}"),
+    )
+    return [desc for present, desc in checks if present]
+
+
+def check_tg39_template_gc_ttl_no_delete(
+    target: KindTarget,
+    ate_ctl: Path,
+    ns: str,
+    case: _TG39Case,
+    initial_snap: _TG39Snapshot,
+    *,
+    expected_enabled_since: datetime,
+    other_cases: tuple[_TG39Case, ...] = (),
+) -> _TG39Snapshot:
+    """TG-39 case (b): verifies the TTL environment expires with no caller delete.
+
+    Confirms case's environment actor and deadline ConfigMap exist with an
+    expire_time matching TG39_ENV_TTL_SECONDS, then polls via kubectl-ate and
+    kubectl until the deadline sweep removes the actor within
+    TG39_TTL_WAIT_TIMEOUT. It never calls delete on the environment, and it
+    observes case (and any other_cases) for golden failure and premature GC
+    before the shared GC wait in check_tg39_template_gc.
+    """
+    if case.caller_deleted:
+        raise RuntimeError(f"TG-39: {case.label} environment {case.env_id} must not be deleted by the caller")
+    assert case.create_started_utc is not None and case.create_finished_utc is not None
+    actor_doc = initial_snap.actors.get(case.env_id)
+    if actor_doc is None:
+        raise RuntimeError(f"TG-39: {case.label} environment actor {case.env_id} was missing after create")
+    actor_uid = (actor_doc.get("metadata") or {}).get("uid")
+    if not isinstance(actor_uid, str) or not actor_uid:
+        raise RuntimeError(f"TG-39: {case.label} environment actor {case.env_id} has no uid")
+    env_cm = initial_snap.configmaps.get(case.env_record_name)
+    if env_cm is None:
+        raise RuntimeError(f"TG-39: {case.label} deadline ConfigMap {case.env_record_name} is missing after create")
+    env_data = env_cm.get("data") or {}
+    if env_data.get("uid") != actor_uid:
+        raise RuntimeError(
+            f"TG-39: {case.label} deadline ConfigMap {case.env_record_name} has uid "
+            f"{env_data.get('uid')!r}, want {actor_uid!r}"
+        )
+    case.expire_time = _tg39_parse_rfc3339(env_data.get("expire_time"), f"{case.env_record_name}.data.expire_time")
+    ttl = timedelta(seconds=TG39_ENV_TTL_SECONDS)
+    _tg39_require_in_window(
+        case.expire_time, case.create_started_utc + ttl, case.create_finished_utc + ttl,
+        f"{case.env_record_name}.data.expire_time",
+    )
+    last_heartbeat = _tg39_check_epoch(initial_snap, expected_enabled_since, None)
+    now_mono = time.monotonic()
+    for watched in (case, *other_cases):
+        _tg39_observe_case(watched, initial_snap, now_mono)
+    lib.step(
+        f"  TG-39: {case.label} waiting for deadline sweep to remove {case.env_id} "
+        f"(actor_uid={actor_uid}, expire_time={_tg39_fmt_utc(case.expire_time)}, no caller delete)..."
+    )
+
+    deadline_mono = case.created_mono + TG39_TTL_WAIT_TIMEOUT
+
+    def check_expired(snap: _TG39Snapshot) -> tuple[bool, str, float]:
+        nonlocal last_heartbeat
+        last_heartbeat = _tg39_check_epoch(snap, expected_enabled_since, last_heartbeat)
+        cur_mono = time.monotonic()
+        for watched in (case, *other_cases):
+            _tg39_observe_case(watched, snap, cur_mono)
+        cur_actor = snap.actors.get(case.env_id)
+        if cur_actor is None:
+            assert case.expire_time is not None
+            if snap.observed_utc < case.expire_time - timedelta(seconds=TG39_CLOCK_SKEW_SECONDS):
+                raise RuntimeError(
+                    f"TG-39: {case.label} environment {case.env_id} disappeared at "
+                    f"{_tg39_fmt_utc(snap.observed_utc)}, before expire_time {_tg39_fmt_utc(case.expire_time)}"
+                )
+            case.env_gone_at = snap.observed_utc
+            lib.step(
+                f"  TG-39: {case.label} environment {case.env_id} removed by deadline sweep at "
+                f"{_tg39_fmt_utc(snap.observed_utc)} (expire_time={_tg39_fmt_utc(case.expire_time)})"
+            )
+            return True, "", TG39_POLL_INTERVAL
+        cur_cm = snap.configmaps.get(case.env_record_name) or {}
+        labels = (cur_cm.get("metadata") or {}).get("labels") or {}
+        if labels.get(TG39_DEADLINE_LABEL) == "failed":
+            raise RuntimeError(
+                f"TG-39: {case.label} deadline sweep gave up on {case.env_id} ({TG39_DEADLINE_LABEL}=failed)"
+            )
+        state = str((cur_actor.get("status") or {}).get("state") or "(unset)")
+        return False, f"environment actor {case.env_id} still exists (state={state})", TG39_POLL_INTERVAL
+
+    return _tg39_poll(
+        target, ate_ctl, ns,
+        what=f"deadline sweep to remove {case.env_id}",
+        remaining_fn=lambda: deadline_mono - time.monotonic(),
+        check=check_expired,
+        sleep_first=True,
+    )
+
+
+def _tg39_wait_for_shared_gc(
+    target: KindTarget,
+    ate_ctl: Path,
+    ns: str,
+    cases: tuple[_TG39Case, ...],
+    initial_snap: _TG39Snapshot,
+    *,
+    expected_enabled_since: datetime,
+    initial_heartbeat: datetime,
+) -> _TG39Snapshot:
+    """Runs one shared wait until every TG-39 case has no leftovers."""
+    last_heartbeat = _tg39_check_epoch(initial_snap, expected_enabled_since, None)
+    last_progress_mono = time.monotonic()
+
+    def remaining_seconds() -> float:
+        next_deadline = min(c.deadline_at() for c in cases if c.cleared_at is None)
+        return (next_deadline - _tg39_utc_now()).total_seconds()
+
+    def check_gc(snap: _TG39Snapshot) -> tuple[bool, str, float]:
+        nonlocal last_heartbeat, last_progress_mono
+        last_heartbeat = _tg39_check_epoch(snap, expected_enabled_since, last_heartbeat)
+        now_mono = time.monotonic()
+        poll_started = snap.started_utc or snap.observed_utc
+        pending: list[tuple[_TG39Case, list[str]]] = []
+        overdue: list[str] = []
+        for case in cases:
+            _tg39_observe_case(case, snap, now_mono)
+            leftovers = _tg39_case_leftovers(case, snap)
+            if not leftovers:
+                if case.cleared_at is None:
+                    assert case.effective_last_use is not None
+                    # TouchEpoch runs before ListAllActorTemplates in SweepTemplates.
+                    min_hb = case.eligible_at() - timedelta(seconds=TG39_SWEEP_GRACE_SECONDS)
+                    max_hb = case.eligible_at() + timedelta(
+                        seconds=TG39_MAX_SWEEP_INTERVAL_SECONDS + TG39_CLOCK_SKEW_SECONDS
+                    )
+                    if last_heartbeat <= initial_heartbeat or last_heartbeat < min_hb or last_heartbeat > max_hb:
+                        raise RuntimeError(
+                            f"TG-39: {case.label} cleared with sweep heartbeat {_tg39_fmt_utc(last_heartbeat)} "
+                            f"outside expected sweep window (initial={_tg39_fmt_utc(initial_heartbeat)}, "
+                            f"window=[{_tg39_fmt_utc(min_hb)}, {_tg39_fmt_utc(max_hb)}])"
+                        )
+                    case.cleared_at = snap.observed_utc
+                    elapsed = (snap.observed_utc - case.effective_last_use).total_seconds()
+                    past_f = elapsed - TG39_FAILED_IDLE_SECONDS
+                    lib.step(
+                        f"  TG-39: {case.label} cleared at {_tg39_fmt_utc(snap.observed_utc)} "
+                        f"(elapsed={elapsed:.1f}s, past_F={past_f:.1f}s, "
+                        f"heartbeat={_tg39_fmt_utc(last_heartbeat)}, golden_state={case.golden_state})"
+                    )
+                continue
+            case.cleared_at = None
+            pending.append((case, leftovers))
+            if poll_started >= case.deadline_at():
+                overdue.append(f"{case.label} (deadline={_tg39_fmt_utc(case.deadline_at())}, leftovers={leftovers})")
+
+        if not pending:
+            return True, "", TG39_POLL_INTERVAL
+        if overdue:
+            raise RuntimeError(
+                f"TG-39: timed out waiting for template GC cleanup at "
+                f"{_tg39_fmt_utc(snap.observed_utc)}: " + "; ".join(overdue)
+            )
+        if now_mono - last_progress_mono >= TG39_PROGRESS_LOG_INTERVAL:
+            last_progress_mono = now_mono
+            parts = []
+            for case, leftovers in pending:
+                assert case.effective_last_use is not None
+                age = (snap.observed_utc - case.effective_last_use).total_seconds()
+                parts.append(
+                    f"{case.label}: age={age:.0f}s failed={case.failed_ready} "
+                    f"golden={case.golden_state or 'waiting'} left={len(leftovers)}"
+                )
+            lib.step(f"  TG-39: waiting at {_tg39_fmt_utc(snap.observed_utc)} ({', '.join(parts)})")
+
+        interval = TG39_POLL_INTERVAL
+        if all(c.failed_ready for c, _ in pending):
+            lead = min(c.eligible_at() for c, _ in pending) - timedelta(seconds=TG39_IDLE_POLL_LEAD_SECONDS)
+            until_lead = (lead - _tg39_utc_now()).total_seconds()
+            if until_lead > TG39_POLL_INTERVAL:
+                interval = min(TG39_IDLE_POLL_INTERVAL, until_lead)
+        summary = "; ".join(f"{c.label}: {lo}" for c, lo in pending)
+        return False, summary, interval
+
+    return _tg39_poll(
+        target, ate_ctl, ns,
+        what="template GC cleanup",
+        remaining_fn=remaining_seconds,
+        check=check_gc,
+        initial_snap=initial_snap,
+    )
+
+
+def _tg39_verify_sweep_logs(
+    target: KindTarget, ns: str, cases: tuple[_TG39Case, ...], since_utc: datetime
+) -> None:
+    """Confirms ate-env-api logged the template GC deletion of each case."""
+    since = (since_utc - timedelta(seconds=TG39_CLOCK_SKEW_SECONDS)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base_cmd = [
+        "kubectl", f"--context={target.context}", "-n", ns,
+        "logs", "deploy/ate-env-api", *_TG39_LOG_FLAGS, f"--since-time={since}",
+    ]
+    last_err = ""
+    log_text = ""
+    for attempt in range(1, TG39_MAX_POLL_ERRORS + 1):
+        try:
+            res = lib.run(*base_cmd, capture=True, check=True, timeout=TG39_CMD_TIMEOUT)
+            log_text = res.stdout or ""
+            break
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+            last_err = str(exc)
+            if attempt == TG39_MAX_POLL_ERRORS:
+                raise RuntimeError(f"TG-39: reading ate-env-api logs failed after {attempt} tries: {last_err}") from exc
+            time.sleep(TG39_RETRY_INTERVAL)
+
+    def missing_cases(lines: list[str]) -> list[str]:
+        return [
+            c.template for c in cases
+            if not any(
+                "template GC: deleted derived template" in line
+                and f"template={c.template}" in line
+                and f"uid={c.uid}" in line
+                and "reason=failed" in line
+                for line in lines
+            )
+        ]
+
+    lines = log_text.splitlines()
+    if missing_cases(lines):
+        # Also inspect previous logs in case ate-env-api restarted after deleting.
+        try:
+            prev = lib.run(*base_cmd, "--previous", capture=True, check=False, timeout=TG39_CMD_TIMEOUT)
+            if prev.returncode == 0 and prev.stdout:
+                lines.extend(prev.stdout.splitlines())
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+            lib.step(f"WARNING: TG-39: reading previous ate-env-api logs failed: {exc}")
+
+    for line in lines:
+        if "template GC" in line or "deadline sweep" in line:
+            lib.step(f"  TG-39 api log: {line}")
+    if missing := missing_cases(lines):
+        raise RuntimeError(
+            f"TG-39: ate-env-api logs lack 'template GC: deleted derived template' (reason=failed) for {missing}"
+        )
+
+
+def _dump_tg39_diagnostics(target: KindTarget, ate_ctl: Path, ns: str) -> None:
+    """Prints time-bounded cluster state and ate-env-api logs after a TG-39 failure."""
+    ctl = [str(ate_ctl), f"--context={target.context}"]
+    kctl = ["kubectl", f"--context={target.context}", "-n", ns]
+    log_cmd = [*kctl, "logs", "deploy/ate-env-api", *_TG39_LOG_FLAGS, "--tail=300"]
+    commands = (
+        ("pods", [*kctl, "get", "pods", "-o", "wide"]),
+        ("actor-templates", [*ctl, "get", "actor-template", "-a", ns, "-o", "json"]),
+        ("actors", [*ctl, "get", "actor", "-a", ns, "-o", "json"]),
+        ("tags", [*ctl, "get", "tag", "-a", ns, "-o", "json"]),
+        ("epoch ConfigMap", [*kctl, "get", "configmap", TG39_EPOCH_CONFIGMAP, "--ignore-not-found", "-o", "json"]),
+        ("template record ConfigMaps", [*kctl, "get", "configmap", "-l", TG39_TEMPLATE_LABEL, "-o", "json"]),
+        ("environment ConfigMaps", [*kctl, "get", "configmap", "-l", TG39_ENV_LABEL, "-o", "json"]),
+        ("ate-env-api logs", log_cmd),
+        ("ate-env-api previous logs", [*log_cmd, "--previous"]),
+    )
+    lib.step("TG-39: diagnostics after failure:")
+    for label, cmd in commands:
+        lib.step(f"  TG-39 diag: {label}")
+        try:
+            lib.run(*cmd, check=False, capture=False, timeout=TG39_CMD_TIMEOUT)
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+            lib.step(f"WARNING: TG-39: reading {label} failed: {exc}")
+
+
+def _cleanup_tg39_leftovers(target: KindTarget, ate_ctl: Path, ns: str, created_cases: list[_TG39Case]) -> None:
+    """Best-effort removal of leftover environment actors after a TG-39 failure.
+
+    Skips a case whose create was refused with ALREADY_EXISTS: the actor with
+    its id is not this run's. A timed-out or otherwise failed create may have
+    created the actor, so it is deleted.
+    """
+    ctl = [str(ate_ctl), f"--context={target.context}"]
+    for case in created_cases:
+        if case.env_gone_at is not None or case.create_refused:
+            continue
+        try:
+            res = lib.run(*ctl, "delete", "actor", "-a", ns, case.env_id, check=False, capture=True, timeout=TG39_CMD_TIMEOUT)
+            if res.returncode != 0:
+                stderr = (res.stderr or "").strip()
+                if "notfound" not in stderr.lower() and "not found" not in stderr.lower():
+                    lib.step(f"WARNING: TG-39: cleanup delete of {case.env_id} failed (exit {res.returncode}): {stderr}")
+        except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+            lib.step(f"WARNING: TG-39: cleanup delete of {case.env_id} failed: {exc}")
+
+
+def check_tg39_template_gc(
+    root: Path,
+    target: KindTarget,
+    ate_ctl: Path,
+    ate_env: Path,
+    ns: str,
+    tmpl: str,
+    port: int,
+    auth_token: str,
+    ca_pem: str,
+) -> None:
+    """TG-39: missing-digest derived templates and golden actors are collected.
+
+    Runs case (a) (caller-deleted environment) and case (b) (time_to_live
+    environment with no caller delete, verified by
+    check_tg39_template_gc_ttl_no_delete) together against distinct missing
+    digests in the local registry. Opens a short-lived port-forward only for the
+    initial create and delete RPCs, then polls via kubectl-ate and kubectl over
+    one shared wait of F (20m) plus up to one jittered sweep interval (5m30s)
+    and TG39_SWEEP_GRACE_SECONDS (60s), each case to its own deadline.
+
+    Fails before any create when a case's template, environment actor, or
+    environment record already exists. After a failure, cleanup deletes the
+    environment of each case this run may have created, but not one whose
+    create was refused with ALREADY_EXISTS.
+    """
+    lib.step(
+        f"TG-39: checking derived-template GC (idle={TG39_GC_IDLE}, "
+        f"failed_idle={TG39_GC_FAILED_IDLE}, ttl={TG39_ENV_TTL_SECONDS}s)..."
+    )
+    run_id = os.urandom(4).hex()
+    del_case = _tg39_make_case("caller-delete", "a390", run_id, target.registry, ns, tmpl)
+    ttl_case = _tg39_make_case("ttl-no-delete", "b390", run_id, target.registry, ns, tmpl)
+    cases = (del_case, ttl_case)
+    created_cases: list[_TG39Case] = []
+    passed = False
+    started_mono = time.monotonic()
+    started_utc = _tg39_utc_now()
+
+    try:
+        max_initial_age = TG39_MAX_SWEEP_INTERVAL_SECONDS + TG39_SWEEP_GRACE_SECONDS
+
+        def check_fresh_epoch(snap: _TG39Snapshot) -> tuple[bool, str, float]:
+            if TG39_EPOCH_CONFIGMAP not in snap.configmaps:
+                return False, f"epoch ConfigMap {TG39_EPOCH_CONFIGMAP} does not exist yet", TG39_POLL_INTERVAL
+            _, hb = _tg39_parse_epoch(snap)
+            age = (snap.observed_utc - hb).total_seconds()
+            if age > max_initial_age:
+                return False, f"epoch heartbeat {_tg39_fmt_utc(hb)} is stale ({age:.1f}s old)", TG39_POLL_INTERVAL
+            return True, "", TG39_POLL_INTERVAL
+
+        epoch_deadline = time.monotonic() + TG39_SETUP_TIMEOUT
+        pre_snap = _tg39_poll(
+            target, ate_ctl, ns,
+            what=f"fresh epoch ConfigMap {TG39_EPOCH_CONFIGMAP}",
+            remaining_fn=lambda: epoch_deadline - time.monotonic(),
+            check=check_fresh_epoch,
+        )
+        enabled_since, initial_heartbeat = _tg39_parse_epoch(pre_snap)
+        lib.step(
+            f"  TG-39: epoch {TG39_EPOCH_CONFIGMAP} ready: "
+            f"enabled_since={_tg39_fmt_utc(enabled_since)} heartbeat={_tg39_fmt_utc(initial_heartbeat)}"
+        )
+        # A collision fails before any create, so cleanup never deletes an
+        # actor that is not this run's.
+        for case in cases:
+            if case.template in pre_snap.templates:
+                raise RuntimeError(f"TG-39: derived template {case.template} already exists before create")
+            if case.env_id in pre_snap.actors:
+                raise RuntimeError(f"TG-39: environment actor {case.env_id} already exists before create")
+            if case.env_record_name in pre_snap.configmaps:
+                raise RuntimeError(
+                    f"TG-39: environment record ConfigMap {case.env_record_name} already exists before create"
+                )
+
+        endpoint = f"https://127.0.0.1:{port}"
+        with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+            ca_file = Path(ca_dir) / "ca.pem"
+            ca_file.write_text(ca_pem)
+            cli_env = dict(
+                os.environ,
+                SUBSTRATE_ENV_API=endpoint,
+                SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+                SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+                SUBSTRATE_ENV_AUTH_TOKEN=auth_token,
+                REPO_ROOT=str(root),
+            )
+            # Both ate-env and ate_env_rl.Client refuse having both
+            # SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE set.
+            cli_env.pop("SUBSTRATE_ENV_AUTH_TOKEN_FILE", None)
+
+            lib.step(f"  TG-39: creating {del_case.label} {del_case.env_id} ({del_case.image})...")
+            created_cases.append(del_case)
+            _tg39_create_env(endpoint, ns, tmpl, del_case, cli_env, time_to_live=None)
+            lib.step(f"  TG-39: deleting {del_case.label} {del_case.env_id} (caller delete)...")
+            lib.run(
+                str(ate_env), "delete", del_case.env_id, "--api", endpoint, "--atespace", ns,
+                env=cli_env, timeout=TG39_RPC_TIMEOUT,
+            )
+            del_case.caller_deleted = True
+
+            lib.step(
+                f"  TG-39: creating {ttl_case.label} {ttl_case.env_id} "
+                f"({ttl_case.image}, time_to_live={TG39_ENV_TTL_SECONDS}s)..."
+            )
+            created_cases.append(ttl_case)
+            _tg39_create_env(endpoint, ns, tmpl, ttl_case, cli_env, time_to_live=TG39_ENV_TTL_SECONDS)
+
+        init_deadline = time.monotonic() + TG39_SETUP_TIMEOUT
+        initial_snap = _tg39_poll(
+            target, ate_ctl, ns,
+            what="initial post-create snapshot",
+            remaining_fn=lambda: init_deadline - time.monotonic(),
+            check=lambda _snap: (True, "", TG39_POLL_INTERVAL),
+        )
+        _tg39_check_epoch(initial_snap, enabled_since, initial_heartbeat)
+        for case in cases:
+            _tg39_verify_case_created(case, initial_snap, enabled_since)
+        if del_case.uid == ttl_case.uid:
+            raise RuntimeError(f"TG-39: both derived templates share uid {del_case.uid!r}")
+        if del_case.env_id in initial_snap.actors:
+            raise RuntimeError(
+                f"TG-39: {del_case.label} environment actor {del_case.env_id} still exists after caller delete"
+            )
+        del_case.env_gone_at = initial_snap.observed_utc
+
+        after_ttl_snap = check_tg39_template_gc_ttl_no_delete(
+            target, ate_ctl, ns, ttl_case, initial_snap,
+            expected_enabled_since=enabled_since,
+            other_cases=(del_case,),
+        )
+        final_snap = _tg39_wait_for_shared_gc(
+            target, ate_ctl, ns, cases, after_ttl_snap,
+            expected_enabled_since=enabled_since,
+            initial_heartbeat=initial_heartbeat,
+        )
+        if tmpl not in final_snap.templates:
+            raise RuntimeError(f"TG-39: base template {tmpl} is missing after template GC")
+
+        _tg39_verify_sweep_logs(target, ns, cases, started_utc)
+        total = time.monotonic() - started_mono
+        lib.step(f"  TG-39: passed in {total:.1f}s (both cases collected in failed mode)")
+        passed = True
+    except (RuntimeError, TimeoutError, OSError, UnicodeDecodeError):
+        _dump_tg39_diagnostics(target, ate_ctl, ns)
+        raise
+    finally:
+        if not passed:
+            _cleanup_tg39_leftovers(target, ate_ctl, ns, created_cases)
+
+
 def require_ran(junit: Path, name: str) -> None:
     """Fails unless the JUnit report of a pytest run has at least one test
     and no skipped one."""
@@ -1445,7 +3204,7 @@ def require_ran(junit: Path, name: str) -> None:
         tests += int(suite.get("tests", 0))
         skipped += int(suite.get("skipped", 0))
     if tests == 0 or skipped:
-        raise RuntimeError(f"RS: pytest -k {name} ran {tests} tests and skipped {skipped}; want each to run")
+        raise RuntimeError(f"pytest -k {name} ran {tests} tests and skipped {skipped}; want each to run")
 
 
 def pick_port() -> int:
@@ -1720,7 +3479,7 @@ def run_tests(
                 ):
                     raise RuntimeError(f"swebench-loader run failed: {summary}")
 
-        lib.step("Running Harbor provider live trial E2E test...")
+        lib.step("Running Harbor provider live trial E2E tests...")
         harbor_path = f"{harbor_bin_dir}:{test_env.get('PATH', '')}"
         lib.run(
             *harbor_py,
@@ -1731,6 +3490,7 @@ def run_tests(
                 "SUBSTRATE_E2E_API_URL": endpoint,
                 "HB_E2E_TEMPLATE": tmpl,
                 "HB_E2E_ATESPACE": ns,
+                "HB_E2E_ALLOWED_HOST": DEFAULT_EGRESS_HOST,
                 "PATH": harbor_path,
             },
             capture=False,
@@ -1750,6 +3510,7 @@ def main() -> None:
     ns = os.environ.get("NAMESPACE", "ate-env")
     port = pick_port()
     tmpl = os.environ.get("TEMPLATE_NAME", "default-template")
+    tg39 = os.environ.get(TG39_TEMPLATE_GC_ENV) == "1"
 
     harbor_future: concurrent.futures.Future[tuple[list[str], str]] | None = None
     executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -1768,7 +3529,7 @@ def main() -> None:
         target.provision()
         ate_ctl, ate_env = build_cli_tools(root, sub_dir)
         imgs = build_images(root, sub_dir, target)
-        auth_token = deploy_manifests(target, ate_ctl, ate_env, ns, tmpl, imgs)
+        auth_token = deploy_manifests(target, ate_ctl, ate_env, ns, tmpl, imgs, template_gc=tg39)
         ca_pem = servicedns_trust_bundle(target)
         check_mh5_security_context(target, ns, "ate-env-api")
         check_mh13_network_policy(target, ns, target.nonroot_image)
@@ -1777,12 +3538,21 @@ def main() -> None:
             register_e2b_template(root, target, ate_ctl, ate_env, ns, tmpl, imgs["guest"])
         if harbor_future is not None:
             harbor_py, harbor_bin_dir = harbor_future.result()
+        if executor is not None:
+            # Join the worker thread before check_at_attach calls pty.fork().
+            executor.shutdown(wait=True)
+            executor = None
         run_tests(root, target, ate_env, ns, tmpl, port, auth_token, ca_pem, harbor_py, harbor_bin_dir)
         check_rs_resumable_exec(root, target, ns, tmpl, port, auth_token, ca_pem)
+        check_at_attach(target, ate_env, ns, tmpl, port, auth_token, ca_pem)
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
         check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
-        # Last: it redeploys ate-env-api without the NetworkPolicy.
-        check_ca21_oidc_policy(target, ate_env, ns, tmpl, imgs)
+        if tg39:
+            check_tg39_template_gc(root, target, ate_ctl, ate_env, ns, tmpl, port, auth_token, ca_pem)
+        else:
+            lib.step(f"TG-39: skipped; set {TG39_TEMPLATE_GC_ENV}=1 to run it")
+        # Last: it redeploys ate-env-api with OIDC, --network-policy, and --network-policy-kube-api.
+        check_ca21_oidc_policy(root, target, ate_env, ns, tmpl, imgs, port, ca_pem)
         lib.step("PASS: E2E Kind pipeline succeeded!")
     finally:
         try:

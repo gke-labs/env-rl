@@ -27,6 +27,26 @@
     "go": "Fork",
     "python": "fork"
   },
+  "CreateSnapshot": {
+    "go": "CreateSnapshot",
+    "python": "create_snapshot"
+  },
+  "GetSnapshot": {
+    "go": "GetSnapshot",
+    "python": "get_snapshot"
+  },
+  "ListSnapshots": {
+    "go": "ListSnapshots",
+    "python": "list_snapshots"
+  },
+  "DeleteSnapshot": {
+    "go": "DeleteSnapshot",
+    "python": "delete_snapshot"
+  },
+  "SetSnapshotTimeToLive": {
+    "go": "SetSnapshotTimeToLive",
+    "python": "set_snapshot_time_to_live"
+  },
   "SetEnvironmentEgressPolicy": {
     "go": "SetEgressPolicy",
     "python": "set_egress_policy"
@@ -66,5 +86,9 @@
   "CheckImagePull": {
     "go": "CheckImagePull",
     "python": "check_image_pull"
+  },
+  "MintPortCapability": {
+    "go": "MintPortCapability",
+    "python": "mint_port_capability"
   }
 }

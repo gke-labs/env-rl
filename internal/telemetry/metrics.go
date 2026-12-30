@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -31,13 +32,19 @@ import (
 
 // Metric family names served by ate-env-api.
 const (
-	MetricRequestsTotal          = "ate_env_api_requests_total"
-	MetricRequestDurationSeconds = "ate_env_api_request_duration_seconds"
-	MetricCreateToReadySeconds   = "ate_env_api_create_to_ready_seconds"
-	MetricWakeWaitSeconds        = "ate_env_api_wake_wait_seconds"
-	MetricEnvironments           = "ate_env_api_environments"
-	MetricBuildInfo              = "ate_env_api_build_info"
-	MetricDeadlineDeleteFailed   = "ate_env_api_deadline_delete_failed_total"
+	MetricRequestsTotal              = "ate_env_api_requests_total"
+	MetricRequestDurationSeconds     = "ate_env_api_request_duration_seconds"
+	MetricCreateToReadySeconds       = "ate_env_api_create_to_ready_seconds"
+	MetricWakeWaitSeconds            = "ate_env_api_wake_wait_seconds"
+	MetricEnvironments               = "ate_env_api_environments"
+	MetricBuildInfo                  = "ate_env_api_build_info"
+	MetricDeadlineDeleteFailed       = "ate_env_api_deadline_delete_failed_total"
+	MetricSnapshotDeleteFailed       = "ate_env_api_snapshot_delete_failed_total"
+	MetricTemplateQuotaRefused       = "ate_env_api_template_quota_refused_total"
+	MetricTemplateGCDeleted          = "ate_env_api_template_gc_deleted_total"
+	MetricTemplateGCDeleteFailed     = "ate_env_api_template_gc_delete_failed_total"
+	MetricTemplateGCSweepFailed      = "ate_env_api_template_gc_sweep_failed_total"
+	MetricTemplateLastUseWriteFailed = "ate_env_api_template_last_use_write_failed_total"
 )
 
 // Values of the outcome label of ate_env_api_wake_wait_seconds.
@@ -57,6 +64,21 @@ const (
 	ReadyStatusCrashed = "crashed"
 	// ReadyStatusDeleted: the environment was deleted before its guest answered.
 	ReadyStatusDeleted = "deleted"
+)
+
+// Values of the reason label of ate_env_api_template_gc_deleted_total.
+const (
+	TemplateGCReasonIdle   = "idle"
+	TemplateGCReasonFailed = "failed"
+	TemplateGCReasonStuck  = "stuck"
+)
+
+// Values of the step label of ate_env_api_template_gc_sweep_failed_total.
+const (
+	TemplateGCStepList       = "list"
+	TemplateGCStepPermission = "permission"
+	TemplateGCStepStore      = "store"
+	TemplateGCStepDelete     = "delete"
 )
 
 // RequestedAtHeader is the gRPC metadata key a client may set on
@@ -140,10 +162,55 @@ var Definitions = []Definition{
 			"Counted once each time an environment is given up, by the replica that wrote the mark; aggregate with sum. Stays 0 without --environment-store=configmaps.",
 		Labels: []string{"atespace"},
 	},
+	{
+		Name: MetricSnapshotDeleteFailed,
+		Type: TypeCounter,
+		Help: "Times the snapshot delete sweep stopped trying to delete a snapshot after 5 counted refusals (Substrate returned FailedPrecondition on DeleteTag, or the tag is a golden tag or has a scope other than TAG_SCOPE_ATESPACE; refusals less than 15 s apart count once on the clock of the replica that records each refusal). " +
+			"The snapshot stays in place (Substrate can leave metadata.delete_time set, and ate-env-api reports SNAPSHOT_STATUS_DELETING), and its object in the snapshot store carries the label ate-env.dev/snapshot-state=failed. " +
+			"Counted once each time a snapshot is given up, by the replica that wrote the mark; aggregate with sum. Stays 0 without --environment-store=configmaps.",
+		Labels: []string{"atespace"},
+	},
+	{
+		Name: MetricTemplateQuotaRefused,
+		Type: TypeCounter,
+		Help: "Calls (CreateEnvironment, EnsureImageTemplate or WarmImage) refused with ResourceExhausted because the atespace already held at least --derived-templates-per-atespace derived ActorTemplates without delete_time. " +
+			"Counted once per refused call, by the replica that refused it; aggregate with sum. Stays 0 when --derived-templates-per-atespace is 0 (the default).",
+		Labels: []string{"atespace"},
+	},
+	{
+		Name: MetricTemplateGCDeleted,
+		Type: TypeCounter,
+		Help: "Derived ActorTemplates deleted by the template GC sweep, or logged as would-be deletes when dry_run is true (--template-gc-dry-run). " +
+			"reason is idle (ready or golden snapshots disabled, past --template-gc-idle), failed (golden snapshot error, past --template-gc-failed-idle) or stuck (still baking past --template-gc-failed-idle); a resumed delete with delete_time set ignores idle-age thresholds and uses failed (error set), stuck (still baking with a valid create_time older than --template-gc-failed-idle) or idle otherwise. " +
+			"dry_run is true or false. With dry_run=false, counted once per deleted template; with dry_run=true, counted once per sweep on each replica that marks and clears the template. Aggregate with sum. Stays 0 when --template-gc-idle is 0 (the default).",
+		Labels: []string{"atespace", "reason", "dry_run"},
+	},
+	{
+		Name: MetricTemplateGCDeleteFailed,
+		Type: TypeCounter,
+		Help: "Times the template GC sweep stopped trying to delete a derived ActorTemplate after 5 counted failures (FailedPrecondition or a 60 s DeleteActorTemplate timeout, counting failures less than 15 s apart once on the clock of the replica that records each failure, so clock skew between replicas can count two close failures twice). " +
+			"The template stays in place and its record in the environment store carries gc=failed until an operator deletes the template or the record. " +
+			"Counted once per given-up template, by the replica that wrote the mark; aggregate with sum. Stays 0 when --template-gc-idle is 0 (the default).",
+		Labels: []string{"atespace"},
+	},
+	{
+		Name: MetricTemplateGCSweepFailed,
+		Type: TypeCounter,
+		Help: "Failed steps in the template GC sweep, by step: list (a Substrate list or pre-delete template read failed or returned incomplete metadata), permission (Substrate returned PermissionDenied), store (a Kubernetes template store sync wait, read, write, renewal or delete failed, an epoch update took 2 m or more, or a pre-delete mark or epoch freshness check exceeded its bound) or delete (DeleteActorTemplate timed out or failed with another non-refusal error, or the read after Aborted failed). " +
+			"Aggregate with sum. Stays 0 when --template-gc-idle is 0 (the default).",
+		Labels: []string{"step"},
+	},
+	{
+		Name: MetricTemplateLastUseWriteFailed,
+		Type: TypeCounter,
+		Help: "Times a write of a derived template's last_used record failed and the call went on because the existing unmarked record of the same template uid had an effective last use at most T/4 old (T = min(idle, failed-idle)). " +
+			"Failed writes that refuse the call with Unavailable are excluded. " +
+			"Counted once per such use, by the replica whose write failed; aggregate with sum. Stays 0 when template GC is off.",
+	},
 }
 
 // Version and Commit override the build_info labels; set them with
-// -ldflags "-X github.com/agent-substrate/env/internal/telemetry.Version=...".
+// -ldflags "-X github.com/gke-labs/env-rl/internal/telemetry.Version=...".
 // Empty means the module version and vcs.revision Go embeds in the binary.
 var (
 	Version string
@@ -196,14 +263,20 @@ const environmentsTimeout = 5 * time.Second
 // *Metrics is valid and records nothing, so callers need no checks when
 // metrics are disabled.
 type Metrics struct {
-	registry      *prometheus.Registry
-	requests      *prometheus.CounterVec
-	duration      *prometheus.HistogramVec
-	createToReady *prometheus.HistogramVec
-	wakeWait      *prometheus.HistogramVec
-	buildInfo     *prometheus.GaugeVec
-	environments  *environmentsCollector
-	deadlineFail  *prometheus.CounterVec
+	registry             *prometheus.Registry
+	requests             *prometheus.CounterVec
+	duration             *prometheus.HistogramVec
+	createToReady        *prometheus.HistogramVec
+	wakeWait             *prometheus.HistogramVec
+	buildInfo            *prometheus.GaugeVec
+	environments         *environmentsCollector
+	deadlineFail         *prometheus.CounterVec
+	snapshotFail         *prometheus.CounterVec
+	templateQuotaRefused *prometheus.CounterVec
+	templateGCDeleted    *prometheus.CounterVec
+	templateGCDeleteFail *prometheus.CounterVec
+	templateGCSweepFail  *prometheus.CounterVec
+	templateLastUseFail  prometheus.Counter
 }
 
 func definition(name string) Definition {
@@ -228,21 +301,41 @@ func NewMetrics() *Metrics {
 	biDef := definition(MetricBuildInfo)
 	envDef := definition(MetricEnvironments)
 	dfDef := definition(MetricDeadlineDeleteFailed)
+	sfDef := definition(MetricSnapshotDeleteFailed)
+	tqrDef := definition(MetricTemplateQuotaRefused)
+	tgdDef := definition(MetricTemplateGCDeleted)
+	tgdfDef := definition(MetricTemplateGCDeleteFailed)
+	tgsfDef := definition(MetricTemplateGCSweepFailed)
+	tluDef := definition(MetricTemplateLastUseWriteFailed)
 	m := &Metrics{
-		registry:      prometheus.NewRegistry(),
-		requests:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: reqDef.Name, Help: reqDef.Help}, reqDef.Labels),
-		duration:      newHistogram(MetricRequestDurationSeconds),
-		createToReady: newHistogram(MetricCreateToReadySeconds),
-		wakeWait:      newHistogram(MetricWakeWaitSeconds),
-		buildInfo:     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: biDef.Name, Help: biDef.Help}, biDef.Labels),
-		deadlineFail:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: dfDef.Name, Help: dfDef.Help}, dfDef.Labels),
+		registry:             prometheus.NewRegistry(),
+		requests:             prometheus.NewCounterVec(prometheus.CounterOpts{Name: reqDef.Name, Help: reqDef.Help}, reqDef.Labels),
+		duration:             newHistogram(MetricRequestDurationSeconds),
+		createToReady:        newHistogram(MetricCreateToReadySeconds),
+		wakeWait:             newHistogram(MetricWakeWaitSeconds),
+		buildInfo:            prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: biDef.Name, Help: biDef.Help}, biDef.Labels),
+		deadlineFail:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: dfDef.Name, Help: dfDef.Help}, dfDef.Labels),
+		snapshotFail:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: sfDef.Name, Help: sfDef.Help}, sfDef.Labels),
+		templateQuotaRefused: prometheus.NewCounterVec(prometheus.CounterOpts{Name: tqrDef.Name, Help: tqrDef.Help}, tqrDef.Labels),
+		templateGCDeleted:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: tgdDef.Name, Help: tgdDef.Help}, tgdDef.Labels),
+		templateGCDeleteFail: prometheus.NewCounterVec(prometheus.CounterOpts{Name: tgdfDef.Name, Help: tgdfDef.Help}, tgdfDef.Labels),
+		templateGCSweepFail:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: tgsfDef.Name, Help: tgsfDef.Help}, tgsfDef.Labels),
+		templateLastUseFail:  prometheus.NewCounter(prometheus.CounterOpts{Name: tluDef.Name, Help: tluDef.Help}),
 		environments: &environmentsCollector{
 			desc: prometheus.NewDesc(envDef.Name, envDef.Help, envDef.Labels, nil),
 		},
 	}
-	m.registry.MustRegister(m.requests, m.duration, m.createToReady, m.wakeWait, m.buildInfo, m.environments, m.deadlineFail)
+	m.registry.MustRegister(
+		m.requests, m.duration, m.createToReady, m.wakeWait, m.buildInfo, m.environments,
+		m.deadlineFail, m.snapshotFail, m.templateQuotaRefused,
+		m.templateGCDeleted, m.templateGCDeleteFail, m.templateGCSweepFail,
+		m.templateLastUseFail,
+	)
 	for _, o := range []string{WakeOutcomeWoke, WakeOutcomeTimeout, WakeOutcomeError} {
 		m.wakeWait.WithLabelValues(o)
+	}
+	for _, step := range []string{TemplateGCStepList, TemplateGCStepPermission, TemplateGCStepStore, TemplateGCStepDelete} {
+		m.templateGCSweepFail.WithLabelValues(step)
 	}
 	m.buildInfo.WithLabelValues(BuildVersion()).Set(1)
 	return m
@@ -273,8 +366,9 @@ func (m *Metrics) InitMethods(info map[string]grpc.ServiceInfo) {
 }
 
 // InitAtespace creates the create_to_ready series of atespace for every
-// status, and its deadline_delete_failed series, so the families are visible
-// before the first sample.
+// status, plus its deadline_delete_failed, snapshot_delete_failed,
+// template_quota_refused, template_gc_deleted, and template_gc_delete_failed
+// series, so the families are visible before the first sample.
 func (m *Metrics) InitAtespace(atespace string) {
 	if m == nil {
 		return
@@ -283,6 +377,14 @@ func (m *Metrics) InitAtespace(atespace string) {
 		m.createToReady.WithLabelValues(atespace, s)
 	}
 	m.deadlineFail.WithLabelValues(atespace)
+	m.snapshotFail.WithLabelValues(atespace)
+	m.templateQuotaRefused.WithLabelValues(atespace)
+	for _, reason := range []string{TemplateGCReasonIdle, TemplateGCReasonFailed, TemplateGCReasonStuck} {
+		for _, dryRun := range []string{"false", "true"} {
+			m.templateGCDeleted.WithLabelValues(atespace, reason, dryRun)
+		}
+	}
+	m.templateGCDeleteFail.WithLabelValues(atespace)
 }
 
 // ObserveCreateToReady records one create_to_ready sample.
@@ -300,6 +402,59 @@ func (m *Metrics) CountDeadlineDeleteFailed(atespace string) {
 		return
 	}
 	m.deadlineFail.WithLabelValues(atespace).Inc()
+}
+
+// CountSnapshotDeleteFailed counts one snapshot of atespace whose deferred
+// delete the sweep gave up after 5 counted refusals.
+func (m *Metrics) CountSnapshotDeleteFailed(atespace string) {
+	if m == nil {
+		return
+	}
+	m.snapshotFail.WithLabelValues(atespace).Inc()
+}
+
+// CountTemplateQuotaRefused counts one call in atespace refused by the
+// derived-template quota.
+func (m *Metrics) CountTemplateQuotaRefused(atespace string) {
+	if m == nil {
+		return
+	}
+	m.templateQuotaRefused.WithLabelValues(atespace).Inc()
+}
+
+// CountTemplateGCDeleted counts one derived template in atespace deleted by
+// the template GC sweep, or logged as a would-be delete when dryRun is true.
+func (m *Metrics) CountTemplateGCDeleted(atespace, reason string, dryRun bool) {
+	if m == nil {
+		return
+	}
+	m.templateGCDeleted.WithLabelValues(atespace, reason, strconv.FormatBool(dryRun)).Inc()
+}
+
+// CountTemplateGCDeleteFailed counts one derived template in atespace whose
+// delete the template GC sweep gave up after 5 counted failures.
+func (m *Metrics) CountTemplateGCDeleteFailed(atespace string) {
+	if m == nil {
+		return
+	}
+	m.templateGCDeleteFail.WithLabelValues(atespace).Inc()
+}
+
+// CountTemplateGCSweepFailed counts one failed step of the template GC sweep.
+func (m *Metrics) CountTemplateGCSweepFailed(step string) {
+	if m == nil {
+		return
+	}
+	m.templateGCSweepFail.WithLabelValues(step).Inc()
+}
+
+// CountTemplateLastUseWriteFailed counts one failed write of a derived
+// template's last_used record where the call continued on a young record.
+func (m *Metrics) CountTemplateLastUseWriteFailed() {
+	if m == nil {
+		return
+	}
+	m.templateLastUseFail.Inc()
 }
 
 // ObserveWakeWait records one wake wait with outcome.
@@ -455,7 +610,7 @@ var GuestDefinitions = []Definition{
 		Type: TypeCounter,
 		Help: "Output streams (stdout and stderr count separately) that had not reached end of file when the guest reported the exit of their process, for a process started without a PTY. " +
 			"The guest drops what is written to such a stream later, so the output of the command can lack its end. " +
-			"reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream) or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
+			"reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream), timeout (the stream was still open when the command timeout expired while waiting for output EOF under wait_for_output_eof=true), or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
 			"A stream that a descendant holds and never writes to counts too. The guest logs each one with the process id. The command is never a label.",
 		Labels: []string{"reason"},
 	},
@@ -484,8 +639,8 @@ func NewGuestMetrics() *GuestMetrics {
 	for _, c := range []string{"zero", "nonzero", "signal", "timeout"} {
 		m.processDuration.WithLabelValues(c)
 	}
-	// The reasons of guest/process (OutputDetachGrace and sibling).
-	for _, r := range []string{"grace", "drain_limit"} {
+	// The reasons of guest/process (OutputDetachGrace and siblings).
+	for _, r := range []string{"grace", "timeout", "drain_limit"} {
 		m.outputDetached.WithLabelValues(r)
 	}
 	return m

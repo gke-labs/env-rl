@@ -27,7 +27,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
-	"github.com/agent-substrate/env/internal/inventory"
+	"github.com/gke-labs/env-rl/internal/inventory"
 	"google.golang.org/api/iterator"
 )
 

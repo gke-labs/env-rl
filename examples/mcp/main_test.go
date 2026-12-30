@@ -21,7 +21,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/apiservice"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -42,7 +42,7 @@ func authedMCPServer(t *testing.T, token string) (*httptest.Server, func() []str
 		mu.Lock()
 		seen = append(seen, r.Header.Get("Authorization"))
 		mu.Unlock()
-		apiservice.NewAuthenticator(auth, nil, false, nil).WrapHTTP(handler).ServeHTTP(w, r)
+		apiservice.NewAuthenticator(auth, nil, false, nil, nil).WrapHTTP(handler).ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), seen...) }

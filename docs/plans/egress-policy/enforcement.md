@@ -3,9 +3,10 @@
 Status: accepted. Written against `main` at `f81079e` and Substrate `v1.0.0`. It extends the
 [per-environment plan](./README.md), whose API is on `main` (#68, #71). Pull requests 1 to 5 below
 are implemented (#85, #94, #114, #124, #125), and pull request 6 documents them (#134). Of pull
-request 7, the Kind e2e test is on `main` (#128, `EG-47`), and the live GKE check (`EG-48`) is open.
-The criteria are rows `EG-31` to `EG-50` of [acceptance-criteria.md](./acceptance-criteria.md).
-Decisions `EG-K` to `EG-O` are accepted. Issues: #47, #44.
+request 7, the Kind e2e test is on `main` (#128, `EG-47`), and the live GKE check is met by #370
+(`EG-48`). The criteria are rows `EG-31` to `EG-50` of
+[acceptance-criteria.md](./acceptance-criteria.md). Decisions `EG-K` to `EG-O` are accepted. Issues:
+#47, #44.
 
 ## Goal
 

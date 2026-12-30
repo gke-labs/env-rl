@@ -118,13 +118,14 @@ func (e *StartError) Error() string {
 
 func (e *StartError) Unwrap() error { return e.err }
 
-// ProcessLostError is returned by Run, Process.Wait and Process.Kill (from
-// its wait after signaling) when the guest no longer has the process whose
-// output they follow: the guest answered NotFound for it, after a resume
-// that cold-booted the environment or after the guest pruned the exited
-// process. When SignalProcess itself answers NotFound, Process.Kill
+// ProcessLostError is returned by Run, Process.Wait, Process.Attach and
+// Process.Kill (from its wait after signaling) when the guest no longer has
+// the process whose output they follow: the guest answered NotFound for it,
+// after a resume that cold-booted the environment or after the guest pruned
+// the exited process. When SignalProcess itself answers NotFound, Process.Kill
 // returns the plain ErrNotFound error. The exit status is unknown, so Run
-// returns no partial output. Running the command again on a fresh
+// returns no partial output. Process.Attach has already written any Received
+// bytes to its writers. Running the command again on a fresh
 // environment can succeed, thus Retryable is true for it.
 //
 // ProcessLostError unwraps to the not-found error the call would return

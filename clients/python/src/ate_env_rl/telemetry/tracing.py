@@ -267,6 +267,7 @@ def start_span(
     attributes: Mapping[str, Any] | None = None,
     *,
     client_kind: bool = False,
+    start_time: int | None = None,
 ) -> Iterator[Any]:
     """Start ``name`` as the current span on ``tracer``; yields None when disabled.
 
@@ -275,7 +276,8 @@ def start_span(
     (``asyncio.CancelledError``, which the SDK does not record) marks the span
     as an error with the description ``cancelled``. ``client_kind`` gives the
     span kind ``CLIENT`` (for a span that wraps exactly one outgoing RPC);
-    otherwise the kind is ``INTERNAL``.
+    otherwise the kind is ``INTERNAL``. ``start_time`` sets the span start in
+    Unix epoch nanoseconds, as returned by ``time.time_ns()``.
     """
     if not tracer:
         yield None
@@ -285,6 +287,8 @@ def start_span(
         otel = _load_otel()
         if otel is not None:
             kwargs["kind"] = otel.SpanKind.CLIENT
+    if start_time is not None:
+        kwargs["start_time"] = start_time
     with tracer.start_as_current_span(name, **kwargs) as span:
         if attributes:
             set_attributes(span, attributes)

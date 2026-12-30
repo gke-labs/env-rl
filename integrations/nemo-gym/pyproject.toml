@@ -25,7 +25,7 @@ license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 # ate-env-rl is this repo's Python client (clients/python); if not yet on
 # PyPI, install it from the checkout first: pip install ./clients/python
-dependencies = ["ate-env-rl", "grpcio>=1.86.0"]
+dependencies = ["ate-env-rl", "grpcio>=1.86.1"]
 
 [project.optional-dependencies]
 # The real deployment target. Without it the package falls back to local
@@ -43,3 +43,12 @@ where = ["src"]
 # `uv run --extra test pytest` works without a prior pip install.
 [tool.uv.sources]
 ate-env-rl = { workspace = true }
+
+[tool.ruff]
+target-version = "py310"
+# Vendored verbatim from upstream (see the README.md next to each file).
+extend-exclude = ["layer/third_party"]
+
+[tool.ruff.lint]
+# The same rules as clients/python.
+select = ["E4", "E7", "E9", "F", "I", "UP"]

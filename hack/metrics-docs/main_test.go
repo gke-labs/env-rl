@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 )
 
 // docs/metrics.md is what the generator prints for the current definitions;

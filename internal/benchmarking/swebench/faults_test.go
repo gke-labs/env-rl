@@ -22,7 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 func TestClassifyEventFaultAllThreeTiers(t *testing.T) {
@@ -144,6 +144,54 @@ func TestClassifyEventFaultAllThreeTiers(t *testing.T) {
 	}
 
 	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTier, gotCat := ClassifyEventFault(tc.ev, tc.inEpisode)
+			if gotTier != tc.wantTier || gotCat != tc.wantCat {
+				t.Fatalf("ClassifyEventFault(%+v, inEpisode=%v) = (%q, %q), want (%q, %q)",
+					tc.ev, tc.inEpisode, gotTier, gotCat, tc.wantTier, tc.wantCat)
+			}
+		})
+	}
+}
+
+// TestSL40ClassifySeededCreateResourceExhausted checks SL-40: the
+// "create <id> from snapshot <snap>: " wrapper from EnvBackend.CreateFromSnapshot
+// does not mask a capacity ResourceExhausted error as other, while real snapshot
+// quota errors and snapshot_create failures keep their existing classification.
+func TestSL40ClassifySeededCreateResourceExhausted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ev        Event
+		inEpisode bool
+		wantTier  schema.FaultTier
+		wantCat   string
+	}{
+		{
+			name:     "seeded create quota exceeded is no_capacity",
+			ev:       Event{Event: EventCreate, OK: false, Err: "create env-1 from snapshot snap-1: env: rpc error: code = ResourceExhausted desc = quota exceeded"},
+			wantTier: schema.FaultTierBeforeEpisode,
+			wantCat:  schema.FaultCatNoCapacity,
+		},
+		{
+			name:     "seeded create snapshot quota stays other",
+			ev:       Event{Event: EventCreate, OK: false, Err: "create env-1 from snapshot snap-1: env: rpc error: code = ResourceExhausted desc = snapshot quota exceeded"},
+			wantTier: schema.FaultTierBeforeEpisode,
+			wantCat:  schema.FaultCatOther,
+		},
+		{
+			name:     "seeded create GCS 429 stays other",
+			ev:       Event{Event: EventCreate, OK: false, Err: "create env-1 from snapshot snap-1: env: rpc error: code = ResourceExhausted desc = googleapi: Error 429: rateLimitExceeded"},
+			wantTier: schema.FaultTierBeforeEpisode,
+			wantCat:  schema.FaultCatOther,
+		},
+		{
+			name:      "snapshot_create quota stays snapshot_restore_failure",
+			ev:        Event{Event: EventSnapshotCreate, OK: false, Err: "create snapshot snap-1 from env-1: env: rpc error: code = ResourceExhausted desc = quota exceeded"},
+			inEpisode: true,
+			wantTier:  schema.FaultTierDuringEpisode,
+			wantCat:   schema.FaultCatSnapshotRestoreFailure,
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gotTier, gotCat := ClassifyEventFault(tc.ev, tc.inEpisode)
 			if gotTier != tc.wantTier || gotCat != tc.wantCat {

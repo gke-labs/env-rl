@@ -20,12 +20,15 @@ without the extras every call is a no-op.
 """
 
 from .metrics import (
+    DDSketch,
     enable_client_metrics,
     flush_step_events,
     get_recorded_summary,
+    merge_metrics_summaries,
     observe_subphase,
     render_prometheus,
     reset_recorded_metrics,
+    write_metrics_summary,
 )
 from .trace_recorder import (
     CANONICAL_TRACE_OPS,
@@ -47,6 +50,7 @@ from .tracing import (
 __all__ = [
     "CANONICAL_TRACE_OPS",
     "CLIENT_SPAN_PREFIX",
+    "DDSketch",
     "TraceContextInterceptor",
     "TraceFileSpanProcessor",
     "TracerManager",
@@ -58,9 +62,11 @@ __all__ = [
     "get_recorded_summary",
     "initialize_tracer",
     "inject_metadata",
+    "merge_metrics_summaries",
     "observe_subphase",
     "record_trace_event",
     "render_prometheus",
     "reset_recorded_metrics",
     "set_bench_context",
+    "write_metrics_summary",
 ]

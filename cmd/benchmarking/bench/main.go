@@ -38,12 +38,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/benchmarking/job"
-	"github.com/agent-substrate/env/internal/benchmarking/measure"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/sut"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/benchmarking/job"
+	"github.com/gke-labs/env-rl/internal/benchmarking/measure"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/sut"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 func main() {
@@ -1226,6 +1226,21 @@ func reportFromArtifactDir(destDir, jsonOut string, activeScopes []schema.Teleme
 		applyDeclaredLoad(sysDescPtr, declaredLoad)
 	}
 	rep.AttachClusterTelemetry(sysDescPtr, outRep.Measurements)
+	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(destDir); cerr != nil {
+		return fmt.Errorf("loading client metrics summary: %w", cerr)
+	} else if clientSummary != nil {
+		if outRep.Measurements != nil && outRep.Measurements.RunID != "" {
+			if rep.RunID != "" && rep.RunID != outRep.Measurements.RunID {
+				return fmt.Errorf("applying client metrics summary: events run_id %q does not match measurements run_id %q", rep.RunID, outRep.Measurements.RunID)
+			}
+			if clientSummary.RunID != "" && clientSummary.RunID != outRep.Measurements.RunID {
+				return fmt.Errorf("applying client metrics summary: client summary run_id %q does not match measurements run_id %q", clientSummary.RunID, outRep.Measurements.RunID)
+			}
+		}
+		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
+			return fmt.Errorf("applying client metrics summary: %w", aerr)
+		}
+	}
 	swebench.NormalizeLegacyReport(rep)
 	rep.RecordTraceCapture(false, len(swebench.FindTraceFiles(destDir)))
 	rep.WriteText(stdout)

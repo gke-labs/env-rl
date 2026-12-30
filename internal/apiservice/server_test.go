@@ -27,13 +27,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/guest"
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
-	"github.com/agent-substrate/env/internal/unknownfields"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/guest"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakerouter"
+	"github.com/gke-labs/env-rl/internal/unknownfields"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1120,9 +1120,9 @@ func TestCreateFromImageRecreateWaitsForTemplateLease(t *testing.T) {
 	}
 }
 
-// A delete that fails for another reason keeps the failed template: the
-// create goes on as a cold boot on it, and later creates wait for the
-// backoff instead of trying again.
+// A delete that fails for another reason without setting delete_time keeps
+// the failed template: the create goes on as a cold boot on it, and later
+// creates wait for the backoff instead of trying again.
 func TestCreateFromImageRecreateDeleteFailsColdBoots(t *testing.T) {
 	envClient, control := newTestEnv(t)
 	seedDerivedTemplate(t, control, failedGolden(), time.Hour)
@@ -1146,9 +1146,9 @@ func TestCreateFromImageRecreateDeleteFailsColdBoots(t *testing.T) {
 	}
 }
 
-// A recreate that the template lease blocks past its bound keeps the failed
-// template: its create cold-boots on it, and later creates wait for the
-// backoff.
+// A recreate that the template lease blocks past its bound without setting
+// delete_time keeps the failed template: its create cold-boots on it, and
+// later creates wait for the backoff.
 func TestCreateFromImageRecreateLeaseTimeoutColdBoots(t *testing.T) {
 	apiservice.SetTemplateRecreateTimeout(t, time.Second)
 	envClient, control := newTestEnv(t)

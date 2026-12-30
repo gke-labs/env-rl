@@ -17,6 +17,7 @@ package fleetsite
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -175,5 +176,26 @@ func TestBarLabelAlwaysFits(t *testing.T) {
 				t.Fatalf("bar at %v width %v: label %q from %v to %v", b.X, b.Width, b.Label, start, end)
 			}
 		}
+	}
+}
+
+// FS-11, FL-82: phaseRows orders phases as RunReport.ORDER (with fork between
+// acquire and process), keeps each phase's stats, and sorts remaining phases
+// by name.
+func TestRunReportPhaseRowsOrder(t *testing.T) {
+	names := []string{
+		"preflight", "plan", "preflight_images", "ensure_template", "preflight_golden", "preflight_probe",
+		"warm_pool", "acquire", "fork", "process", "recycle", "release", "reap", "teardown",
+		"aa_custom", "zz_custom",
+	}
+	phases := make(map[string]RunReportPhase, len(names))
+	want := make([]phaseRow, len(names))
+	for i := len(names) - 1; i >= 0; i-- {
+		p := RunReportPhase{Count: int64(i + 1), TotalS: float64(i+1) * 1.5, MaxS: float64(i+1) * 0.5}
+		phases[names[i]] = p
+		want[i] = phaseRow{Name: names[i], RunReportPhase: p}
+	}
+	if got := (RunReport{Phases: phases}).phaseRows(); !slices.Equal(got, want) {
+		t.Errorf("phaseRows = %+v, want %+v", got, want)
 	}
 }

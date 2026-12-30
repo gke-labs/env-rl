@@ -69,8 +69,9 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   that imports the client must not pull the Substrate control-plane module (enforced by
   `hack/verify/go-client-deps.sh` in the Go CI job). Its tests keep the fixture's imports.
 - `internal/apiservice` owns on-demand `ActorTemplate` derivation; `apiservice.Server` calls
-  `DeriveImageTemplate` and `ImageTemplateName` and callers must not build derived templates outside
-  them (base templates via `ate-env manifest template`, `buildActorTemplate` in
+  `DeriveImageTemplate` and `ate.ImageTemplateName` (`internal/ate/imagetemplate.go`, which also
+  owns `DerivedTemplateBase` and `IsDerivedTemplate`) and callers must not build derived templates
+  outside them (base templates via `ate-env manifest template`, `buildActorTemplate` in
   `cmd/ate-env/manifest.go`); because derived names (`<base>-<digest:12>`) must be deterministic and
   idempotent across races (not enforced).
 - `internal/mcp` and `internal/portproxy` own external protocol translation; `internal/mcp` dials
@@ -78,13 +79,13 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   callers must not bypass them; because clients need translation and origin checks (not enforced).
 - `internal/hostcheck` owns Host header validation, and `internal/apiservice.Authenticator` owns
   caller authentication and the principal (`BearerAuth` checks the static token, `NamedTokens` the
-  named tokens, `OIDCAuth` ID tokens); HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor`
-  and `Authenticator.WrapHTTP`, and must not re-implement checks; because browsers can DNS-rebind
-  local daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
-  `-authz-policy-file` check; each gRPC method served by `(*Server).Register` needs an entry in
-  `authzRules` (enforced by `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace
-  resolver (not enforced), and `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the
-  port proxy.
+  named tokens, `OIDCAuth` ID tokens, `PortCapabilityKeys` the keys of v2 port capabilities); HTTP
+  handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor` and `Authenticator.WrapHTTP`, and must
+  not re-implement checks; because browsers can DNS-rebind local daemons (not enforced;
+  `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the `-authz-policy-file` check;
+  each gRPC method served by `(*Server).Register` needs an entry in `authzRules` (enforced by
+  `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace resolver (not enforced), and
+  `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the port proxy.
 - `cmd/ate-env-guest` (`init_linux.go`, `sidecar.go`) owns PID 1 reaping and sidecars, and
   `guest/process.Tracker` owns subprocess lifecycle; callers invoke `Tracker` methods and must not
   manage children directly; because PID 1's `wait4(-1, WNOHANG)` loop reaps orphans, and non-PTY
@@ -119,9 +120,10 @@ Run before opening a pull request:
 make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers verify-dafny-drift vet test
 make python-test nemo-gym-test harbor-test e2b-test
 make ci-dafny   # when touching docs/plans/telemetry/verify or modelled code
-python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests examples/gpu-rl-eval/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py
-ruff check clients/python examples/python-quickstart examples/verl_swebench benchmarking/telemetry_report hack/release hack/ci hack/verify
-ruff check --config clients/python/pyproject.toml examples/Qwen3-1.7B-verl examples/gpu-rl-eval
+python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests examples/gpu-rl-eval/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py hack/ci/test_lib.py
+uv run --frozen --python 3.12 --project integrations/uni-agent --extra test --group uni-agent pytest -q examples/Qwen-common/tests
+ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/nemo-gym benchmarking/telemetry_report hack/release hack/ci hack/verify
+ruff check --config clients/python/pyproject.toml examples/Qwen-common examples/Qwen3-1.7B-verl examples/gpu-rl-eval
 ```
 
 Targets: `make build` (Go), `make build-cli` (`bin/ate-env`), `make images` (`ko`),

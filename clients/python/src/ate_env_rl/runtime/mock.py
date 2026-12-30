@@ -63,8 +63,10 @@ class MockRuntimeHook(RuntimeGuestHook):
         self.custom_responses[command_substring] = result
 
     def exec(self, command: str | list[str], cwd: str = "",
-             env: dict[str, str] | None = None, timeout_s: float = 120.0) -> ExecResult:
+             env: dict[str, str] | None = None, timeout_s: float = 120.0,
+             *, wait_for_output_eof: bool = False) -> ExecResult:
         self._check_not_lost()
+        del wait_for_output_eof
         cmd_str = command if isinstance(command, str) else " ".join(command)
         self.executed_commands.append(cmd_str)
 

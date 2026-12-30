@@ -56,17 +56,18 @@ Certificate sources, all through the same two flags:
 - Without `-tls-cert-file`, the server starts only when `-listen` is a loopback address or
   `-insecure-plaintext` is set. Otherwise it exits before it listens, with an error that names both
   ways out (`CA-3`).
-- With `-insecure-plaintext`, the server behaves as today (HTTP/1.1 and h2c) and logs a warning at
-  start.
+- With `-insecure-plaintext`, the server behaves as today (HTTP/1.1 and h2c). The flag name carries
+  the risk, thus the server logs no warning.
 - A loopback listener stays plaintext without the flag. Nothing off the host reaches it.
 - A1 adds the flag and the warning. Until A4, the flag only silences the warning. A4 makes the flag
   a requirement.
 
 ### Authentication required
 
-- Without any authenticator (`-auth-token-file`, `-tls-client-ca-file`, `-oidc-config-file`), the
-  server starts only on a loopback address or with `-insecure-no-auth` (`CA-4`). The flag name
-  matches the manifest's. The principal of every request is then `anonymous`.
+- Without any authenticator (`-auth-token-file`, `-auth-tokens-file`, `-tls-client-ca-file`,
+  `-oidc-config-file`), the server starts only on a loopback address or with `-insecure-no-auth`
+  (`CA-4`). The flag name matches the manifest's. The principal of every request is then
+  `anonymous`.
 - `-insecure-no-auth` next to an authenticator flag is an error at start.
 - A1 adds the flag. A4 makes it a requirement.
 - This closes the gap-1 sentence "A deployment that is not made with `ate-env manifest` has no
@@ -225,8 +226,8 @@ bob: 9fT.k2LmQx8sZ0aWe7_Rg6
   `Authorization`. A capability per principal belongs to the port-capabilities plan.
 - **Spans.** `enduser.id` carries `token:<name>`, never the token (`CA-45`, `CA-37`).
 - **Manifest.** As A3a and A7 follow their server flags, `ate-env manifest --auth-tokens-secret`
-  follows in its own pull request (`CA-50`). It mounts key `tokens` of the Secret as a directory and
-  passes `-auth-tokens-file`.
+  renders it (`CA-50`, #326). It mounts key `tokens` of the Secret as a directory and passes
+  `-auth-tokens-file`.
 
 ### Clients
 
@@ -301,9 +302,11 @@ bob: 9fT.k2LmQx8sZ0aWe7_Rg6
   (`CA-17`). A file whose providers do not name that path, such as one with external issuers only,
   gets neither the mounts nor the ClusterRoleBinding. A provider that names one of the two files
   without the other, or another file in `/var/run/secrets/ate-env-oidc`, fails with no output.
-- `--api-client-ca` with `--api-tls=off`, either flag with `--insecure-no-auth`, and
-  `--api-oidc-config-file` with `--network-policy` fail with no output (`CA-17`): `ate-env-api`
-  refuses the first two at start, and the NetworkPolicy has no egress to an issuer.
+- `--api-client-ca` with `--api-tls=off`, and either flag with `--insecure-no-auth`, fail with no
+  output (`CA-17`) because `ate-env-api` refuses both at start. With `--network-policy`,
+  `--api-oidc-config-file` requires `--network-policy-kube-api` for cluster-issuer providers and
+  `--network-policy-oidc-issuer` for external providers (both for mixed configs) and fails with no
+  output otherwise (`MH-10`, `MH-17`).
 - `--insecure-no-auth` keeps its meaning and also renders `-insecure-no-auth` for the binary.
 
 ## Compatibility and upgrade
@@ -348,8 +351,7 @@ Threat-model rows this part changes, in the pull request that changes the behavi
   - The port proxy forwards an `Authorization` that is not the API's credential to the daemon. It
     answers `401` instead when the value is the static token or a token whose `iss` and `aud` match
     a configured provider (`CA-13`, `CA-35`).
-  - `-insecure-plaintext` and `-insecure-no-auth` remain. Their names and the start warnings carry
-    the risk.
+  - `-insecure-plaintext` and `-insecure-no-auth` remain. Their names carry the risk.
 
 ## Alternatives
 
@@ -432,7 +434,9 @@ One change per pull request, in this order:
 ## Open questions
 
 1. Should A4 refuse plaintext in the same release as A3b, or after one release of warnings
-   (proposed)?
+   (proposed)? Decided: after one release of warnings. A4 lands one release after the release that
+   ships A3b's TLS default (#200), which v0.3.0 shipped. Thus a v0.2.1 deployment gets one release
+   of start warnings, v0.3.0, before the refusal.
 2. Per-caller static tokens (`-auth-tokens-file` with `name: token` lines, principals
    `token:<name>`) would give distinct principals without OIDC or certificates. Add them in this
    plan, or wait for a user? Added in this plan: callers without mTLS or OIDC share `token:static`

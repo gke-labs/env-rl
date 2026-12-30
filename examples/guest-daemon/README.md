@@ -2,7 +2,7 @@
 
 This directory contains an example implementation and guide for running an in-container **Guest Daemon** for Agent Substrate environments.
 
-It demonstrates how to configure and run the gRPC guest services using the **`github.com/agent-substrate/env/guest`** package, exposing **`ProcessService`** (asynchronous process execution, stdin/stdout/stderr streaming, signals) and **`FileSystemService`** (chunked streaming file manipulation).
+It demonstrates how to configure and run the gRPC guest services using the **`github.com/gke-labs/env-rl/guest`** package, exposing **`ProcessService`** (asynchronous process execution, stdin/stdout/stderr streaming, signals) and **`FileSystemService`** (chunked streaming file manipulation).
 
 ---
 

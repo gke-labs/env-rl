@@ -21,9 +21,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/internal/routertls"
-	"github.com/agent-substrate/env/internal/telemetry"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/telemetry"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"

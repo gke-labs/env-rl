@@ -29,12 +29,12 @@ import (
 	"strings"
 	"time"
 
-	env "github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/routertls"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	env "github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -126,6 +126,19 @@ func ValidateAdoptDriver(backend, access string, adopt bool) error {
 	}
 	if (backend != "" && backend != "substrate") || (access != "" && access != "ate-env-api") {
 		return fmt.Errorf("-adopt needs the ate-env API backend (-backend substrate -access ate-env-api); %s/%s cannot adopt environments", backend, access)
+	}
+	return nil
+}
+
+// ValidateSnapshotDriver refuses -snapshot-after-setup on any driver other than
+// the ate-env API over Substrate: only EnvBackend implements Snapshotter.
+// Backend and access default to that driver when empty.
+func ValidateSnapshotDriver(backend, access string, snapshotAfterSetup bool) error {
+	if !snapshotAfterSetup {
+		return nil
+	}
+	if (backend != "" && backend != "substrate") || (access != "" && access != "ate-env-api") {
+		return fmt.Errorf("-snapshot-after-setup needs the ate-env API backend (-backend substrate -access ate-env-api); %s/%s cannot snapshot environments", backend, access)
 	}
 	return nil
 }
@@ -326,7 +339,7 @@ func (b *DirectSubstrateBackend) ensureImageTemplate(ctx context.Context, image 
 	if image == "" {
 		return b.baseTemplate, nil
 	}
-	name, err := apiservice.ImageTemplateName(b.baseTemplate, image)
+	name, err := ate.ImageTemplateName(b.baseTemplate, image)
 	if err != nil {
 		return "", err
 	}

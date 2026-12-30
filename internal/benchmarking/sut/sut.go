@@ -25,10 +25,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -94,6 +95,17 @@ func RenderManifest(spec schema.SUTSpec) ([]byte, error) {
 			}
 			args = append(args, fmt.Sprintf("%s=%s", flagName, v))
 		}
+	}
+	// On 0.0.0.0, ate-env-api refuses plaintext without -insecure-plaintext
+	// and no authenticator without -insecure-no-auth (CA-3, CA-4). The SUT
+	// serves both unless sut.extra_args sets TLS, an authenticator, or the
+	// opt-in flag itself. An api_image older than v0.3.0 does not know the
+	// opt-in flags and exits on them.
+	if !hasExtraArg(spec.ExtraArgs, "tls-cert-file", "insecure-plaintext") {
+		args = append(args, "-insecure-plaintext")
+	}
+	if !hasExtraArg(spec.ExtraArgs, "auth-token-file", "auth-tokens-file", "tls-client-ca-file", "oidc-config-file", "insecure-no-auth") {
+		args = append(args, "-insecure-no-auth")
 	}
 
 	namespaceObj := &corev1.Namespace{
@@ -370,4 +382,16 @@ func WriteSystemDescription(path string, desc schema.SystemDescription) error {
 		return fmt.Errorf("write system description %q: %w", path, err)
 	}
 	return nil
+}
+
+// hasExtraArg reports whether extra, keyed as sut.extra_args is, sets one of
+// the ate-env-api flags names (without the leading dashes) to a non-empty
+// value. ate-env-api treats an empty file flag as unset.
+func hasExtraArg(extra map[string]string, names ...string) bool {
+	for k, v := range extra {
+		if v != "" && slices.Contains(names, strings.TrimLeft(k, "-")) {
+			return true
+		}
+	}
+	return false
 }
