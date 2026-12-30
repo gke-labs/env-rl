@@ -8,13 +8,13 @@ Status values: **open** (planned, no merged pull request), **PR** (an open pull 
 
 ## Scope
 
-`benchmarking/trellis/verify.py` verifies Trellis MLPerf 6.1 and Nydus benchmark bundles produced
-by `cmd/benchmarking/bench` and `swebench-loader` against native `v1` schemas
+`benchmarking/trellis/verify.py` verifies Trellis MLPerf 6.1 and Nydus benchmark bundles produced by
+`cmd/benchmarking/bench` and `swebench-loader` against native `v1` schemas
 (`internal/benchmarking/schema/{event.go,trace.go,report.go}`). It evaluates preregistered paired
 non-inferiority gates, extracts a deterministic single-source-of-truth (`ssot.json`) summary,
-verifies immutable GCS archive receipts (`gcs_verification_receipt.json`), and lints rendered
-report claims against `ssot.json`. It uses the Python standard library only and imports nothing
-from `integrations/`.
+verifies immutable GCS archive receipts (`gcs_verification_receipt.json`), and lints rendered report
+claims against `ssot.json`. It uses the Python standard library only and imports nothing from
+`integrations/`.
 
 ## Criteria
 
