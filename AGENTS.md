@@ -121,8 +121,9 @@ make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-pr
 make python-test nemo-gym-test harbor-test e2b-test
 make ci-dafny   # when touching docs/plans/telemetry/verify or modelled code
 python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests examples/gpu-rl-eval/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py hack/ci/test_lib.py
+uv run --frozen --python 3.12 --project integrations/uni-agent --extra test --group uni-agent pytest -q examples/Qwen-common/tests
 ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/nemo-gym benchmarking/telemetry_report hack/release hack/ci hack/verify
-ruff check --config clients/python/pyproject.toml examples/Qwen3-1.7B-verl examples/gpu-rl-eval
+ruff check --config clients/python/pyproject.toml examples/Qwen-common examples/Qwen3-1.7B-verl examples/gpu-rl-eval
 ```
 
 Targets: `make build` (Go), `make build-cli` (`bin/ate-env`), `make images` (`ko`),

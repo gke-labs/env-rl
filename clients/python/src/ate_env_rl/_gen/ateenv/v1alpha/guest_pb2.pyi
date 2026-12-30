@@ -228,28 +228,34 @@ class ReadFileRequest(_message.Message):
     def __init__(self, path: _Optional[str] = ..., mode: _Optional[int] = ...) -> None: ...
 
 class ReadFileResponse(_message.Message):
-    __slots__ = ("chunk",)
+    __slots__ = ("chunk", "sha256")
     CHUNK_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
     chunk: bytes
-    def __init__(self, chunk: _Optional[bytes] = ...) -> None: ...
+    sha256: str
+    def __init__(self, chunk: _Optional[bytes] = ..., sha256: _Optional[str] = ...) -> None: ...
 
 class WriteFileRequest(_message.Message):
-    __slots__ = ("path", "mode", "seek_offset", "chunk")
+    __slots__ = ("path", "mode", "seek_offset", "chunk", "expected_sha256")
     PATH_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     SEEK_OFFSET_FIELD_NUMBER: _ClassVar[int]
     CHUNK_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_SHA256_FIELD_NUMBER: _ClassVar[int]
     path: str
     mode: int
     seek_offset: int
     chunk: bytes
-    def __init__(self, path: _Optional[str] = ..., mode: _Optional[int] = ..., seek_offset: _Optional[int] = ..., chunk: _Optional[bytes] = ...) -> None: ...
+    expected_sha256: str
+    def __init__(self, path: _Optional[str] = ..., mode: _Optional[int] = ..., seek_offset: _Optional[int] = ..., chunk: _Optional[bytes] = ..., expected_sha256: _Optional[str] = ...) -> None: ...
 
 class WriteFileResponse(_message.Message):
-    __slots__ = ("bytes_written",)
+    __slots__ = ("bytes_written", "sha256")
     BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
     bytes_written: int
-    def __init__(self, bytes_written: _Optional[int] = ...) -> None: ...
+    sha256: str
+    def __init__(self, bytes_written: _Optional[int] = ..., sha256: _Optional[str] = ...) -> None: ...
 
 class ResolveHostsRequest(_message.Message):
     __slots__ = ("hostnames",)
