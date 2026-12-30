@@ -1180,7 +1180,7 @@ class SandboxHandle:
         with self._release_lock:
             return self._released or self._releasing
 
-    def _recycle_commands(self) -> Iterator[tuple[str, str | list[str], float]]:
+    def _recycle_commands(self, claim: _ReleaseClaim) -> Iterator[tuple[str, str | list[str], float]]:
         config = self._fleet_config
         if config is None:
             return
@@ -1189,6 +1189,10 @@ class SandboxHandle:
                 return
             cmd = getattr(config, name)
             if cmd is not None:
+                if isinstance(self.backend, SubstrateBackendDriver):
+                    self.backend._check_release_claim(claim)
+                    if claim.state != "current":
+                        return
                 yield name, cmd, config.recycle_timeout_s
 
     @contextmanager
@@ -1242,7 +1246,7 @@ class SandboxHandle:
                         return False
                     recycle = recycle and claim.state == "current"
                     if recycle:
-                        for name, cmd, timeout in self._recycle_commands():
+                        for name, cmd, timeout in self._recycle_commands(claim):
                             with self._recycle_step(name):
                                 result = self.runtime.exec(cmd, timeout_s=timeout)
                                 self._check_recycle_result(name, result)
@@ -1283,7 +1287,7 @@ class SandboxHandle:
                         return False
                     recycle = recycle and claim.state == "current"
                     if recycle:
-                        for name, cmd, timeout in self._recycle_commands():
+                        for name, cmd, timeout in self._recycle_commands(claim):
                             with self._recycle_step(name):
                                 result = await self.runtime.exec_async(cmd, timeout_s=timeout)
                                 self._check_recycle_result(name, result)

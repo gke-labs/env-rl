@@ -209,6 +209,95 @@ async def test_fl11_fl12_fl13_warm_snapshot_recycle(fleet_api, fake_stack, fail_
         assert not fakes.environments.environments
 
 
+async def test_fl11_reused_fork_id_ignores_old_handle(fleet_api, fake_stack, lifecycle_rpc_spy):
+    _, fakes = fake_stack
+    async with fleet_api(recycle_reset="clean", recycle_verify="check") as (fleet, call):
+        old = await call(fleet.acquire, TASK)
+        await call(fleet.teardown)
+        seed = await call(fleet.acquire, TASK)
+        child, = await call(fleet.fork, seed, ids=[old.sandbox_id])
+        await call(fleet.recycle, old)
+        assert not fakes.processes.start_calls
+        assert lifecycle_rpc_spy == ([], [old.sandbox_id])
+        assert ("ate-env", child.sandbox_id) in fakes.environments.environments
+        await call(fleet.release, child)
+
+
+@pytest.mark.parametrize("store", [True, False])
+@pytest.mark.parametrize("before_reset", [True, False])
+async def test_fl11_reap_between_commands_preserves_new_fork(
+    fake_stack, lifecycle_rpc_spy, monkeypatch, store, before_reset
+):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = store
+    config = FleetConfig(endpoint=client.endpoint, recycle_reset="clean", recycle_verify="check")
+    async with (
+        AsyncSandboxFleet(config) as fleet,
+        AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, run_id="other")) as other,
+    ):
+        seed = await other.acquire(TASK)
+        old = await fleet.acquire(TASK)
+        execute = old.runtime.exec_async
+
+        async def command(cmd, **kwargs):
+            if cmd != "clean":
+                return await execute(cmd, **kwargs)
+            if not before_reset:
+                result = await execute(cmd, **kwargs)
+            await fleet.teardown()
+            child, = await other.fork(seed, ids=[old.sandbox_id])
+            assert child.sandbox_id == old.sandbox_id
+            return await execute(cmd, **kwargs) if before_reset else result
+
+        monkeypatch.setattr(old.runtime, "exec_async", command)
+        await fleet.recycle(old)
+        assert fakes.processes.start_calls == int(not before_reset)
+        assert lifecycle_rpc_spy == ([], [old.sandbox_id])
+        assert ("ate-env", old.sandbox_id) in fakes.environments.environments
+
+
+async def test_fl12_cancel_setup_yields_to_background_delete(fake_stack, monkeypatch):
+    client, fakes = fake_stack
+    entered = asyncio.Event()
+
+    async def setup(task, handle):
+        await handle.recycle_async()
+
+    async def suspend(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    config = FleetConfig(endpoint=client.endpoint, task_setup_snapshot=setup, max_running_per_pool=1)
+    async with AsyncSandboxFleet(config) as fleet:
+        monkeypatch.setattr(fleet.backend.client, "suspend", suspend)
+        release = fleet._release_one
+        heartbeats = []
+        attempts = []
+
+        async def counted(*args, **kwargs):
+            # A busy loop would also starve timeout callbacks. Break it
+            # deterministically if a second retry runs before the heartbeat.
+            attempts.append(len(heartbeats))
+            if len(attempts) == 1:
+                asyncio.get_running_loop().call_soon(heartbeats.append, True)
+            elif len(attempts) > 2:
+                assert heartbeats
+            return await release(*args, **kwargs)
+
+        monkeypatch.setattr(fleet, "_release_one", counted)
+        waiter = asyncio.create_task(fleet.ensure_task_snapshot(TASK, name="setup"))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await fleet.teardown()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, timeout=5)
+        await fleet._drain_cleanup_tasks(timeout_s=5)
+        assert attempts and heartbeats
+        assert len(attempts) <= 2 or attempts[2]
+        assert not fleet.running_per_pool()
+        assert not fakes.environments.environments
+
+
 async def test_fl11_recycle_runs_reset_then_verify(fleet_api, fake_stack, lifecycle_rpc_spy):
     _, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy

@@ -2949,6 +2949,7 @@ class SubstrateBackendDriver(BackendDriver):
         it is one itself (``background``).
         """
         with self._lock:
+            owner = self._owned_actors.get(actor_id)
             delete_teardowns = self._teardowns
             delete_seq = self._ttl_reap_seq
             can_restore_on_cancel = (
@@ -2990,8 +2991,17 @@ class SubstrateBackendDriver(BackendDriver):
                 )
             raise
         with self._lock:
-            self._owned_actors.pop(actor_id, None)
+            self._record_delete_locked(actor_id, owner)
         return True
+
+    def _record_delete_locked(self, actor_id: str, owner: RawSandboxInstance | None) -> None:
+        """Retire this claim and its cleanup copies, never a new fork with the same ID."""
+        if owner is None:
+            return
+        owner._lifetime.deleted = True
+        current = self._owned_actors.get(actor_id)
+        if current is not None and current._lifetime is owner._lifetime:
+            self._owned_actors.pop(actor_id, None)
 
     def _return_popped(
         self, actor_id: str, instance: RawSandboxInstance, teardowns: int | None
@@ -3349,8 +3359,16 @@ class SubstrateBackendDriver(BackendDriver):
     def _check_release_claim(self, claim: _ReleaseClaim) -> None:
         """Read the claim before guest work and recheck under the pop lock."""
         instance = self._owned_actors.get(claim.instance_id)
-        if instance is not None:
-            claim.state = "current" if instance.recycle_count == claim.count else "stale"
+        if claim.instance is not None and claim.instance._lifetime.deleted:
+            claim.state = "stale"
+        elif instance is not None:
+            # A fork may reuse a deleted actor's ID, including count zero.
+            same = (
+                claim.instance is not None
+                and instance._lifetime is claim.instance._lifetime
+                and instance.recycle_count == claim.count
+            )
+            claim.state = "current" if same else "stale"
         elif (count := self._inflight_releases.get(claim.instance_id)) is not None:
             claim.state = "pending" if count == claim.count else "stale"
         else:
@@ -3501,7 +3519,6 @@ class SubstrateBackendDriver(BackendDriver):
                 await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
             except NotFoundError:
                 logger.info("Environment %s was already deleted", instance_id)
-                return
             except BaseException as exc:
                 # Own it again, so the run's reap retries the delete. After a
                 # teardown since the pop (the recycle saw it, or it ran during
@@ -3532,6 +3549,10 @@ class SubstrateBackendDriver(BackendDriver):
                                 check_teardowns=False,
                             )
                 raise
+            if instance is not None:
+                instance._lifetime.deleted = True
+            elif claim is not None and claim.instance_id == instance_id and claim.instance is not None:
+                claim.instance._lifetime.deleted = True
             logger.info("Deleted environment %s", instance_id)
         finally:
             if released_count is not None:
@@ -3630,7 +3651,9 @@ class SubstrateBackendDriver(BackendDriver):
                         # A release can restore ownership for a later reap
                         # while this delete is pending (AC-15.5). Its failure
                         # applies only to the entry we took in our snapshot.
-                        if not failed or self._owned_actors.get(aid) is owners[aid]:
+                        if not failed:
+                            self._record_delete_locked(aid, owners[aid])
+                        elif self._owned_actors.get(aid) is owners[aid]:
                             self._owned_actors.pop(aid, None)
             except BaseException:
                 # Cancelled in delete(), or while it waited for the semaphore.

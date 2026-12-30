@@ -2072,11 +2072,11 @@ class AsyncSandboxFleet:
                             if handle._released:
                                 return
                             releasing = handle._releasing
-                        if releasing:
-                            await asyncio.sleep(0.001)
-                            continue
-                        if await self._release_one(handle, recycle=False):
+                        if not releasing and await self._release_one(handle, recycle=False):
                             return
+                        # A pending background delete can make _release_one
+                        # return False without suspending. Let it finish.
+                        await asyncio.sleep(0.001)
 
                 cleanup = self._track_cleanup_task(_release_setup())
                 try:

@@ -1656,7 +1656,8 @@ with SandboxFleet(cfg) as fleet:
   `max_running_per_pool`. Calling `recycle` on a cold snapshot-seeded handle
   deletes it and records a `release` phase. A handle claimed from a
   snapshot-keyed warm pool returns to that snapshot pool unless
-  `set_egress_policy` ran or the handle was marked lost.
+  a recycle check failed or was interrupted, the reuse limit was reached,
+  `set_egress_policy` ran, or the handle was marked lost.
 - **Forking (`fork` / `fork_with_snapshot`):** Both accept a live
   `SandboxHandle` or a `source_snapshot` string, plus `count=0` (inferred from
   `ids` when given), `ids`, `id_prefix`, `snapshot_id`,

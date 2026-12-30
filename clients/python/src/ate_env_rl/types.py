@@ -1137,6 +1137,13 @@ class DataPlaneEndpoint:
 
 
 @dataclass
+class _InstanceLifetime:
+    """Shared by copies of one claim, never by a newly created namesake."""
+
+    deleted: bool = False
+
+
+@dataclass
 class RawSandboxInstance:
     """Low-level sandbox handle returned by BackendDriver."""
     instance_id: str
@@ -1161,6 +1168,7 @@ class RawSandboxInstance:
     # Completed trips back to the pool for this sandbox. A warm-up does
     # not count. Pooling drivers carry the count across claims (FL-13).
     recycle_count: int = 0
+    _lifetime: _InstanceLifetime = field(default_factory=_InstanceLifetime, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         self.egress_policy_key = _egress_policy_key(self.egress_policy)
