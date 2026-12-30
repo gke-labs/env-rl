@@ -1063,3 +1063,189 @@ func TestLoadOrSummarizeReportStreamsAnEventsFile(t *testing.T) {
 		t.Fatalf("allocated %d bytes for a file of %d: the file was held in memory", got, size)
 	}
 }
+
+// SL-48: Builder.Finish populates per-job metrics and WriteMarkdown/WriteText render Per-Job Breakdown.
+func TestSummarizeDirMultiJobShards(t *testing.T) {
+	dir := t.TempDir()
+	eventsDir := filepath.Join(dir, "events")
+	if err := os.MkdirAll(eventsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	writeShard := func(name string, evs []Event) {
+		t.Helper()
+		var buf bytes.Buffer
+		for _, ev := range evs {
+			b, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf.Write(b)
+			buf.WriteByte('\n')
+		}
+		if err := os.WriteFile(filepath.Join(eventsDir, name), buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// job-a: 1000ms run, 2 tasks (2 rewarded, 0 failed), 2 TTFI (100, 300), 1 Wake (40), 0 errors.
+	// ops = 2 create + 2 ttfi + 1 wake + 2 task = 7 ops -> 7.00 ops/s.
+	writeShard("job-a.jsonl", []Event{
+		{Time: t0.Add(100 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventCreate, Env: "job-a--e0", Step: 1, DurMS: 80, OK: true},
+		{Time: t0.Add(150 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventTTFI, Env: "job-a--e0", Step: 1, DurMS: 100, OK: true},
+		{Time: t0.Add(200 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventCreate, Env: "job-a--e1", Step: 1, DurMS: 90, OK: true},
+		{Time: t0.Add(250 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventTTFI, Env: "job-a--e1", Step: 1, DurMS: 300, OK: true},
+		{Time: t0.Add(400 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventWake, Env: "job-a--e0", Step: 2, DurMS: 40, OK: true},
+		{Time: t0.Add(500 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventTask, Env: "job-a--e0", Step: 1, DurMS: 200, OK: true, Reward: intp(1)},
+		{Time: t0.Add(600 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventTask, Env: "job-a--e1", Step: 2, DurMS: 250, OK: true, Reward: intp(1)},
+		{Time: t0.Add(700 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventBarrier, Step: 1, DurMS: 500, OK: true, Count: 1},
+		{Time: t0.Add(1000 * time.Millisecond), RunID: "run-multi", Job: "job-a", Event: EventRun, Name: "steps", DurMS: 1000, OK: true},
+	})
+
+	// job-b: 2000ms run, 2 tasks (1 rewarded, 1 failed), 1 TTFI (500), 2 Wake (80, 120), 2 errors (1 create fail + 1 task fail).
+	// ops = 2 create + 1 ttfi + 2 wake + 2 task = 7 ops -> 3.50 ops/s.
+	writeShard("job-b.jsonl", []Event{
+		{Time: t0.Add(150 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventCreate, Env: "job-b--e0", Step: 1, DurMS: 50, OK: false, Err: "quota exceeded"},
+		{Time: t0.Add(250 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventCreate, Env: "job-b--e1", Step: 1, DurMS: 120, OK: true},
+		{Time: t0.Add(300 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventTTFI, Env: "job-b--e1", Step: 1, DurMS: 500, OK: true},
+		{Time: t0.Add(450 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventWake, Env: "job-b--e1", Step: 2, DurMS: 80, OK: true},
+		{Time: t0.Add(550 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventWake, Env: "job-b--e1", Step: 2, DurMS: 120, OK: true},
+		{Time: t0.Add(700 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventTask, Env: "job-b--e1", Step: 1, DurMS: 300, OK: true, Reward: intp(1)},
+		{Time: t0.Add(900 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventTask, Env: "job-b--e0", Step: 1, DurMS: 400, OK: false, Err: "task timeout"},
+		{Time: t0.Add(1000 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventBarrier, Step: 1, DurMS: 900, OK: true, Count: 2},
+		{Time: t0.Add(2000 * time.Millisecond), RunID: "run-multi", Job: "job-b", Event: EventRun, Name: "steps", DurMS: 2000, OK: true},
+	})
+
+	rep, err := SummarizeDir(dir)
+	if err != nil {
+		t.Fatalf("SummarizeDir: %v", err)
+	}
+
+	// Verify aggregate cluster metrics.
+	if rep.Tasks != 4 || rep.Rewarded != 3 || rep.Failed != 1 {
+		t.Fatalf("aggregate tasks/rewarded/failed = %d/%d/%d, want 4/3/1", rep.Tasks, rep.Rewarded, rep.Failed)
+	}
+	if rep.RunMS != 2000 {
+		t.Fatalf("aggregate RunMS = %v, want 2000", rep.RunMS)
+	}
+	ttfiStat, ok := rep.StatFor(EventTTFI, "")
+	if !ok || ttfiStat.Count != 3 || ttfiStat.P50MS != 300 || ttfiStat.MaxMS != 500 {
+		t.Fatalf("aggregate TTFI stat = %+v (ok=%v), want count=3 p50=300 max=500", ttfiStat, ok)
+	}
+	wakeStat, ok := rep.StatFor(EventWake, "")
+	if !ok || wakeStat.Count != 3 || wakeStat.P50MS != 80 || wakeStat.MaxMS != 120 {
+		t.Fatalf("aggregate Wake stat = %+v (ok=%v), want count=3 p50=80 max=120", wakeStat, ok)
+	}
+	if len(rep.Errors) != 2 {
+		t.Fatalf("aggregate Errors = %+v, want 2 distinct errors", rep.Errors)
+	}
+
+	// Verify per-job metrics.
+	if len(rep.Jobs) != 2 {
+		t.Fatalf("len(rep.Jobs) = %d, want 2", len(rep.Jobs))
+	}
+	ja := rep.Jobs["job-a"]
+	if ja.Tasks != 2 || ja.Rewarded != 2 || ja.Failed != 0 || ja.Steps != 2 {
+		t.Fatalf("job-a summary = %+v, want tasks=2 rewarded=2 failed=0 steps=2", ja)
+	}
+	if ja.Metrics["ttfi_ms"].Count != 2 || ja.Metrics["ttfi_ms"].P50 != 100 || ja.Metrics["ttfi_ms"].Max != 300 {
+		t.Fatalf("job-a ttfi_ms = %+v", ja.Metrics["ttfi_ms"])
+	}
+	if ja.Metrics["wake_ms"].Count != 1 || ja.Metrics["wake_ms"].P50 != 40 {
+		t.Fatalf("job-a wake_ms = %+v", ja.Metrics["wake_ms"])
+	}
+	if ja.Metrics["ops_per_s"].P50 != 7.0 {
+		t.Fatalf("job-a ops_per_s = %+v, want 7.0", ja.Metrics["ops_per_s"])
+	}
+	if ja.Metrics["error_count"].Sum != 0 {
+		t.Fatalf("job-a error_count = %+v, want 0", ja.Metrics["error_count"])
+	}
+
+	jb := rep.Jobs["job-b"]
+	if jb.Tasks != 2 || jb.Rewarded != 1 || jb.Failed != 1 || jb.Steps != 1 {
+		t.Fatalf("job-b summary = %+v, want tasks=2 rewarded=1 failed=1 steps=1", jb)
+	}
+	if jb.Metrics["ttfi_ms"].Count != 1 || jb.Metrics["ttfi_ms"].P50 != 500 {
+		t.Fatalf("job-b ttfi_ms = %+v", jb.Metrics["ttfi_ms"])
+	}
+	if jb.Metrics["wake_ms"].Count != 2 || jb.Metrics["wake_ms"].P50 != 80 || jb.Metrics["wake_ms"].Max != 120 {
+		t.Fatalf("job-b wake_ms = %+v", jb.Metrics["wake_ms"])
+	}
+	if jb.Metrics["ops_per_s"].P50 != 3.5 {
+		t.Fatalf("job-b ops_per_s = %+v, want 3.5", jb.Metrics["ops_per_s"])
+	}
+	if jb.Metrics["error_count"].Sum != 2 {
+		t.Fatalf("job-b error_count = %+v, want 2", jb.Metrics["error_count"])
+	}
+
+	// Verify report.json and report.md output without breaking.
+	jsonPath := filepath.Join(dir, "report.json")
+	mdPath := filepath.Join(dir, "report.md")
+	if err := WriteReportFiles(rep, jsonPath, mdPath, "", "", "", "", ""); err != nil {
+		t.Fatalf("WriteReportFiles: %v", err)
+	}
+	mdBytes, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mdStr := string(mdBytes)
+	for _, want := range []string{"## Per-Job Breakdown", "| job-a |", "| job-b |", "7.00", "3.50"} {
+		if !strings.Contains(mdStr, want) {
+			t.Fatalf("report.md missing %q:\n%s", want, mdStr)
+		}
+	}
+	var textBuf bytes.Buffer
+	rep.WriteText(&textBuf)
+	if !strings.Contains(textBuf.String(), "job-a") || !strings.Contains(textBuf.String(), "job-b") {
+		t.Fatalf("WriteText missing per-job rows:\n%s", textBuf.String())
+	}
+	reloaded, err := LoadOrSummarizeReport(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadOrSummarizeReport(report.json): %v", err)
+	}
+	if len(reloaded.Jobs) != 2 || reloaded.Jobs["job-b"].Metrics["error_count"].Sum != 2 {
+		t.Fatalf("reloaded report.json Jobs mismatch: %+v", reloaded.Jobs)
+	}
+}
+
+// SL-52: Builder.Finish populates InterferenceSummary.Buckets ("1", "2", "3+") in report.json.
+func TestInterferenceBuckets(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	b := NewBuilder()
+	// job-a active [0s, 30s]
+	// job-b active [10s, 30s]
+	// job-c active [20s, 30s]
+	events := []Event{
+		// t=2s: only job-a active -> bucket "1"
+		{Time: base.Add(2 * time.Second), Job: "job-a", Step: 1, Event: EventPhase, Name: "create", OK: true, DurMS: 100, SlotWaitMS: 5},
+		// t=15s: job-a + job-b active -> bucket "2"
+		{Time: base.Add(15 * time.Second), Job: "job-a", Step: 2, Event: EventPhase, Name: "create", OK: true, DurMS: 200, SlotWaitMS: 15},
+		{Time: base.Add(15 * time.Second), Job: "job-b", Step: 1, Event: EventPhase, Name: "create", OK: true, DurMS: 250, SlotWaitMS: 20},
+		// t=25s: job-a + job-b + job-c active -> bucket "3+"
+		{Time: base.Add(25 * time.Second), Job: "job-a", Step: 3, Event: EventPhase, Name: "create", OK: true, DurMS: 400, SlotWaitMS: 50},
+		{Time: base.Add(25 * time.Second), Job: "job-b", Step: 2, Event: EventPhase, Name: "create", OK: true, DurMS: 450, SlotWaitMS: 60},
+		{Time: base.Add(25 * time.Second), Job: "job-c", Step: 1, Event: EventPhase, Name: "create", OK: true, DurMS: 500, SlotWaitMS: 70},
+	}
+	for _, ev := range events {
+		b.Add(ev)
+	}
+	rep := b.Finish()
+	if rep.Interference == nil {
+		t.Fatalf("expected Interference summary, got nil")
+	}
+	for _, key := range []string{"1", "2", "3+"} {
+		if _, ok := rep.Interference.Buckets[key]; !ok {
+			t.Fatalf("missing interference bucket %q in %+v", key, rep.Interference.Buckets)
+		}
+	}
+	if b1 := rep.Interference.Buckets["1"]; b1.CreateP50MS != 100 || b1.SlotWaitP50MS != 5 {
+		t.Fatalf("bucket 1 mismatch: %+v", b1)
+	}
+	if b2 := rep.Interference.Buckets["2"]; b2.CreateP50MS < 200 || b2.CreateP50MS > 250 {
+		t.Fatalf("bucket 2 mismatch: %+v", b2)
+	}
+	if b3 := rep.Interference.Buckets["3+"]; b3.CreateP50MS != 450 || b3.SlotWaitP50MS != 60 {
+		t.Fatalf("bucket 3+ mismatch: %+v", b3)
+	}
+}

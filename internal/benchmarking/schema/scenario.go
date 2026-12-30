@@ -17,6 +17,7 @@ package schema
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -45,12 +46,13 @@ const (
 
 // Scenario defines one benchmark run against a System Under Test (SUT).
 type Scenario struct {
-	SchemaVersion string `json:"schema_version"`
-	Name          string `json:"name"`
-	Description   string `json:"description,omitempty"`
-	Seed          int64  `json:"seed,omitempty"`
-	Repeat        int    `json:"repeat,omitempty"`
-	Footing       string `json:"footing,omitempty"`
+	SchemaVersion   string  `json:"schema_version"`
+	Name            string  `json:"name"`
+	Description     string  `json:"description,omitempty"`
+	Seed            int64   `json:"seed,omitempty"`
+	Repeat          int     `json:"repeat,omitempty"`
+	SpeedMultiplier float64 `json:"speed_multiplier,omitempty"`
+	Footing         string  `json:"footing,omitempty"`
 	// Preflight names the image placement pre-flight a warm footing rests
 	// on: the plan the loader ran with (`swebench-loader run -placement
 	// -preflight`) and the coverage file it wrote, which `bench run` copies
@@ -88,6 +90,9 @@ func (s Scenario) Validate() error {
 	}
 	if s.Repeat < 0 {
 		return fmt.Errorf("scenario: repeat must be >= 0, got %d", s.Repeat)
+	}
+	if s.SpeedMultiplier < 0 || math.IsNaN(s.SpeedMultiplier) || math.IsInf(s.SpeedMultiplier, 0) {
+		return fmt.Errorf("scenario: speed_multiplier must be > 0, got %v", s.SpeedMultiplier)
 	}
 	// scenario.schema.json has the same enum; absent is allowed.
 	if s.Footing != "" && s.Footing != "warm" && s.Footing != "cold" {
@@ -206,9 +211,12 @@ type JobSpec struct {
 	Priority        int               `json:"priority,omitempty"`
 	Weight          float64           `json:"weight,omitempty"`
 	StartOffsetMS   float64           `json:"start_offset_ms,omitempty"`
+	SpeedMultiplier float64           `json:"speed_multiplier,omitempty"`
 	Dataset         string            `json:"dataset,omitempty"`
 	DatasetPath     string            `json:"dataset_path,omitempty"`
 	Trajectory      string            `json:"trajectory,omitempty"`
+	TrajectoriesDir string            `json:"trajectories_dir,omitempty"`
+	SchedulePath    string            `json:"schedule_path,omitempty"`
 	ImagePrefix     string            `json:"image_prefix,omitempty"`
 	Park            ParkPolicy        `json:"park,omitempty"`
 	ParkPolicy      ParkPolicy        `json:"park_policy,omitempty"`
@@ -308,10 +316,10 @@ func (j JobSpec) Validate() error {
 	if j.Kind != "" {
 		switch j.Kind {
 		case "simulated":
-			if j.Dataset == "" && j.DatasetPath == "" && j.Mode == "" {
+			if j.Dataset == "" && j.DatasetPath == "" && j.SchedulePath == "" && j.TrajectoriesDir == "" && j.Mode == "" {
 				return fmt.Errorf("job %q: simulated job requires dataset and trajectory", j.Name)
 			}
-			if j.Dataset != "" && j.Trajectory == "" && j.Mode == "" {
+			if j.Dataset != "" && j.Trajectory == "" && j.TrajectoriesDir == "" && j.SchedulePath == "" && j.Mode == "" {
 				return fmt.Errorf("job %q: simulated job requires dataset and trajectory", j.Name)
 			}
 			if j.RealMode != "" {
@@ -326,6 +334,12 @@ func (j JobSpec) Validate() error {
 		case "real":
 			if j.LoaderMode != "" {
 				return fmt.Errorf("job %q: real job cannot set loader_mode %q", j.Name, j.LoaderMode)
+			}
+			if j.SchedulePath != "" {
+				return fmt.Errorf("job %q: real job cannot set schedule_path %q", j.Name, j.SchedulePath)
+			}
+			if j.TrajectoriesDir != "" {
+				return fmt.Errorf("job %q: real job cannot set trajectories_dir %q", j.Name, j.TrajectoriesDir)
 			}
 			if j.RealMode != "" && j.RealMode != "measure" && j.RealMode != "trace" {
 				return fmt.Errorf("job %q: real job requires real_mode \"measure\" or \"trace\", got %q", j.Name, j.RealMode)
@@ -363,6 +377,9 @@ func (j JobSpec) Validate() error {
 	}
 	if j.StartOffsetMS < 0 || j.StepPauseMS < 0 {
 		return fmt.Errorf("job %q: start_offset_ms and step_pause_ms must be >= 0", j.Name)
+	}
+	if j.SpeedMultiplier < 0 || math.IsNaN(j.SpeedMultiplier) || math.IsInf(j.SpeedMultiplier, 0) {
+		return fmt.Errorf("job %q: speed_multiplier must be > 0, got %v", j.Name, j.SpeedMultiplier)
 	}
 	if j.TraceCollection != nil {
 		if err := j.TraceCollection.Validate(); err != nil {

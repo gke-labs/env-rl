@@ -431,6 +431,10 @@ func fileExistsNonEmpty(p string) bool {
 // and startTime/endTime span a real run window (>2s), start_ts and end_ts are
 // upgraded to the real window bounds.
 func ensureRunWindowFile(destDir, runID, cluster string, startTime, endTime time.Time, metadata map[string]string) error {
+	return ensureRunWindowFileWithSpeed(destDir, runID, cluster, startTime, endTime, metadata, 0)
+}
+
+func ensureRunWindowFileWithSpeed(destDir, runID, cluster string, startTime, endTime time.Time, metadata map[string]string, speedMultiplier float64) error {
 	rwPath := filepath.Join(destDir, "run_window.json")
 	if fileExistsNonEmpty(rwPath) {
 		existing, err := swebench.ReadRunWindow(rwPath)
@@ -455,6 +459,9 @@ func ensureRunWindowFile(destDir, runID, cluster string, startTime, endTime time
 		if strings.TrimSpace(existing.Cluster) == "" && strings.TrimSpace(cluster) != "" {
 			existing.Cluster = cluster
 		}
+		if speedMultiplier > 0 {
+			existing.SpeedMultiplier = speedMultiplier
+		}
 		return swebench.WriteRunWindow(rwPath, *existing)
 	}
 	if strings.TrimSpace(runID) == "" {
@@ -468,12 +475,13 @@ func ensureRunWindowFile(destDir, runID, cluster string, startTime, endTime time
 		endTime = now
 	}
 	rw := schema.RunWindow{
-		SchemaVersion: schema.SchemaVersion,
-		RunID:         runID,
-		StartTS:       startTime.UTC().Format(time.RFC3339),
-		EndTS:         endTime.UTC().Format(time.RFC3339),
-		Cluster:       cluster,
-		Metadata:      maps.Clone(metadata),
+		SchemaVersion:   schema.SchemaVersion,
+		RunID:           runID,
+		StartTS:         startTime.UTC().Format(time.RFC3339),
+		EndTS:           endTime.UTC().Format(time.RFC3339),
+		Cluster:         cluster,
+		SpeedMultiplier: speedMultiplier,
+		Metadata:        maps.Clone(metadata),
 	}
 	b, err := json.MarshalIndent(rw, "", "  ")
 	if err != nil {

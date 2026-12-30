@@ -11,6 +11,7 @@
     "scenario_name": { "type": "string", "minLength": 1 },
     "tag": { "type": "string" },
     "generated_at": { "type": "string", "minLength": 1 },
+    "speed_multiplier": { "type": "number", "exclusiveMinimum": 0 },
     "system_description": { "$ref": "system_description.schema.json" },
     "measurements_ref": { "type": "string" },
     "measurements": { "type": "object" },
@@ -23,7 +24,8 @@
     "custom_metrics": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/MetricSummary" }
-    }
+    },
+    "interference": { "$ref": "#/$defs/InterferenceSummary" }
   },
   "$defs": {
     "ReportValidity": {
@@ -136,6 +138,67 @@
         "p95": { "type": "number" },
         "p99": { "type": "number" },
         "unit": { "type": "string" }
+      }
+    },
+    "InterferenceBucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active_jobs", "count"],
+      "properties": {
+        "active_jobs": { "type": "string", "enum": ["1", "2", "3+"] },
+        "count": { "type": "integer", "minimum": 0 },
+        "create_p50_ms": { "type": "number", "minimum": 0 },
+        "create_p95_ms": { "type": "number", "minimum": 0 },
+        "ttfi_p50_ms": { "type": "number", "minimum": 0 },
+        "ttfi_p95_ms": { "type": "number", "minimum": 0 },
+        "ttfi_max_ms": { "type": "number", "minimum": 0 },
+        "slot_wait_p50_ms": { "type": "number", "minimum": 0 },
+        "slot_wait_p95_ms": { "type": "number", "minimum": 0 }
+      }
+    },
+    "StepInterference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step", "active_jobs", "total_tasks"],
+      "properties": {
+        "step": { "type": "integer", "minimum": 0 },
+        "active_jobs": { "type": "integer", "minimum": 0 },
+        "total_tasks": { "type": "integer", "minimum": 0 },
+        "create_p50_ms": { "type": "number", "minimum": 0 },
+        "create_p95_ms": { "type": "number", "minimum": 0 },
+        "slot_wait_p50_ms": { "type": "number", "minimum": 0 },
+        "slot_wait_p95_ms": { "type": "number", "minimum": 0 },
+        "per_job_tasks": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "per_job_ttfi_p50_ms": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "InterferenceSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active_jobs", "overlapping_steps"],
+      "properties": {
+        "active_jobs": { "type": "integer", "minimum": 0 },
+        "overlapping_steps": { "type": "integer", "minimum": 0 },
+        "overlap_window_count": { "type": "integer", "minimum": 0 },
+        "slot_wait_p50_ms": { "type": "number", "minimum": 0 },
+        "slot_wait_p95_ms": { "type": "number", "minimum": 0 },
+        "slot_wait_max_ms": { "type": "number", "minimum": 0 },
+        "ttfi_spread_ratio": { "type": "number", "minimum": 0 },
+        "buckets": {
+          "type": "object",
+          "propertyNames": { "enum": ["1", "2", "3+"] },
+          "additionalProperties": { "$ref": "#/$defs/InterferenceBucket" }
+        },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StepInterference" }
+        }
       }
     }
   }

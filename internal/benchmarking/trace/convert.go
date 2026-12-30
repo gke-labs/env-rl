@@ -58,6 +58,13 @@ type ConvertOptions struct {
 	// symlink before run_tests.sh so real test suites remain executable during
 	// trace replay.
 	SafeReplayWrites bool
+	// PortableReplay extends SafeReplayWrites to normalize repo-specific paths
+	// (/r2e_tests, /testbed, /workspace, /repo, /app) and repo-local test
+	// runners to image-agnostic /tmp/ equivalents so traced trajectories can
+	// run cleanly on arbitrary primeintswe images while preserving real sandbox
+	// load (write_file byte sizes, read_file operations, Step.Think gaps,
+	// step_pause_ms, and bounded CPU/sleep/stdout execution).
+	PortableReplay bool
 	// PaceStartToStart records start-to-start inter-step intervals in Step.Think
 	// and sets Trajectory.PaceStartToStart = true so replay subtracts prior step
 	// execution time rather than double-counting slow commands on top of think
@@ -86,21 +93,24 @@ type KeptCompoundOp struct {
 }
 
 // ConvertStats summarizes transformations applied during trace conversion
-// (such as -safe-replay-writes redirects, removals, and symlink guards).
+// (such as -safe-replay-writes and -portable-replay redirects, removals, and
+// normalizations).
 type ConvertStats struct {
 	RedirectedWrites      int `json:"redirected_writes"`
+	RedirectedReads       int `json:"redirected_reads,omitempty"`
 	RemovedDestructiveOps int `json:"removed_destructive_ops"`
 	// RemovedDependentReads counts read_file operations dropped because a
 	// removed destructive command created the file they read.
 	RemovedDependentReads int              `json:"removed_dependent_reads"`
 	KeptCompoundR2EOps    int              `json:"kept_compound_r2e_ops"`
 	GuardedRunTestsOps    int              `json:"guarded_run_tests_ops"`
+	NormalizedPortableOps int              `json:"normalized_portable_ops,omitempty"`
 	KeptCompoundOps       []KeptCompoundOp `json:"kept_compound_ops,omitempty"`
 }
 
-// Any reports whether any safe-replay transformation counter is non-zero.
+// Any reports whether any safe-replay or portable-replay transformation counter is non-zero.
 func (s ConvertStats) Any() bool {
-	return s.RedirectedWrites > 0 || s.RemovedDestructiveOps > 0 || s.RemovedDependentReads > 0 || s.KeptCompoundR2EOps > 0 || s.GuardedRunTestsOps > 0
+	return s.RedirectedWrites > 0 || s.RedirectedReads > 0 || s.RemovedDestructiveOps > 0 || s.RemovedDependentReads > 0 || s.KeptCompoundR2EOps > 0 || s.GuardedRunTestsOps > 0 || s.NormalizedPortableOps > 0
 }
 
 // ConvertedTrace holds the resolved Schedule, PlacementPlan, Trajectories, and
@@ -113,6 +123,7 @@ type ConvertedTrace struct {
 	Instances        []swebench.Instance
 	Stats            ConvertStats
 	SafeReplayWrites bool
+	PortableReplay   bool
 }
 
 type envRollout struct {
@@ -515,7 +526,8 @@ func convertEvents(events []schema.TraceEvent, opts ConvertOptions) (*ConvertedT
 		Representative:   representative,
 		Instances:        instances,
 		Stats:            stats,
-		SafeReplayWrites: opts.SafeReplayWrites,
+		SafeReplayWrites: opts.SafeReplayWrites || opts.PortableReplay,
+		PortableReplay:   opts.PortableReplay,
 	}, nil
 }
 
@@ -808,15 +820,159 @@ func guardR2ETestsCommand(cmd string) (string, bool) {
 	return "if [ ! -e /r2e_tests ] && [ -d /testbed/r2e_tests ]; then ln -sfn /testbed/r2e_tests /r2e_tests; fi && " + cmd, true
 }
 
+var portableRepoPrefixes = []struct {
+	from string
+	to   string
+}{
+	{"/r2e_tests", "/tmp/portable-replay/r2e_tests"},
+	{"/testbed", "/tmp/portable-replay/testbed"},
+	{"/workspace", "/tmp/portable-replay/workspace"},
+	{"/repo", "/tmp/portable-replay/repo"},
+	{"/app", "/tmp/portable-replay/app"},
+}
+
+func isRepoSpecificPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "/tmp" || strings.HasPrefix(cleaned, "/tmp/") {
+		return false
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		return true
+	}
+	for _, pref := range portableRepoPrefixes {
+		if cleaned == pref.from || strings.HasPrefix(cleaned, pref.from+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func portableReadPath(orig string) string {
+	cleaned := path.Clean(orig)
+	sum := sha256.Sum256([]byte(cleaned))
+	return fmt.Sprintf("/tmp/portable-read-%s.bin", hex.EncodeToString(sum[:6]))
+}
+
+func isPathPrefixBoundaryBefore(b byte) bool {
+	return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '/')
+}
+
+func isPathPrefixBoundaryAfter(b byte) bool {
+	return b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\'' || b == '"' || b == ')' || b == ';' || b == '&' || b == '|' || b == ',' || b == ':' || b == '`' || b == '>'
+}
+
+func normalizePortablePaths(cmd string) (string, bool) {
+	out := cmd
+	changed := false
+	for _, pref := range portableRepoPrefixes {
+		var b strings.Builder
+		i := 0
+		for i < len(out) {
+			idx := strings.Index(out[i:], pref.from)
+			if idx < 0 {
+				b.WriteString(out[i:])
+				break
+			}
+			pos := i + idx
+			beforeOK := pos == 0 || isPathPrefixBoundaryBefore(out[pos-1])
+			afterPos := pos + len(pref.from)
+			afterOK := afterPos == len(out) || isPathPrefixBoundaryAfter(out[afterPos])
+			if beforeOK && afterOK {
+				b.WriteString(out[i:pos])
+				b.WriteString(pref.to)
+				i = afterPos
+				changed = true
+			} else {
+				b.WriteString(out[i : pos+len(pref.from)])
+				i = pos + len(pref.from)
+			}
+		}
+		out = b.String()
+	}
+	return out, changed
+}
+
+func isRepoLocalTestRunner(cmd string) bool {
+	clauses := splitShellClauses(unwrapShellC(cmd))
+	for _, cl := range clauses {
+		if strings.Contains(cl, "run_tests.sh") {
+			return true
+		}
+		fields := strings.Fields(cl)
+		// Strip leading env assignments (KEY=VAL) and wrapper commands (env, timeout, bash, sh).
+		i := 0
+		for i < len(fields) {
+			tok := fields[i]
+			if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "/") {
+				i++
+				continue
+			}
+			base := path.Base(tok)
+			if base == "env" || base == "bash" || base == "sh" || base == "timeout" {
+				i++
+				if base == "timeout" && i < len(fields) {
+					i++ // skip duration arg
+				}
+				continue
+			}
+			break
+		}
+		if i >= len(fields) {
+			continue
+		}
+		base := path.Base(fields[i])
+		switch base {
+		case "pytest", "py.test", "nosetests", "tox", "run_tests":
+			return true
+		case "python", "python3":
+			if i+2 < len(fields) && fields[i+1] == "-m" && (fields[i+2] == "pytest" || fields[i+2] == "unittest") {
+				return true
+			}
+		case "go", "cargo", "npm", "yarn", "pnpm", "mvn", "gradle", "gradlew":
+			if i+1 < len(fields) && fields[i+1] == "test" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func portableTestRunnerCommand(durMS float64) string {
+	// Preserve real sandbox load with bounded CPU work, bounded sleep
+	// proportional to traced DurMS, and real stdout output.
+	sleepPart := ""
+	if durMS > 0 {
+		clamped := durMS
+		if clamped > 5000 {
+			clamped = 5000
+		}
+		if clamped < 1 {
+			clamped = 1
+		}
+		sleepPart = fmt.Sprintf(" && sleep %.3f", clamped/1000.0)
+	}
+	return fmt.Sprintf(
+		"mkdir -p /tmp/portable-replay/testbed /tmp/portable-replay/r2e_tests && dd if=/dev/zero bs=4096 count=64 2>/dev/null | cksum >/dev/null%s && printf 'portable-replay: test-runner workload (traced_dur_ms=%.0f)\\n'",
+		sleepPart, math.Max(durMS, 0),
+	)
+}
+
 func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOptions, stats *ConvertStats) *swebench.Trajectory {
 	var steps []swebench.Step
 	var prevActionStart time.Time
 	var prevActionEnd time.Time
 	lastRunIdx := -1
+	safeWrites := opts.SafeReplayWrites || opts.PortableReplay
 	redirected := make(map[string]string)
 	// removedOutputs holds the archives that removed destructive commands
 	// created. A replay does not have them until a kept step writes them.
 	removedOutputs := make(map[string]bool)
+	portableReads := make(map[string]int)
+	var portableReadOrder []string
+	needsPortableDirs := false
 
 	computeThink := func(st time.Time) time.Duration {
 		ref := prevActionEnd
@@ -842,7 +998,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 				origPath = "/tmp/traced-payload"
 			}
 			writePath := origPath
-			if opts.SafeReplayWrites {
+			if safeWrites {
 				cleaned := path.Clean(origPath)
 				delete(removedOutputs, cleaned)
 				writePath = safeReplayWritePath(origPath)
@@ -875,7 +1031,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 			if readPath == "" {
 				continue
 			}
-			if opts.SafeReplayWrites {
+			if safeWrites {
 				if removedOutputs[path.Clean(readPath)] {
 					if stats != nil {
 						stats.RemovedDependentReads++
@@ -886,6 +1042,22 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 					readPath = mapped
 				} else if mapped, ok := redirected[path.Clean(readPath)]; ok {
 					readPath = mapped
+				} else if opts.PortableReplay && isRepoSpecificPath(readPath) {
+					mapped := portableReadPath(readPath)
+					readSize := int(ev.Bytes)
+					if readSize < 0 {
+						readSize = 0
+					}
+					if prev, exists := portableReads[mapped]; !exists {
+						portableReads[mapped] = readSize
+						portableReadOrder = append(portableReadOrder, mapped)
+					} else if readSize > prev {
+						portableReads[mapped] = readSize
+					}
+					readPath = mapped
+					if stats != nil {
+						stats.RedirectedReads++
+					}
 				}
 			}
 			think := computeThink(st)
@@ -901,7 +1073,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 		case "shell", "start_process", "run", "exec":
 			cmd := formatTraceCommand(ev.Command)
 			stepName := fmt.Sprintf("step-%d-run", len(steps)+1)
-			if opts.SafeReplayWrites {
+			if safeWrites {
 				standalone, compound := classifyR2ETestsOp(cmd)
 				if standalone {
 					if stats != nil {
@@ -915,17 +1087,36 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 				for _, archive := range createdArchives(cmd) {
 					delete(removedOutputs, archive)
 				}
-				if compound && stats != nil {
-					stats.KeptCompoundR2EOps++
-					stats.KeptCompoundOps = append(stats.KeptCompoundOps, KeptCompoundOp{
-						Trajectory: name,
-						Step:       stepName,
-					})
-				}
-				var guarded bool
-				cmd, guarded = guardR2ETestsCommand(cmd)
-				if guarded && stats != nil {
-					stats.GuardedRunTestsOps++
+				if opts.PortableReplay {
+					if isRepoLocalTestRunner(cmd) {
+						cmd = portableTestRunnerCommand(ev.DurMS)
+						needsPortableDirs = true
+						if stats != nil {
+							stats.NormalizedPortableOps++
+						}
+					} else {
+						normCmd, changed := normalizePortablePaths(cmd)
+						if changed {
+							cmd = normCmd
+							needsPortableDirs = true
+							if stats != nil {
+								stats.NormalizedPortableOps++
+							}
+						}
+					}
+				} else {
+					if compound && stats != nil {
+						stats.KeptCompoundR2EOps++
+						stats.KeptCompoundOps = append(stats.KeptCompoundOps, KeptCompoundOp{
+							Trajectory: name,
+							Step:       stepName,
+						})
+					}
+					var guarded bool
+					cmd, guarded = guardR2ETestsCommand(cmd)
+					if guarded && stats != nil {
+						stats.GuardedRunTestsOps++
+					}
 				}
 			}
 			if cmd == "" {
@@ -953,8 +1144,27 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 		steps[lastRunIdx].Reward = true
 	}
 
+	var setup []swebench.Step
+	if opts.PortableReplay && (needsPortableDirs || len(portableReadOrder) > 0) {
+		var setupParts []string
+		setupParts = append(setupParts, "mkdir -p /tmp/portable-replay/testbed /tmp/portable-replay/r2e_tests /tmp/portable-replay/workspace /tmp/portable-replay/repo /tmp/portable-replay/app")
+		for _, p := range portableReadOrder {
+			sz := portableReads[p]
+			if sz == 0 {
+				setupParts = append(setupParts, fmt.Sprintf(": > %s", p))
+			} else {
+				setupParts = append(setupParts, fmt.Sprintf("(truncate -s %d %s 2>/dev/null || dd if=/dev/zero of=%s bs=1 count=%d 2>/dev/null)", sz, p, p, sz))
+			}
+		}
+		setup = append(setup, swebench.Step{
+			Name: "setup-portable-replay",
+			Run:  strings.Join(setupParts, " && "),
+		})
+	}
+
 	return &swebench.Trajectory{
 		Name:             name,
+		Setup:            setup,
 		Steps:            steps,
 		PaceStartToStart: opts.PaceStartToStart,
 	}
@@ -1034,7 +1244,7 @@ func WriteConvertedArtifacts(dir string, conv *ConvertedTrace) error {
 		}
 	}
 
-	if conv.SafeReplayWrites || conv.Stats.Any() {
+	if conv.SafeReplayWrites || conv.PortableReplay || conv.Stats.Any() {
 		statsBytes, err := json.MarshalIndent(conv.Stats, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshal convert-stats.json: %w", err)

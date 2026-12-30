@@ -153,3 +153,37 @@ jobs:
 		t.Fatal("expected schema rejection of relative remote_dir")
 	}
 }
+
+// SL-41: JobSpec accepts optional trajectories_dir and schedule_path on kind: simulated.
+func TestScenarioSchemaAcceptsSimulatedTraceReplayFields(t *testing.T) {
+	raw := []byte(`
+schema_version: v1
+name: trace-replay-multi
+sut:
+  backend: substrate
+  access: ate-env-api
+jobs:
+  - name: replay-0
+    kind: simulated
+    start_offset_ms: 50
+    trajectories_dir: /tmp/trajectories
+    schedule_path: /tmp/schedule.json
+`)
+	jsonBytes, err := yaml.YAMLToJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAgainstJSONSchema("scenario.schema.json", jsonBytes); err != nil {
+		t.Fatalf("schema validate: %v", err)
+	}
+	sc, err := DecodeYAMLStrict[Scenario](raw)
+	if err != nil {
+		t.Fatalf("DecodeYAMLStrict: %v", err)
+	}
+	if err := sc.Validate(); err != nil {
+		t.Fatalf("Scenario.Validate: %v", err)
+	}
+	if sc.Jobs[0].TrajectoriesDir != "/tmp/trajectories" || sc.Jobs[0].SchedulePath != "/tmp/schedule.json" {
+		t.Fatalf("unexpected decoded job: %+v", sc.Jobs[0])
+	}
+}

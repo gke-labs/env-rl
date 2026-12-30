@@ -846,3 +846,122 @@ func TestConvertTraceFilesMergesShards(t *testing.T) {
 		t.Fatalf("invalid shard err = %v, want error naming %s", err, badShard)
 	}
 }
+
+// SL-49, SL-50, SL-51: convert-trace -portable-replay rewrites paths, seeds reads, and replaces test runners.
+func TestConvertTracePortableReplay(t *testing.T) {
+	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	exitZero := 0
+	ms := func(d int) time.Time { return t0.Add(time.Duration(d) * time.Millisecond) }
+
+	// Step 1: 0ms..120ms, Step 2: 160ms..180ms (40ms step_pause_ms).
+	rawEvents := []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(5), Job: "grpo", Step: 1, Env: "env-1", Op: "create", DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(10), Job: "grpo", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests && rm -rf /r2e_tests"}, DurMS: 5, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(20), Job: "grpo", Step: 1, Env: "env-1", Op: "write_file", Path: "/testbed/src/app.py", Bytes: 128, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(25), Job: "grpo", Step: 1, Env: "env-1", Op: "read_file", Path: "/testbed/src/app.py", Bytes: 128, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(30), Job: "grpo", Step: 1, Env: "env-1", Op: "read_file", Path: "/r2e_tests/test_app.py", Bytes: 64, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(40), Job: "grpo", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "ls -la /testbed/src && tar czf /tmp/r2e_tests.tar.gz /r2e_tests"}, DurMS: 10, Exit: &exitZero, OK: true},
+		// 20ms think gap between ms(40) and ms(60) (eventStart=ms(60), TS=ms(85), DurMS=25).
+		{SchemaVersion: schema.SchemaVersion, TS: ms(85), Job: "grpo", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "cd /testbed && python3 -m pytest -q tests/test_app.py"}, DurMS: 25, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(115), Job: "grpo", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "tar czf /tmp/r2e_tests.tar.gz /r2e_tests && bash /testbed/run_tests.sh"}, DurMS: 30, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(120), Job: "grpo", Step: 1, Env: "env-1", Op: "suspend", DurMS: 5, OK: true},
+		// Step 2: starts at ms(160) after 40ms step_pause_ms.
+		{SchemaVersion: schema.SchemaVersion, TS: ms(170), Job: "grpo", Step: 2, Env: "env-1", Op: "exec", Command: []string{"sh", "-c", "echo plain-command"}, DurMS: 10, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(180), Job: "grpo", Step: 2, Env: "env-1", Op: "delete", DurMS: 5, OK: true},
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, ev := range rawEvents {
+		if err := enc.Encode(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	conv, err := ConvertTrace(&buf, ConvertOptions{
+		ScenarioName:   "portable-test",
+		PortableReplay: true,
+	})
+	if err != nil {
+		t.Fatalf("ConvertTrace(PortableReplay) failed: %v", err)
+	}
+	if !conv.PortableReplay || !conv.SafeReplayWrites {
+		t.Fatalf("expected PortableReplay=true and SafeReplayWrites=true, got portable=%v safe=%v", conv.PortableReplay, conv.SafeReplayWrites)
+	}
+	if conv.Stats.RedirectedWrites != 1 || conv.Stats.RedirectedReads != 1 || conv.Stats.RemovedDestructiveOps != 1 || conv.Stats.NormalizedPortableOps != 3 {
+		t.Fatalf("unexpected ConvertStats: %+v", conv.Stats)
+	}
+	if conv.Schedule.Jobs[0].Steps[0].StepPauseMS != 40 {
+		t.Fatalf("step 1 step_pause_ms = %v, want 40", conv.Schedule.Jobs[0].Steps[0].StepPauseMS)
+	}
+
+	traj1 := conv.Trajectories["grpo-s1-env-1"]
+	if traj1 == nil || len(traj1.Steps) != 6 {
+		t.Fatalf("grpo-s1-env-1 = %+v, want 6 steps (write, read-written, read-unwritten, ls+tar, pytest, run_tests)", traj1)
+	}
+	if len(traj1.Setup) != 1 || !strings.Contains(traj1.Setup[0].Run, "/tmp/portable-read-") || !strings.Contains(traj1.Setup[0].Run, "64") {
+		t.Fatalf("expected Setup step seeding 64B /tmp/portable-read-* file, got %+v", traj1.Setup)
+	}
+	// Step 0: write_file preserved at 128B and redirected to /tmp/replay-write-*.
+	if traj1.Steps[0].Write == nil || len(traj1.Steps[0].Write.Content) != 128 || !strings.HasPrefix(traj1.Steps[0].Write.Path, "/tmp/replay-write-") {
+		t.Fatalf("step 0 write = %+v (len=%d), want 128B /tmp/replay-write-*", traj1.Steps[0].Write, len(traj1.Steps[0].Write.Content))
+	}
+	// Step 1: read_file on written path maps to same /tmp/replay-write-*.
+	if traj1.Steps[1].Read == nil || traj1.Steps[1].Read.Path != traj1.Steps[0].Write.Path {
+		t.Fatalf("step 1 read = %+v, want %s", traj1.Steps[1].Read, traj1.Steps[0].Write.Path)
+	}
+	// Step 2: read_file on unwritten /r2e_tests/test_app.py maps to /tmp/portable-read-*.
+	if traj1.Steps[2].Read == nil || !strings.HasPrefix(traj1.Steps[2].Read.Path, "/tmp/portable-read-") {
+		t.Fatalf("step 2 read = %+v, want /tmp/portable-read-*", traj1.Steps[2].Read)
+	}
+	// Step 3: ls+tar normalizes /testbed/src and /r2e_tests without touching /tmp/r2e_tests.tar.gz.
+	if !strings.Contains(traj1.Steps[3].Run, "/tmp/portable-replay/testbed/src") ||
+		!strings.Contains(traj1.Steps[3].Run, "/tmp/r2e_tests.tar.gz /tmp/portable-replay/r2e_tests") {
+		t.Fatalf("step 3 normalized cmd = %q", traj1.Steps[3].Run)
+	}
+	// Step 4: pytest normalized to real bounded CPU/sleep/stdout load with 20ms Think gap preserved.
+	if time.Duration(traj1.Steps[4].Think) != 20*time.Millisecond {
+		t.Fatalf("step 4 Think = %v, want 20ms", traj1.Steps[4].Think)
+	}
+	for _, idx := range []int{4, 5} {
+		runCmd := traj1.Steps[idx].Run
+		if runCmd == "true" || runCmd == "echo ok" {
+			t.Fatalf("step %d must not be replaced with empty no-op %q", idx, runCmd)
+		}
+		if !strings.Contains(runCmd, "dd if=/dev/zero") || !strings.Contains(runCmd, "sleep ") || !strings.Contains(runCmd, "portable-replay:") {
+			t.Fatalf("step %d expected real bounded CPU/sleep/stdout load, got %q", idx, runCmd)
+		}
+		if strings.Contains(runCmd, " /r2e_tests") || strings.Contains(runCmd, "ln -sfn /testbed/r2e_tests") {
+			t.Fatalf("step %d still contains non-portable /r2e_tests reference: %q", idx, runCmd)
+		}
+	}
+
+	// Step 2 plain command is kept verbatim.
+	traj2 := conv.Trajectories["grpo-s2-env-1"]
+	if traj2 == nil || len(traj2.Steps) != 1 || traj2.Steps[0].Run != "echo plain-command" {
+		t.Fatalf("grpo-s2-env-1 = %+v, want single step 'echo plain-command'", traj2)
+	}
+
+	// Execute step 1 trajectory through swebench.Run to confirm Setup + Write + Read + Run execute cleanly.
+	be := &readTrackingBackend{chainFakeBackend: newChainFakeBackend()}
+	var evBuf bytes.Buffer
+	sum, err := swebench.Run(context.Background(), swebench.Config{
+		RunID:         "portable-replay-run",
+		Instances:     conv.Instances,
+		Trajectory:    traj1,
+		Backend:       be,
+		Recorder:      swebench.NewRecorder(&evBuf),
+		Mode:          swebench.ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+	})
+	if err != nil || sum.Failed != 0 || sum.Rewarded != 1 {
+		t.Fatalf("swebench.Run failed: err=%v sum=%+v", err, sum)
+	}
+	if len(be.writeSizes) != 1 || be.writeSizes[0] != 128 {
+		t.Fatalf("writeSizes = %v, want [128]", be.writeSizes)
+	}
+	if be.lastSB == nil || len(be.lastSB.readPaths) != 2 || !strings.HasPrefix(be.lastSB.readPaths[1], "/tmp/portable-read-") {
+		t.Fatalf("readPaths = %v, want /tmp/portable-read-* for unwritten read", be.lastSB.readPaths)
+	}
+}

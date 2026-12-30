@@ -413,12 +413,56 @@ type Report struct {
 	ScenarioName        string                      `json:"scenario_name"`
 	Tag                 string                      `json:"tag,omitempty"`
 	GeneratedAt         string                      `json:"generated_at"`
+	SpeedMultiplier     float64                     `json:"speed_multiplier,omitempty"`
 	SystemDescription   *SystemDescription          `json:"system_description,omitempty"`
 	MeasurementsRef     string                      `json:"measurements_ref,omitempty"`
 	Validity            ReportValidity              `json:"validity"`
 	FaultClassification *FaultClassification        `json:"fault_classification,omitempty"`
 	Jobs                map[string]JobReportSummary `json:"jobs,omitempty"`
 	CustomMetrics       map[string]MetricSummary    `json:"custom_metrics,omitempty"`
+	Interference        *InterferenceSummary        `json:"interference,omitempty"`
+}
+
+// InterferenceBucket summarizes operation latencies for a concurrency bucket
+// ("1", "2", "3+" concurrently active jobs).
+type InterferenceBucket struct {
+	ActiveJobs    string  `json:"active_jobs"`
+	Count         int     `json:"count"`
+	CreateP50MS   float64 `json:"create_p50_ms,omitempty"`
+	CreateP95MS   float64 `json:"create_p95_ms,omitempty"`
+	TTFIP50MS     float64 `json:"ttfi_p50_ms,omitempty"`
+	TTFIP95MS     float64 `json:"ttfi_p95_ms,omitempty"`
+	TTFIMaxMS     float64 `json:"ttfi_max_ms,omitempty"`
+	SlotWaitP50MS float64 `json:"slot_wait_p50_ms,omitempty"`
+	SlotWaitP95MS float64 `json:"slot_wait_p95_ms,omitempty"`
+}
+
+// StepInterference summarizes per-step cross-job contention when multiple jobs
+// execute concurrently against the same SUT.
+type StepInterference struct {
+	Step            int                `json:"step"`
+	ActiveJobs      int                `json:"active_jobs"`
+	TotalTasks      int                `json:"total_tasks"`
+	CreateP50MS     float64            `json:"create_p50_ms,omitempty"`
+	CreateP95MS     float64            `json:"create_p95_ms,omitempty"`
+	SlotWaitP50MS   float64            `json:"slot_wait_p50_ms,omitempty"`
+	SlotWaitP95MS   float64            `json:"slot_wait_p95_ms,omitempty"`
+	PerJobTasks     map[string]int     `json:"per_job_tasks,omitempty"`
+	PerJobTTFIP50MS map[string]float64 `json:"per_job_ttfi_p50_ms,omitempty"`
+}
+
+// InterferenceSummary quantifies cross-job contention and tail-latency
+// amplification across concurrent jobs in a multi-job scenario.
+type InterferenceSummary struct {
+	ActiveJobs         int                           `json:"active_jobs"`
+	OverlappingSteps   int                           `json:"overlapping_steps"`
+	OverlapWindowCount int                           `json:"overlap_window_count,omitempty"`
+	SlotWaitP50MS      float64                       `json:"slot_wait_p50_ms,omitempty"`
+	SlotWaitP95MS      float64                       `json:"slot_wait_p95_ms,omitempty"`
+	SlotWaitMaxMS      float64                       `json:"slot_wait_max_ms,omitempty"`
+	TTFISpreadRatio    float64                       `json:"ttfi_spread_ratio,omitempty"`
+	Buckets            map[string]InterferenceBucket `json:"buckets,omitempty"`
+	Steps              []StepInterference            `json:"steps,omitempty"`
 }
 
 // ReportValidity records whether the run passed all validity gates and why.
