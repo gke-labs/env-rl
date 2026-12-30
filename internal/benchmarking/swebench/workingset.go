@@ -569,8 +569,12 @@ func (ws *WorkingSet) releaseDelete(ctx context.Context, entry *WorkingSetEntry)
 // of the pool, so no task of the same step takes it. The caller passes the
 // entry to Release at the end of the step. Suspend returns when the suspend
 // call does: ParkSuspendSync waits for the upload, ParkSuspendAsync sends a
-// local suspend. A sandbox whose suspend fails is retired.
+// local suspend. A sandbox whose suspend fails is retired. An entry without a
+// sandbox is ignored, as in Release.
 func (ws *WorkingSet) Suspend(ctx context.Context, entry *WorkingSetEntry) error {
+	if entry == nil || entry.Sandbox == nil {
+		return nil
+	}
 	async := ws.cfg.ParkPolicy == schema.ParkSuspendAsync
 	if !async && ws.cfg.ParkPolicy != schema.ParkSuspendSync {
 		return fmt.Errorf("swebench: park policy %q does not suspend", ws.cfg.ParkPolicy)

@@ -877,6 +877,19 @@ func TestSL36WorkingSetForkChildDeleteRetried(t *testing.T) {
 	}
 }
 
+// SL-36: Suspend, like Release, ignores an entry without a sandbox.
+func TestSL36WorkingSetSuspendNilEntry(t *testing.T) {
+	ws, err := NewWorkingSet(WorkingSetConfig{JobID: "j", Backend: newFake(), ParkPolicy: schema.ParkSuspendSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []*WorkingSetEntry{nil, {SandboxID: "s"}} {
+		if err := ws.Suspend(context.Background(), entry); err != nil {
+			t.Fatalf("Suspend(%+v) = %v, want nil", entry, err)
+		}
+	}
+}
+
 // SL-36: without ParkEach a schedule parks at the step barrier, as before.
 func TestSL36ScheduledBarrierParkUnchanged(t *testing.T) {
 	f := newFake()
