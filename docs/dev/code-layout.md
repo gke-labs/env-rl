@@ -94,8 +94,8 @@ Put low-level gRPC wrappers in `clients/python/src/ate_env_rl/{client,env,handle
 scheduling, warm pools, and rollout drivers in `ate_env_rl/{fleet,async_fleet,strategies}.py` (sync
 methods must run via `LoopRunner.run()` for HTTP/2 channels). Put task converters and handle-bound
 evaluation adapters without third-party SDK deps in `clients/python/src/ate_env_rl/adapters/`
-(`swebench.py`, `sandbox_provider.py`, and `r2egym.py`, re-exported by `ate_env_openhands.r2egym`),
-and packages that pin external agent frameworks or ship runtime layers under `integrations/`.
+(`swebench.py`; `sandbox_provider.py`; `r2egym.py`, re-exported by `ate_env_openhands.r2egym`), and
+packages that pin external agent frameworks or ship runtime layers under `integrations/`.
 
 ### Benchmarking, integrations, and examples
 

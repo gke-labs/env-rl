@@ -17,9 +17,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
+import functools
+import logging
+import pickle
 import threading
-from types import MappingProxyType, SimpleNamespace
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import grpc
@@ -208,7 +213,7 @@ def test_tx35_protocols_specs_exports_and_immutability() -> None:
         assert hasattr(adapters_pkg, name)
 
     raw_env = {"SECRET_TOKEN": "super-secret-value"}
-    raw_meta = {"suite": "swebench"}
+    raw_meta: dict[str, Any] = {"suite": "swebench", "tags": ["a"]}
     spec = _spec(env_vars=raw_env, metadata=raw_meta)
 
     assert dataclasses.is_dataclass(spec)
@@ -228,15 +233,22 @@ def test_tx35_protocols_specs_exports_and_immutability() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         transition.grade_sandbox_id = "g2"  # type: ignore[misc]
 
-    # Unaliased read-only mappings, hashable, and env_vars omitted from repr.
+    # Unaliased dict copies, pickle/deepcopy/asdict/astuple-safe, hashable, env_vars omitted from repr.
     raw_env["SECRET_TOKEN"] = "mutated"
     raw_meta["suite"] = "changed"
-    assert isinstance(spec.env_vars, MappingProxyType)
-    assert isinstance(spec.metadata, MappingProxyType)
+    raw_meta["tags"].append("b")
+    assert type(spec.env_vars) is dict
+    assert type(spec.metadata) is dict
     assert spec.env_vars["SECRET_TOKEN"] == "super-secret-value"
-    assert spec.metadata["suite"] == "swebench"
+    assert spec.metadata == {"suite": "swebench", "tags": ["a"]}
     assert isinstance(hash(spec), int)
     assert "super-secret-value" not in repr(spec)
+    assert pickle.loads(pickle.dumps(spec)) == spec
+    assert copy.deepcopy(spec) == spec
+    as_dict = dataclasses.asdict(spec)
+    assert as_dict["task_id"] == spec.task_id
+    assert as_dict["metadata"] == {"suite": "swebench", "tags": ["a"]}
+    assert dataclasses.astuple(spec)[0] == spec.task_id
 
     fleet, _ = _make_fleet()
     provider = SubstrateSandboxProvider(fleet)
@@ -396,7 +408,7 @@ def test_tx37_real_fleet_separate_and_shared_deny_all_warmers() -> None:
     fleet2, driver2 = _make_fleet(egress_policy=EgressPolicy())
     provider2 = SubstrateSandboxProvider(fleet2)
     try:
-        rep_p2b = provider2.warm_step(
+        rep_mixed = provider2.warm_step(
             0,
             [
                 _spec("p1", IMG_A, "public"),
@@ -406,20 +418,20 @@ def test_tx37_real_fleet_separate_and_shared_deny_all_warmers() -> None:
             ],
             wait=True,
         )
-        assert list(rep_p2b.keys()) == ["shared"]
+        assert list(rep_mixed.keys()) == ["shared"]
         assert provider2._rollout_warmer is None
         assert driver2.idle(IMG_A, EgressPolicy()) == 4
         provider2.finish_step(0)
         assert driver2.idle(IMG_A, EgressPolicy()) == 0
 
-        # Probe P2a: 2 public specs with include_grading_pool=True -> 4 replicas; 2 acquires leave 2.
-        rep_p2a = provider2.warm_step(
+        # Two public specs with include_grading_pool=True warm 4 shared replicas; 2 acquires leave 2.
+        rep_with_grading = provider2.warm_step(
             1,
             [_spec("p1", IMG_A, "public"), _spec("p2", IMG_A, "public")],
             include_grading_pool=True,
             wait=True,
         )
-        assert list(rep_p2a.keys()) == ["shared"]
+        assert list(rep_with_grading.keys()) == ["shared"]
         assert driver2.idle(IMG_A, EgressPolicy()) == 4
         s1 = provider2.acquire(_spec("p1", IMG_A, "public"))
         s2 = provider2.acquire(_spec("p2", IMG_A, "public"))
@@ -472,17 +484,20 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         provider.warm_step(3, [], wait=True)
         provider.finish_step(3)
 
-        # Lookahead: step 4 (rollout) + step 5 (rollout+grading), finish 4 before 5.
+        # Lookahead: step 4 (rollout) + step 5 (deny-all only), finish 4 before 5.
         provider.warm_step(4, [_spec("t4", IMG_A, "public")], wait=True)
         provider.warm_step(5, [_spec("t5", IMG_B, "deny-all")], wait=True)
-        provider.finish_step(4)
-        provider.finish_step(5)
-
-        # Duplicate step_id rejected before mutating either warmer.
+        # Duplicate live step_id rejected before mutating either warmer.
         with pytest.raises(ValueError, match="already added"):
             provider.warm_step(
                 5, [_spec("t5", IMG_A, "public")], include_grading_pool=True
             )
+        provider.finish_step(4)
+        provider.finish_step(5)
+
+        # With keep_finished=0, finished step_ids can be reused across epochs (matching LookaheadWarmer).
+        provider.warm_step(5, [_spec("t5-reuse", IMG_A, "public")], wait=True)
+        provider.finish_step(5)
 
         # Unknown step_id raises ValueError.
         with pytest.raises(ValueError, match="not live"):
@@ -494,16 +509,377 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
                 provider.warm_step(bad_step, [_spec("t6", IMG_A, "public")])  # type: ignore[arg-type]
             with pytest.raises(TypeError, match="step_id"):
                 provider.finish_step(bad_step)  # type: ignore[arg-type]
-        assert 6 not in provider._registered_steps
+        assert 6 not in provider._live_steps
     finally:
         provider.close()
         assert driver.closed
 
-    # After close(), warm_step and acquire raise RuntimeError.
+    # After close(), warm_step, finish_step, and acquire raise RuntimeError.
     with pytest.raises(RuntimeError, match="closed"):
         provider.warm_step(10, [_spec("t10", IMG_A, "public")])
     with pytest.raises(RuntimeError, match="closed"):
+        provider.finish_step(10)
+    with pytest.raises(RuntimeError, match="closed"):
         provider.acquire(_spec("t10", IMG_A, "public"))
+
+    # Fresh-provider asymmetric lookahead (only rollout open on step 0, grading opens on step 1)
+    # and keep_finished=1 aging across asymmetric/empty steps plus wait forwarding.
+    wait_flags: list[bool] = []
+
+    class _WaitRecordingDriver(_PoolDriver):
+        def resize_pool(
+            self,
+            template_id: str,
+            replicas: int,
+            wait: bool = True,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            wait_flags.append(wait)
+            super().resize_pool(
+                template_id,
+                replicas,
+                wait=wait,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
+
+    fleet_kf, drv_kf = _make_fleet(driver=_WaitRecordingDriver())
+    p_kf = SubstrateSandboxProvider(fleet_kf, keep_finished=1)
+    try:
+        # Step 0 opens only rollout warmer; step 1 opens grading warmer too; finish 0 must not crash grading.
+        p_kf.warm_step(0, [_spec("f0", IMG_A, "public")], wait=False)
+        assert wait_flags and wait_flags[-1] is False
+        p_kf.warm_step(1, [_spec("f1", IMG_B, "deny-all")], wait=True)
+        assert wait_flags[-1] is True
+        p_kf.finish_step(0)
+        assert drv_kf.idle(IMG_A, None) == 1  # retained by keep_finished=1
+        with pytest.raises(ValueError, match="already added"):
+            p_kf.warm_step(0, [_spec("f0-dup", IMG_A, "public")], wait=True)
+        p_kf.finish_step(1)
+        # Step 1 registered empty {} on rollout warmer, so finishing step 1 evicted step 0 from rollout.
+        assert drv_kf.idle(IMG_A, None) == 0
+        # After eviction from keep_finished=1 deque, step 0 can be reused; empty step 2 evicts step 1.
+        p_kf.warm_step(2, [], wait=True)
+        p_kf.finish_step(2)
+        assert drv_kf.idle(IMG_B, EgressPolicy()) == 0
+        p_kf.warm_step(0, [_spec("f0-again", IMG_A, "public")], wait=True)
+        p_kf.finish_step(0)
+        p_kf.close_warmers()
+        # After close_warmers(), even a recently finished step can be added again.
+        p_kf.warm_step(0, [_spec("f0-post-close", IMG_A, "public")], wait=True)
+        p_kf.finish_step(0)
+    finally:
+        p_kf.close()
+
+    # Rollback on warm_step() when rollout succeeds and grading fails before registering (keep_finished=0).
+    class _FailGradingAddWarmer:
+        finished_steps: list[int] = []
+
+        def __init__(
+            self, fleet: Any, *, egress_policy: Any = None, keep_finished: int = 0
+        ) -> None:
+            self.egress_policy = egress_policy
+            self.fail_once = egress_policy is not None
+
+        def add(
+            self, step: int, counts: dict[str, int], *, wait: bool = False
+        ) -> WarmReport:
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("grading add failed")
+            return WarmReport(changes={})
+
+        def finish(self, step: int) -> WarmReport:
+            _FailGradingAddWarmer.finished_steps.append(step)
+            return WarmReport(changes={})
+
+        def close(self) -> WarmReport:
+            return WarmReport(changes={})
+
+    fleet_rb, _ = _make_fleet()
+    p_rb = SubstrateSandboxProvider(fleet_rb, warmer_cls=_FailGradingAddWarmer)
+    try:
+        with pytest.raises(RuntimeError, match="grading add failed"):
+            p_rb.warm_step(
+                0, [_spec("rb0", IMG_A, "public")], include_grading_pool=True
+            )
+        assert _FailGradingAddWarmer.finished_steps == [0]
+        assert 0 not in p_rb._live_steps
+        # Retry succeeds cleanly after rollback.
+        p_rb.warm_step(0, [_spec("rb0", IMG_A, "public")], include_grading_pool=True)
+        p_rb.finish_step(0)
+    finally:
+        p_rb.close()
+
+    # Consistent warmer state with LookaheadWarmer(fail_fast=True) on failing finish_step and warm_step.
+    class _FlakyPoolDriver(_PoolDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_policy: EgressPolicy | None = None
+            self.fail_on_resize = False
+            self.fail_on_unwarm = False
+
+        def resize_pool(
+            self,
+            template_id: str,
+            replicas: int,
+            wait: bool = True,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            if self.fail_on_resize and _egress_policy_key(
+                egress_policy
+            ) == _egress_policy_key(self.fail_policy):
+                raise RuntimeError("resize_pool boom")
+            super().resize_pool(
+                template_id,
+                replicas,
+                wait=wait,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
+
+        def unwarm_pool(
+            self,
+            template_id: str,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            if self.fail_on_unwarm and _egress_policy_key(
+                egress_policy
+            ) == _egress_policy_key(self.fail_policy):
+                raise RuntimeError("unwarm_pool boom")
+            super().unwarm_pool(
+                template_id,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
+
+    fail_fast_warmer = functools.partial(LookaheadWarmer, fail_fast=True)
+
+    # (a) Failing rollout.finish(0) still finishes grading(0) and re-raises first error.
+    drv_ff1 = _FlakyPoolDriver()
+    fleet_ff1, _ = _make_fleet(driver=drv_ff1)
+    p_ff1 = SubstrateSandboxProvider(fleet_ff1, warmer_cls=fail_fast_warmer)
+    try:
+        p_ff1.warm_step(
+            0, [_spec("ff0", IMG_A, "public")], include_grading_pool=True, wait=True
+        )
+        drv_ff1.fail_policy = None
+        drv_ff1.fail_on_unwarm = True
+        with pytest.raises(RuntimeError, match="unwarm_pool boom"):
+            p_ff1.finish_step(0)
+        assert drv_ff1.idle(IMG_A, EgressPolicy()) == 0
+        assert 0 not in p_ff1._live_steps
+    finally:
+        drv_ff1.fail_on_unwarm = False
+        p_ff1.close()
+
+    # (b) Failing rollout.add(0) records step 0 live so finish_step(0) cleans it up.
+    drv_ff2 = _FlakyPoolDriver()
+    fleet_ff2, _ = _make_fleet(driver=drv_ff2)
+    p_ff2 = SubstrateSandboxProvider(fleet_ff2, warmer_cls=fail_fast_warmer)
+    try:
+        drv_ff2.fail_policy = None
+        drv_ff2.fail_on_resize = True
+        with pytest.raises(RuntimeError, match="resize_pool boom"):
+            p_ff2.warm_step(0, [_spec("ff0", IMG_A, "public")], wait=True)
+        drv_ff2.fail_on_resize = False
+        assert 0 in p_ff2._live_steps
+        p_ff2.finish_step(0)
+        assert 0 not in p_ff2._live_steps
+    finally:
+        p_ff2.close()
+
+    # (c) Shared deny-all mode failing add(0) records step 0 live so finish_step(0) cleans it up.
+    drv_ff3 = _FlakyPoolDriver()
+    fleet_ff3, _ = _make_fleet(egress_policy=EgressPolicy(), driver=drv_ff3)
+    p_ff3 = SubstrateSandboxProvider(fleet_ff3, warmer_cls=fail_fast_warmer)
+    try:
+        drv_ff3.fail_policy = EgressPolicy()
+        drv_ff3.fail_on_resize = True
+        with pytest.raises(RuntimeError, match="resize_pool boom"):
+            p_ff3.warm_step(0, [_spec("ffs0", IMG_A, "public")], wait=True)
+        drv_ff3.fail_on_resize = False
+        assert p_ff3._live_steps[0] == ("shared",)
+        p_ff3.finish_step(0)
+        assert 0 not in p_ff3._live_steps
+    finally:
+        p_ff3.close()
+
+    # (d) keep_finished=1: grading.add(1) fails -> step 0 is NOT evicted from rollout, and finish_step(1) cleans both.
+    drv_ff4 = _FlakyPoolDriver()
+    fleet_ff4, _ = _make_fleet(driver=drv_ff4)
+    p_ff4 = SubstrateSandboxProvider(
+        fleet_ff4, keep_finished=1, warmer_cls=fail_fast_warmer
+    )
+    try:
+        p_ff4.warm_step(
+            0, [_spec("kf0", IMG_A, "public")], include_grading_pool=True, wait=True
+        )
+        p_ff4.finish_step(0)
+        assert drv_ff4.idle(IMG_A, None) == 1
+        drv_ff4.fail_policy = EgressPolicy()
+        drv_ff4.fail_on_resize = True
+        with pytest.raises(RuntimeError, match="resize_pool boom"):
+            p_ff4.warm_step(
+                1, [_spec("kf1", IMG_B, "public")], include_grading_pool=True, wait=True
+            )
+        drv_ff4.fail_on_resize = False
+        # Step 0 must remain retained on rollout (not evicted by premature rollback).
+        assert drv_ff4.idle(IMG_A, None) == 1
+        assert set(p_ff4._live_steps[1]) == {"rollout", "grading"}
+        p_ff4.finish_step(1)
+        assert 1 not in p_ff4._live_steps
+    finally:
+        p_ff4.close()
+
+    # Non-blocking warmer I/O: acquire() and close() do not stall while warm_step() pauses in resize_pool().
+    in_resize = threading.Event()
+    resume_resize = threading.Event()
+
+    class _PausedResizeDriver(_PoolDriver):
+        def resize_pool(
+            self,
+            template_id: str,
+            replicas: int,
+            wait: bool = True,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            in_resize.set()
+            resume_resize.wait(timeout=5.0)
+            super().resize_pool(
+                template_id,
+                replicas,
+                wait=wait,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
+
+    fleet_nb, drv_nb = _make_fleet(driver=_PausedResizeDriver())
+    p_nb = SubstrateSandboxProvider(fleet_nb)
+    warm_err: list[BaseException] = []
+
+    def _run_warm() -> None:
+        try:
+            p_nb.warm_step(0, [_spec("nb0", IMG_A, "public")], wait=False)
+        except BaseException as exc:
+            warm_err.append(exc)
+
+    th_warm = threading.Thread(target=_run_warm)
+    th_warm.start()
+    try:
+        assert in_resize.wait(timeout=5.0)
+        # acquire() starts and returns without waiting on resize_pool().
+        sbx_nb = p_nb.acquire(_spec("nb-acq", IMG_B, "public"))
+        p_nb.release(sbx_nb)
+        # close() sets _closed=True and closes fleet without stalling on resize_pool().
+        p_nb.close()
+        assert p_nb._closed is True
+        assert drv_nb.closed is True
+    finally:
+        resume_resize.set()
+        th_warm.join(timeout=5.0)
+
+    # close() during max_running_per_pool=1 with acquire_timeout_s=inf wakes worker and returns promptly.
+    drv_lim = _PoolDriver()
+    fleet_lim = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            template=T,
+            max_running_per_pool=1,
+            acquire_timeout_s=float("inf"),
+        ),
+        driver=drv_lim,
+    )
+    p_lim = SubstrateSandboxProvider(fleet_lim)
+    held_sbx = p_lim.acquire(_spec("held", IMG_A, "public"))
+    waiter_started = threading.Event()
+    waiter_err: list[BaseException] = []
+
+    def _blocked_acquire() -> None:
+        waiter_started.set()
+        try:
+            p_lim.acquire(_spec("waiter", IMG_A, "public"))
+        except BaseException as exc:
+            waiter_err.append(exc)
+
+    th_lim = threading.Thread(target=_blocked_acquire)
+    th_lim.start()
+    assert waiter_started.wait(timeout=5.0)
+    time.sleep(0.02)
+    t0 = time.monotonic()
+    p_lim.close()
+    assert time.monotonic() - t0 < 1.0
+    th_lim.join(timeout=5.0)
+    assert not th_lim.is_alive()
+    assert len(waiter_err) == 1
+    assert drv_lim.closed is True
+    del held_sbx
+
+    # Re-entrant close() on same thread during acquire() and during warm_step() does not deadlock.
+    class _ReentrantDriver(_PoolDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.provider_ref: SubstrateSandboxProvider | None = None
+            self.trigger_on: str = ""
+
+        def acquire(
+            self,
+            template_id: str,
+            run_id: str,
+            timeout_s: float = 180.0,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> Any:
+            if self.trigger_on == "acquire" and self.provider_ref is not None:
+                self.trigger_on = ""
+                self.provider_ref.close()
+            return super().acquire(
+                template_id,
+                run_id,
+                timeout_s,
+                rootfs_image,
+                egress_policy=egress_policy,
+            )
+
+        def resize_pool(
+            self,
+            template_id: str,
+            replicas: int,
+            wait: bool = True,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            if self.trigger_on == "warm" and self.provider_ref is not None:
+                self.trigger_on = ""
+                self.provider_ref.close()
+            super().resize_pool(
+                template_id,
+                replicas,
+                wait=wait,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
+
+    drv_re1 = _ReentrantDriver()
+    fleet_re1, _ = _make_fleet(driver=drv_re1)
+    p_re1 = SubstrateSandboxProvider(fleet_re1)
+    drv_re1.provider_ref = p_re1
+    drv_re1.trigger_on = "acquire"
+    with pytest.raises(RuntimeError, match="closed"):
+        p_re1.acquire(_spec("re-acq", IMG_A, "public"))
+    assert drv_re1.closed is True
+
+    drv_re2 = _ReentrantDriver()
+    fleet_re2, _ = _make_fleet(driver=drv_re2)
+    p_re2 = SubstrateSandboxProvider(fleet_re2)
+    drv_re2.provider_ref = p_re2
+    drv_re2.trigger_on = "warm"
+    p_re2.warm_step(0, [_spec("re-warm", IMG_A, "public")], wait=False)
+    assert drv_re2.closed is True
 
     # Concurrent warm_step creates only one warmer per policy and tracks both steps.
     fleet_c, driver_c = _make_fleet()
@@ -542,9 +918,11 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     finally:
         provider_c.close()
 
-    # Failing rollout warmer close still closes grading warmer and preserves first error.
+    # Failing both warmers in close_warmers() and KeyboardInterrupt in close_warmers() still close all warmers and fleet.
     class _FailingWarmer:
         instances: list[_FailingWarmer] = []
+        rollout_exc: BaseException = RuntimeError("rollout warmer close failed")
+        grading_exc: BaseException | None = RuntimeError("grading warmer close failed")
 
         def __init__(
             self, fleet: Any, *, egress_policy: Any = None, keep_finished: int = 0
@@ -564,7 +942,9 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         def close(self) -> WarmReport:
             self.closed = True
             if self.egress_policy is None:
-                raise RuntimeError("rollout warmer close failed")
+                raise _FailingWarmer.rollout_exc
+            if _FailingWarmer.grading_exc is not None:
+                raise _FailingWarmer.grading_exc
             return WarmReport(changes={})
 
     class _DualErrorFleet:
@@ -581,6 +961,9 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
             self.close_called = True
             raise RuntimeError("fleet close failed")
 
+    _FailingWarmer.instances.clear()
+    _FailingWarmer.rollout_exc = RuntimeError("rollout warmer close failed")
+    _FailingWarmer.grading_exc = RuntimeError("grading warmer close failed")
     dual_fleet = _DualErrorFleet()
     p_dual = SubstrateSandboxProvider(dual_fleet, warmer_cls=_FailingWarmer)
     p_dual.warm_step(0, [_spec("t0", IMG_A, "public")], include_grading_pool=True)
@@ -589,6 +972,19 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     assert len(_FailingWarmer.instances) == 2
     assert all(w.closed for w in _FailingWarmer.instances)
     assert dual_fleet.close_called
+
+    # KeyboardInterrupt in first warmer still closes second warmer and calls fleet.close().
+    _FailingWarmer.instances.clear()
+    _FailingWarmer.rollout_exc = KeyboardInterrupt("ctrl-c")
+    _FailingWarmer.grading_exc = None
+    ki_fleet = _DualErrorFleet()
+    p_ki = SubstrateSandboxProvider(ki_fleet, warmer_cls=_FailingWarmer)
+    p_ki.warm_step(0, [_spec("t0", IMG_A, "public")], include_grading_pool=True)
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+        p_ki.close()
+    assert len(_FailingWarmer.instances) == 2
+    assert all(w.closed for w in _FailingWarmer.instances)
+    assert ki_fleet.close_called
 
     # Fleet missing close() raises AttributeError instead of silently succeeding.
     class _NoCloseFleet:
@@ -602,11 +998,15 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     with pytest.raises(AttributeError):
         p_noclose.close()
 
-    # Concurrent acquire() racing with close() drains cleanly and leaks zero handles.
+    # Concurrent acquire() racing with close() releases the late handle and re-closes the fleet without blocking close().
     in_acquire = threading.Event()
     resume_acquire = threading.Event()
 
     class _PausedAcquireDriver(_PoolDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_calls = 0
+
         def acquire(
             self,
             template_id: str,
@@ -625,18 +1025,21 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
                 egress_policy=egress_policy,
             )
 
+        def close(self) -> None:
+            self.close_calls += 1
+            super().close()
+
     fleet_race, drv_race = _make_fleet(driver=_PausedAcquireDriver())
+    released_handles: list[Any] = []
+    orig_fleet_release = fleet_race.release
+
+    def _spy_release(handle: Any) -> None:
+        released_handles.append(handle)
+        orig_fleet_release(handle)
+
+    fleet_race.release = _spy_release  # type: ignore[method-assign]
     p_race = SubstrateSandboxProvider(fleet_race)
     acq_err: list[BaseException] = []
-    close_waiting = threading.Event()
-    close_done = threading.Event()
-    orig_wait = p_race._acquire_cv.wait
-
-    def _signal_wait(*args: Any, **kwargs: Any) -> bool:
-        close_waiting.set()
-        return orig_wait(*args, **kwargs)
-
-    p_race._acquire_cv.wait = _signal_wait  # type: ignore[method-assign]
 
     def _run_acquire() -> None:
         try:
@@ -644,25 +1047,21 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         except BaseException as exc:
             acq_err.append(exc)
 
-    def _run_close() -> None:
-        in_acquire.wait(timeout=5.0)
-        p_race.close()
-        close_done.set()
-
     th_acq = threading.Thread(target=_run_acquire)
-    th_cls = threading.Thread(target=_run_close)
     th_acq.start()
-    th_cls.start()
     try:
         assert in_acquire.wait(timeout=5.0)
-        assert close_waiting.wait(timeout=5.0)
-        assert not close_done.is_set()
+        # close() calls fleet.close() immediately and returns after bounded wait without hanging.
+        t_cls = time.monotonic()
+        p_race.close()
+        assert time.monotonic() - t_cls < 0.5
+        assert drv_race.close_calls >= 1
     finally:
         resume_acquire.set()
         th_acq.join(timeout=5.0)
-        th_cls.join(timeout=5.0)
     assert len(acq_err) == 1 and isinstance(acq_err[0], RuntimeError)
-    assert close_done.is_set()
+    assert len(released_handles) == 1
+    assert drv_race.close_calls >= 2
     assert drv_race.closed is True
     assert len(fleet_race._active_handles) == 0
 
@@ -701,26 +1100,38 @@ def test_tx39_sandbox_exec_copy_liveness_and_env_isolation() -> None:
         sbx = provider.acquire(spec)
         sbx.handle.runtime = _RecordingRuntime()
 
-        # Mutating caller_env after acquire must not affect exec.
-        caller_env["KEY"] = "mutated"
+        # Spy on handle.exec to verify phase forwarding and plain dict env copy.
+        handle_exec_kwargs: list[dict[str, Any]] = []
+        orig_handle_exec = sbx.handle.exec
 
-        # exec forwards workdir, timeout_s, env_vars, primary container, check=False.
+        def _spy_handle_exec(cmd: str, **kwargs: Any) -> ExecResult:
+            handle_exec_kwargs.append(dict(kwargs))
+            return orig_handle_exec(cmd, **kwargs)
+
+        sbx.handle.exec = _spy_handle_exec  # type: ignore[method-assign]
+
+        # Mutating caller_env or spec.env_vars after acquire must not affect exec.
+        caller_env["KEY"] = "mutated"
+        spec.env_vars["KEY"] = "mutated-spec"  # type: ignore[index]
+
+        # exec forwards workdir, timeout_s, env_vars (as plain dict), primary container, phase, and default check=False.
         res = sbx.exec(
             "echo hi",
             timeout_s=42.0,
             workdir="/custom",
             container="agent-runtime",
             phase="grade",
-            check=False,
         )
         assert res.exit_code == 0
+        assert handle_exec_kwargs[-1]["phase"] == "grade"
+        assert type(handle_exec_kwargs[-1]["env"]) is dict
         assert exec_records[-1] == (
             "echo hi",
             {"timeout_s": 42.0, "cwd": "/custom", "env": {"KEY": "initial"}},
         )
 
-        # Default workdir comes from spec.workdir; check=False returns exit_code=1, check=True raises.
-        res_fail = sbx.exec("pytest fail", check=False)
+        # Default workdir comes from spec.workdir; default check=False returns exit_code=1, check=True raises.
+        res_fail = sbx.exec("pytest fail")
         assert res_fail.exit_code == 1
         assert exec_records[-1][1]["cwd"] == "/work"
         with pytest.raises(CommandExecutionError):
@@ -840,16 +1251,19 @@ async def test_tx40_release_locking_foreign_and_real_substrate_retry(
 
     # 3. Real SandboxHandle + SubstrateEnvClientRuntime + SubstrateBackendDriver.
     client, fakes = fake_stack
+    created_env = await client.create(
+        "env-real-release-retry", atespace="ate-env", template_name="tmpl"
+    )
 
-    def _run_real_substrate_probes() -> None:
+    def _run_real_substrate_release_checks() -> None:
         sb_driver = SubstrateBackendDriver(
             api_endpoint=client.endpoint, atespace="ate-env"
         )
         try:
-            # P5a: when backend.release() raises, SandboxHandle closes SubstrateEnvClientRuntime
-            # so is_alive() returns False, while wrapper remains open for caller retry.
+            # When backend.release() raises, SandboxHandle closes SubstrateEnvClientRuntime
+            # so is_alive() returns False and exec() raises RuntimeError, while wrapper remains open for retry.
             sync_rt = SubstrateEnvClientRuntime(
-                endpoint=client.endpoint, env_id="env-p5a"
+                endpoint=client.endpoint, env_id=created_env.id
             )
 
             class _FailOnceBackend(MockBackendDriver):
@@ -863,10 +1277,10 @@ async def test_tx40_release_locking_foreign_and_real_substrate_retry(
                         raise RuntimeError("driver release error")
 
             handle = SandboxHandle(
-                sandbox_id="env-p5a",
+                sandbox_id=created_env.id,
                 endpoint=client.endpoint,
                 task=None,  # type: ignore[arg-type]
-                run_id="run-p5a",
+                run_id="run-real-release-retry",
                 backend=_FailOnceBackend(),
                 runtime=sync_rt,
             )
@@ -883,37 +1297,53 @@ async def test_tx40_release_locking_foreign_and_real_substrate_retry(
 
             p_real = SubstrateSandboxProvider(_SingleHandleFleet())
             sbx_real = p_real.acquire(_spec())
+            assert sbx_real.is_alive() is True
             with pytest.raises(RuntimeError, match="driver release error"):
                 sbx_real.close()
             # Runtime was closed by SandboxHandle._release_sync even though release raised.
+            assert sync_rt._closed is True
             assert sbx_real.is_alive() is False
+            with pytest.raises(RuntimeError):
+                sbx_real.exec("echo hi")
             assert sbx_real._closed is False
             sbx_real.close()
             assert sbx_real._closed is True
 
-            # P5b: SubstrateBackendDriver.release_async catches client.delete() errors and defers cleanup.
-            fakes.environments.fail_delete_code = grpc.StatusCode.FAILED_PRECONDITION
+            # SubstrateBackendDriver.release_async catches client.delete() errors and defers cleanup to teardown/close.
+            sb_fleet = SandboxFleet(
+                FleetConfig(
+                    backend="substrate",
+                    endpoint=client.endpoint,
+                    tenancy="ate-env",
+                    template="tmpl",
+                ),
+                driver=sb_driver,
+            )
+            p_sb = SubstrateSandboxProvider(sb_fleet)
+            sbx_sb = p_sb.acquire(_spec())
+            sid = sbx_sb.sandbox_id
+            fakes.environments.delete_fail_codes[sid] = (
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "busy",
+            )
             try:
-                sb_fleet = SandboxFleet(
-                    FleetConfig(
-                        backend="substrate",
-                        endpoint=client.endpoint,
-                        tenancy="ate-env",
-                        template="tmpl",
-                    ),
-                    driver=sb_driver,
-                )
-                p_sb = SubstrateSandboxProvider(sb_fleet)
-                sbx_sb = p_sb.acquire(_spec())
-                sbx_sb.close()
-                assert sbx_sb._closed is True
-                sbx_sb.close()  # idempotent
+                with sb_fleet._obs.run("tx40-deferred-delete") as run_report:
+                    sbx_sb.close()
+                    assert sbx_sb._closed is True
+                    sbx_sb.close()  # idempotent
+                assert run_report.release_errors == 1
+                assert sid in sb_driver._owned_actors
+                assert ("ate-env", sid) in fakes.environments.environments
+                assert fakes.environments.deleted_call_ids.count(sid) == 1
             finally:
-                fakes.environments.fail_delete_code = None
+                fakes.environments.delete_fail_codes.pop(sid, None)
+            p_sb.close()
+            assert ("ate-env", sid) not in fakes.environments.environments
+            assert sb_driver._loop_runner is None
         finally:
             sb_driver.close()
 
-    await asyncio.to_thread(_run_real_substrate_probes)
+    await asyncio.to_thread(_run_real_substrate_release_checks)
 
 
 def test_tx41_release_rollout_before_grade_validation_and_ordering() -> None:
@@ -1038,8 +1468,9 @@ def test_tx41_release_rollout_before_grade_validation_and_ordering() -> None:
 
 def test_tx42_release_rollout_before_grade_error_cleanup_and_preservation(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """TX-42: Releases grade sandbox if sandbox_id fails and preserves grading error on release error."""
+    """TX-42: Releases grade sandbox on exit, logs release failure without masking grading error, and re-raises on clean body."""
     # 1. Failing grade_sandbox.sandbox_id still releases grade_sandbox.
     released: list[Any] = []
 
@@ -1086,13 +1517,29 @@ def test_tx42_release_rollout_before_grade_error_cleanup_and_preservation(
 
     good_grade = _GoodGradeSandbox()
     p2 = _CustomProvider(grade_sbx=good_grade, fail_grade_release=True)
-    with pytest.raises(SandboxLostError, match="actor crashed"):
+    with caplog.at_level(logging.WARNING, logger=sp_mod.__name__):
+        with pytest.raises(SandboxLostError, match="actor crashed"):
+            with release_rollout_before_grade(
+                p2,
+                _GoodRolloutSandbox(),
+                _spec("t1", IMG_A, "public"),  # type: ignore[arg-type]
+            ):
+                raise SandboxLostError(
+                    "actor crashed", reason="crashed", retryable=True
+                )
+    assert good_grade in released
+    assert any("Failed to release grading sandbox" in r.message for r in caplog.records)
+
+    # 2b. Clean grading body + failing release re-raises the release error.
+    released.clear()
+    p2_clean = _CustomProvider(grade_sbx=good_grade, fail_grade_release=True)
+    with pytest.raises(RuntimeError, match="release exploded"):
         with release_rollout_before_grade(
-            p2,
+            p2_clean,
             _GoodRolloutSandbox(),
             _spec("t1", IMG_A, "public"),  # type: ignore[arg-type]
         ):
-            raise SandboxLostError("actor crashed", reason="crashed", retryable=True)
+            pass
     assert good_grade in released
 
     # 3. KeyboardInterrupt during post-acquire timing still releases grade_sandbox.
