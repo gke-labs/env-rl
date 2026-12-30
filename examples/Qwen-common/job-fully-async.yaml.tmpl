@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# NNODES_TRAIN + NNODES_ROLLOUT whole GPU nodes: a Ray head pod (runs the verl driver, the uni-agent
-# gateways and task runners) plus an indexed Job of Ray worker pods. Required pod anti-affinity keeps
-# every pod on its own host; verl's trainer pool spans NNODES_TRAIN nodes and its rollout pool
-# NNODES_ROLLOUT nodes, so the Megatron trainer and the vLLM replicas never share a machine.
-# All training knobs come from the profile ConfigMap (profiles/<PROFILE>.env, see deploy.sh).
-# deploy.sh fills the placeholders: GPU node selector (GPU_POOL), extra tolerations (GPU_TOLERATIONS), extra pod env
-# (GPU_POD_ENV: NCCL/Gloo settings for the network), worker replicas (NNODES_TRAIN + NNODES_ROLLOUT - 1), memory and
-# ephemeral requests (profile), and the per-instance names and environment id prefix (JOB_SUFFIX).
+# Shared Kubernetes manifest template for the Qwen3.5 agentic GRPO recipes
+# (examples/Qwen3.5-35B-A3B-verl and examples/Qwen3.5-397B-A17B-verl).
+# Rendered by qwen_render_job in examples/Qwen-common/lib.sh: one Ray head pod
+# (runs the verl driver, uni-agent gateways, and task runners) plus one or more
+# Ray worker pods, with required pod anti-affinity keeping every pod on its own
+# GPU node.
 apiVersion: v1
 kind: Service
 metadata: {name: __HEAD_SVC__, namespace: default}
@@ -42,7 +40,7 @@ spec:
       nodeSelector: {__GPU_NODE_SELECTOR__}
       tolerations:
       - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
-      __GPU_EXTRA_TOLERATIONS__
+__GPU_EXTRA_TOLERATIONS__
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -53,39 +51,39 @@ spec:
         image: verlai/verl:vllm024.dev2
         command: ["/bin/bash", "-c", "bash /workspace/cfg/run_fully_async.sh"]
         ports: [{containerPort: 6379}]
-        envFrom:
-        - configMapRef: {name: __JOB__-profile}     # MODEL_ID, node counts, parallelism, batch, lengths, ...
+__PROFILE_ENV_FROM__
         env:
         - {name: ROLE, value: "head"}
         - {name: NODE_WAIT_S, value: "3600"}
-        - {name: HF_TOKEN, valueFrom: {secretKeyRef: {name: __JOB__-hf-token, key: token, optional: true}}}
-        - {name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: __JOB__-substrate-token, key: token, optional: true}}}
+        - {name: HF_TOKEN, valueFrom: {secretKeyRef: {name: __JOB_HF_SECRET__, key: token, optional: true}}}
+        - {name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: __JOB_SUBSTRATE_SECRET__, key: token, optional: true}}}
         - {name: ATE_ENV_ENDPOINT, value: "ate-env-api.ate-env.svc:7777"}
-        - {name: ACTOR_PREFIX, value: "__ACTOR_PREFIX__"}     # environment id prefix: purge and probes stay scoped to this instance
-        __GPU_EXTRA_ENV__
+__HEAD_EXTRA_ENV__
+__GPU_EXTRA_ENV__
         resources:
-          requests: {cpu: "64", memory: "__MEM_REQUEST__", nvidia.com/gpu: 8, ephemeral-storage: "__EPH_REQUEST__"}
-          limits:   {nvidia.com/gpu: 8}   # no memory limit: offloaded params/optimizer and the Decoupled-PPO CPU weight copies use most of the host
+          requests: {cpu: __CPU_REQUEST__, memory: __MEM_REQUEST__, nvidia.com/gpu: 8, ephemeral-storage: __EPH_REQUEST__}
+          limits:   {__RESOURCE_LIMITS__}
         volumeMounts:
         - {name: cfg, mountPath: /workspace/cfg}
+        - {name: images, mountPath: /workspace/cfg-images}
         - {name: work, mountPath: /workspace}
         - {name: dshm, mountPath: /dev/shm}
       volumes:
       - name: cfg
         configMap: {name: __JOB__, defaultMode: 0755}
+      - name: images
+        configMap: {name: __JOB_IMAGES_CM__}
       - name: work
         emptyDir: {}
       - name: dshm
-        emptyDir: {medium: Memory, sizeLimit: 256Gi}
+        emptyDir: {medium: Memory, sizeLimit: __DSHM_SIZE__}
 ---
 apiVersion: batch/v1
 kind: Job
-metadata: {name: __JOB__-worker, namespace: default}
+metadata: {name: __JOB_WORKER__, namespace: default}
 spec:
   backoffLimit: 0
-  completionMode: Indexed
-  completions: __WORKER_REPLICAS__
-  parallelism: __WORKER_REPLICAS__
+__WORKER_INDEXED_SPEC__
   ttlSecondsAfterFinished: 86400
   template:
     metadata: {labels: {app: __JOB__, role: worker}}
@@ -94,7 +92,7 @@ spec:
       nodeSelector: {__GPU_NODE_SELECTOR__}
       tolerations:
       - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
-      __GPU_EXTRA_TOLERATIONS__
+__GPU_EXTRA_TOLERATIONS__
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -104,27 +102,28 @@ spec:
       - name: worker
         image: verlai/verl:vllm024.dev2
         command: ["/bin/bash", "-c", "bash /workspace/cfg/run_fully_async.sh"]
-        envFrom:
-        - configMapRef: {name: __JOB__-profile}
+__PROFILE_ENV_FROM__
         env:
         - {name: ROLE, value: "worker"}
-        - {name: RAY_HEAD_HOST, value: "__HEAD_SVC__.default.svc"}
-        - {name: HF_TOKEN, valueFrom: {secretKeyRef: {name: __JOB__-hf-token, key: token, optional: true}}}
-        - {name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: __JOB__-substrate-token, key: token, optional: true}}}
-        - {name: ATE_ENV_ENDPOINT, value: "ate-env-api.ate-env.svc:7777"}
-        - {name: ACTOR_PREFIX, value: "__ACTOR_PREFIX__"}     # environment id prefix: purge and probes stay scoped to this instance
-        __GPU_EXTRA_ENV__
+        - {name: RAY_HEAD_HOST, value: __RAY_HEAD_HOST__}
+        - {name: HF_TOKEN, valueFrom: {secretKeyRef: {name: __JOB_HF_SECRET__, key: token, optional: true}}}
+        - {name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: __JOB_SUBSTRATE_SECRET__, key: token, optional: true}}}
+__WORKER_EXTRA_ENV__
+__GPU_EXTRA_ENV__
         resources:
-          requests: {cpu: "64", memory: "__MEM_REQUEST__", nvidia.com/gpu: 8, ephemeral-storage: "__EPH_REQUEST__"}
-          limits:   {nvidia.com/gpu: 8}   # no memory limit: offloaded params/optimizer and the Decoupled-PPO CPU weight copies use most of the host
+          requests: {cpu: __CPU_REQUEST__, memory: __MEM_REQUEST__, nvidia.com/gpu: 8, ephemeral-storage: __EPH_REQUEST__}
+          limits:   {__RESOURCE_LIMITS__}
         volumeMounts:
         - {name: cfg, mountPath: /workspace/cfg}
+        - {name: images, mountPath: /workspace/cfg-images}
         - {name: work, mountPath: /workspace}
         - {name: dshm, mountPath: /dev/shm}
       volumes:
       - name: cfg
         configMap: {name: __JOB__, defaultMode: 0755}
+      - name: images
+        configMap: {name: __JOB_IMAGES_CM__}
       - name: work
         emptyDir: {}
       - name: dshm
-        emptyDir: {medium: Memory, sizeLimit: 256Gi}
+        emptyDir: {medium: Memory, sizeLimit: __DSHM_SIZE__}
