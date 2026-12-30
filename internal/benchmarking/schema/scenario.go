@@ -209,6 +209,8 @@ type JobSpec struct {
 	Dataset         string            `json:"dataset,omitempty"`
 	DatasetPath     string            `json:"dataset_path,omitempty"`
 	Trajectory      string            `json:"trajectory,omitempty"`
+	TrajectoriesDir string            `json:"trajectories_dir,omitempty"`
+	SchedulePath    string            `json:"schedule_path,omitempty"`
 	ImagePrefix     string            `json:"image_prefix,omitempty"`
 	Park            ParkPolicy        `json:"park,omitempty"`
 	ParkPolicy      ParkPolicy        `json:"park_policy,omitempty"`
@@ -308,10 +310,10 @@ func (j JobSpec) Validate() error {
 	if j.Kind != "" {
 		switch j.Kind {
 		case "simulated":
-			if j.Dataset == "" && j.DatasetPath == "" && j.Mode == "" {
+			if j.Dataset == "" && j.DatasetPath == "" && j.SchedulePath == "" && j.TrajectoriesDir == "" && j.Mode == "" {
 				return fmt.Errorf("job %q: simulated job requires dataset and trajectory", j.Name)
 			}
-			if j.Dataset != "" && j.Trajectory == "" && j.Mode == "" {
+			if j.Dataset != "" && j.Trajectory == "" && j.TrajectoriesDir == "" && j.SchedulePath == "" && j.Mode == "" {
 				return fmt.Errorf("job %q: simulated job requires dataset and trajectory", j.Name)
 			}
 			if j.RealMode != "" {
@@ -326,6 +328,12 @@ func (j JobSpec) Validate() error {
 		case "real":
 			if j.LoaderMode != "" {
 				return fmt.Errorf("job %q: real job cannot set loader_mode %q", j.Name, j.LoaderMode)
+			}
+			if j.SchedulePath != "" {
+				return fmt.Errorf("job %q: real job cannot set schedule_path %q", j.Name, j.SchedulePath)
+			}
+			if j.TrajectoriesDir != "" {
+				return fmt.Errorf("job %q: real job cannot set trajectories_dir %q", j.Name, j.TrajectoriesDir)
 			}
 			if j.RealMode != "" && j.RealMode != "measure" && j.RealMode != "trace" {
 				return fmt.Errorf("job %q: real job requires real_mode \"measure\" or \"trace\", got %q", j.Name, j.RealMode)

@@ -222,7 +222,6 @@ seed: 1
 sut:
   backend: substrate
   access: ate-env-api
-  endpoint: localhost:7777
 jobs:
   - name: job-closed
     kind: simulated
