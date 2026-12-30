@@ -34,6 +34,10 @@ import (
 type wf31Proc struct {
 	state            *ProcessState
 	wantOut, wantErr int // bytes the command writes to stdout and stderr
+	minOut           int // stdout bytes a stream with the exit sends at least
+	// runSeq is the last harness step that saw the exit not recorded, and
+	// doneSeq the first that saw Done closed (0 until then).
+	runSeq, doneSeq int
 }
 
 // wf31Harness drives a tracker and checks WF-31 after each step.
@@ -43,6 +47,35 @@ type wf31Harness struct {
 	max     int
 	maxConc int
 	procs   []*wf31Proc
+	seq     int
+}
+
+// observe notes, for each process, the step at which the harness last saw
+// its exit not recorded and the step at which it first saw Done closed. The
+// order check in check uses these steps, not the tracker's recordedAt.
+func (h *wf31Harness) observe() {
+	for _, p := range h.procs {
+		h.seq++
+		select {
+		case <-p.state.Done():
+			if p.doneSeq == 0 {
+				p.doneSeq = h.seq
+			}
+		default:
+			if !p.state.Exited() {
+				p.runSeq = h.seq
+			}
+		}
+	}
+}
+
+// retained is the number of exited processes the tracker may keep: all of
+// them when MaxRetainedProcesses is 0, which turns eviction off.
+func (h *wf31Harness) retained(exited int) int {
+	if h.max == 0 {
+		return exited
+	}
+	return min(h.max, exited)
 }
 
 func (h *wf31Harness) live() []*wf31Proc {
@@ -60,8 +93,15 @@ func (h *wf31Harness) live() []*wf31Proc {
 // start starts cmd. A refusal is allowed only when the model counts
 // MaxConcurrentProcesses processes whose Done is open.
 func (h *wf31Harness) start(rt *rapid.T, cmd []string, wantOut, wantErr int) *wf31Proc {
+	return h.startOpts(rt, StartOptions{Command: cmd}, wantOut, wantOut, wantErr)
+}
+
+func (h *wf31Harness) startOpts(rt *rapid.T, opts StartOptions, minOut, wantOut, wantErr int) *wf31Proc {
 	live := len(h.live())
-	state, err := h.tracker.Start(StartOptions{Command: cmd, Timeout: 30 * time.Second})
+	h.seq++
+	before := h.seq // the exit of the new process is recorded after this step
+	opts.Timeout = 30 * time.Second
+	state, err := h.tracker.Start(opts)
 	if errors.Is(err, ErrTooManyProcesses) {
 		if live < h.maxConc {
 			rt.Fatalf("Start refused with %d of %d processes live: %v", live, h.maxConc, err)
@@ -69,12 +109,27 @@ func (h *wf31Harness) start(rt *rapid.T, cmd []string, wantOut, wantErr int) *wf
 		return nil
 	}
 	if err != nil {
-		rt.Fatalf("Start(%q): %v", cmd, err)
+		rt.Fatalf("Start(%q): %v", opts.Command, err)
 	}
-	p := &wf31Proc{state: state, wantOut: wantOut, wantErr: wantErr}
+	p := &wf31Proc{state: state, wantOut: wantOut, wantErr: wantErr, minOut: minOut, runSeq: before}
 	h.procs = append(h.procs, p)
 	h.check(rt)
 	return p
+}
+
+// startBad starts a command that does not exist. Start fails with an error
+// other than ErrTooManyProcesses (unless MaxConcurrentProcesses are live)
+// and leaves no spool behind (WF-29), which check counts in LogDir.
+func (h *wf31Harness) startBad(rt *rapid.T) {
+	live := len(h.live())
+	_, err := h.tracker.Start(StartOptions{Command: []string{"/nonexistent-wf31"}})
+	switch {
+	case err == nil:
+		rt.Fatal("Start(/nonexistent-wf31) succeeded")
+	case errors.Is(err, ErrTooManyProcesses) && live < h.maxConc:
+		rt.Fatalf("Start(/nonexistent-wf31) refused with %d of %d processes live: %v", live, h.maxConc, err)
+	}
+	h.check(rt)
 }
 
 // wait waits for Done of p and checks the bounds right after it.
@@ -94,10 +149,13 @@ func recordedAtOf(p *wf31Proc) time.Time {
 }
 
 // check asserts WF-31 at this point: among the started processes that have
-// exited, the tracker holds the newest min(max, exited) ones by recordedAt
-// and their spools, none of the others, and LogDir holds at most
-// 2*(max+active) files. It holds t.mu so that no exit lands mid-check.
+// exited, the tracker holds the newest retained(exited) ones and their
+// spools, none of the others, and LogDir holds at most 2*(retained+active)
+// files. No kept process may have had its Done seen closed before the
+// harness last saw an evicted one still running. It holds t.mu so that no
+// exit lands mid-check.
 func (h *wf31Harness) check(rt *rapid.T) {
+	h.observe()
 	active := len(h.live()) // before ReadDir: active only shrinks
 	h.tracker.mu.RLock()
 	defer h.tracker.mu.RUnlock()
@@ -112,11 +170,15 @@ func (h *wf31Harness) check(rt *rapid.T) {
 			gone = append(gone, p)
 		}
 	}
-	if want := min(h.max, len(kept)+len(gone)); len(kept) != want {
-		rt.Fatalf("tracker holds %d exited processes of %d, want %d (MaxRetainedProcesses %d)", len(kept), len(kept)+len(gone), want, h.max)
+	retained := h.retained(len(kept) + len(gone))
+	if len(kept) != retained {
+		rt.Fatalf("tracker holds %d exited processes of %d, want %d (MaxRetainedProcesses %d)", len(kept), len(kept)+len(gone), retained, h.max)
 	}
 	for _, k := range kept {
 		for _, g := range gone {
+			if k.doneSeq != 0 && k.doneSeq < g.runSeq {
+				rt.Fatalf("kept %s, whose Done closed at step %d, but evicted %s, whose exit was not recorded at step %d", k.state.ProcessID, k.doneSeq, g.state.ProcessID, g.runSeq)
+			}
 			if recordedAtOf(g).After(recordedAtOf(k)) {
 				rt.Fatalf("evicted %s recorded at %v but kept older %s recorded at %v", g.state.ProcessID, recordedAtOf(g), k.state.ProcessID, recordedAtOf(k))
 			}
@@ -138,11 +200,11 @@ func (h *wf31Harness) check(rt *rapid.T) {
 	if err != nil {
 		rt.Fatal(err)
 	}
-	if limit := 2 * (h.max + active); len(entries) > limit {
-		rt.Fatalf("LogDir holds %d files, want at most 2*(%d+%d) = %d", len(entries), h.max, active, limit)
+	if limit := 2 * (retained + active); len(entries) > limit {
+		rt.Fatalf("LogDir holds %d files, want at most 2*(%d+%d) = %d", len(entries), retained, active, limit)
 	}
-	if limit := h.max + active; len(h.tracker.processes) > limit {
-		rt.Fatalf("tracker holds %d processes, want at most %d+%d", len(h.tracker.processes), h.max, active)
+	if limit := retained + active; len(h.tracker.processes) > limit {
+		rt.Fatalf("tracker holds %d processes, want at most %d+%d", len(h.tracker.processes), retained, active)
 	}
 }
 
@@ -193,8 +255,8 @@ func (h *wf31Harness) stream(rt *rapid.T, p *wf31Proc, evict bool) {
 	case err != nil:
 		rt.Fatalf("stream of %s: %v", p.state.ProcessID, err)
 	case exits == 1:
-		if out != p.wantOut || errOut != p.wantErr {
-			rt.Fatalf("stream of %s sent %d/%d bytes and the exit, want %d/%d", p.state.ProcessID, out, errOut, p.wantOut, p.wantErr)
+		if out < p.minOut || out > p.wantOut || errOut != p.wantErr {
+			rt.Fatalf("stream of %s sent %d/%d bytes and the exit, want %d-%d/%d", p.state.ProcessID, out, errOut, p.minOut, p.wantOut, p.wantErr)
 		}
 	default:
 		if out > p.wantOut || errOut > p.wantErr {
@@ -205,10 +267,11 @@ func (h *wf31Harness) stream(rt *rapid.T, p *wf31Proc, evict bool) {
 }
 
 // TestWF31RetentionBoundIsContinuous checks WF-31: for any sequence of
-// starts, exits, waits, streams and prunes, at each step the tracker holds the
-// newest MaxRetainedProcesses exited processes and LogDir at most
-// 2*(MaxRetainedProcesses + active) spool files, without waiting for the
-// pruner's tick. A stream open on an evicted process keeps RS-48.
+// starts (some failing, some with a child holding the pipes past the leader's
+// exit), exits, waits, streams and prunes, at each step the tracker holds the
+// newest MaxRetainedProcesses exited processes (all of them at 0) and LogDir
+// at most 2*(MaxRetainedProcesses + active) spool files, without waiting for
+// the pruner's tick. A stream open on an evicted process keeps RS-48.
 func TestWF31RetentionBoundIsContinuous(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		dir, err := os.MkdirTemp(t.TempDir(), "wf31-")
@@ -216,7 +279,7 @@ func TestWF31RetentionBoundIsContinuous(t *testing.T) {
 			rt.Fatal(err)
 		}
 		cfg := DefaultConfig(dir)
-		cfg.MaxRetainedProcesses = rapid.IntRange(1, 6).Draw(rt, "maxRetained")
+		cfg.MaxRetainedProcesses = rapid.IntRange(0, 6).Draw(rt, "maxRetained")
 		cfg.MaxConcurrentProcesses = rapid.IntRange(1, 4).Draw(rt, "maxConcurrent")
 		cfg.RetentionPeriod = time.Hour
 		tracker, err := NewTracker(cfg)
@@ -237,7 +300,7 @@ func TestWF31RetentionBoundIsContinuous(t *testing.T) {
 		for range rapid.IntRange(5, 60).Draw(rt, "actions") {
 			switch rapid.SampledFrom([]string{"start", "start", "wait", "stream", "prune"}).Draw(rt, "action") {
 			case "start":
-				switch rapid.SampledFrom([]string{"true", "head", "both", "sleep"}).Draw(rt, "cmd") {
+				switch rapid.SampledFrom([]string{"true", "head", "both", "sleep", "bg", "bad"}).Draw(rt, "cmd") {
 				case "true":
 					h.start(rt, []string{"true"}, 0, 0)
 				case "head":
@@ -250,6 +313,18 @@ func TestWF31RetentionBoundIsContinuous(t *testing.T) {
 				case "sleep":
 					d := rapid.IntRange(1, 5).Draw(rt, "sleep")
 					h.start(rt, []string{"sleep", "0.0" + strconv.Itoa(d)}, 0, 0)
+				case "bg":
+					// The child holds the pipes for 50ms after the leader exits,
+					// so the exit is recorded well after FinishedAt. Without
+					// WaitForOutputEOF, a slow child can miss the grace.
+					eof := rapid.Bool().Draw(rt, "waitForOutputEOF")
+					minOut := 0
+					if eof {
+						minOut = 2
+					}
+					h.startOpts(rt, StartOptions{Command: []string{"sh", "-c", "(sleep 0.05; echo x) & exit 0"}, WaitForOutputEOF: eof}, minOut, 2, 0)
+				case "bad":
+					h.startBad(rt)
 				}
 			case "wait":
 				if live := h.live(); len(live) > 0 {
