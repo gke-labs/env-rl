@@ -254,23 +254,36 @@ be longer than the image pull plus the template's wakeup-probe timeout (`ate-env
 default covers the 120 s timeout of a `--sidecar-readyz` template plus three minutes for the pull;
 raise it if you set a longer `--wakeup-timeout`. Otherwise the first guest call after a slow wake
 fails with `Unavailable`, and a retry succeeds once the environment is up. A deleted environment
-fails a guest call at once with `NotFound`. By default, `ate-env-api` pools 4 router gRPC
-connections (`-router-pool-size=4`) and skips the pre-flight wake probe on environments cached as
-awake (`-reactive-wake=true`). Pass `ate-env manifest --router-pool-size=0 --reactive-wake=false`
-(or set `ATE_ENV_ROUTER_POOL_SIZE=0` and `ATE_ENV_REACTIVE_WAKE=false` in the Deployment
-environment when the server flags are absent) to opt out. With `-reactive-wake`, if an environment fails on a
-cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
-read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
-(`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
-Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and
-retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
-replaying. If the control plane is slow or hangs, that state check can add up to
-`--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
+fails a guest call at once with `NotFound`. By default, `ate-env-api` pools 4 persistent
+`round_robin` gRPC connections to the `atenet` router (`-router-pool-size=4`, `WF-9`) while keeping
+`-reactive-wake=false` (proactive pre-flight wake probes). Pass
+`ate-env manifest --router-pool-size=N` (or set `ATE_ENV_ROUTER_POOL_SIZE=N` when the server flag is
+absent; `0` restores one connection per guest call) to size the pool to your workload. Because the
+`atenet-router` Service is `ClusterIP`, kube-proxy pins each pooled connection to one router pod
+until the connection breaks or idles for 30 m: size `-router-pool-size` to at least your
+`atenet-router` replica count when running more than 4 router replicas, note that newly scaled-out
+router pods receive traffic from an existing `ate-env-api` replica only after reconnects, during a
+router rollout a pooled connection can stay on a draining pod across its 13 s `--drain-delay` until
+the old pod exits, and the 24 h `podidentity` client certificate and `servicedns` CA reload at
+handshake (see [docs/security/threat-model.md](security/threat-model.md)). To also skip the
+pre-flight wake probe on environments cached as awake on a single-replica `ate-env-api`, opt in
+with `ate-env manifest --reactive-wake` (or `ATE_ENV_REACTIVE_WAKE=true`). Keep
+`-reactive-wake=false` when running `--api-replicas` above 1 (each replica keeps its own 10 m
+`boundedAwakeCache`; see [docs/security/threat-model.md](security/threat-model.md) for the
+multi-replica `SignalProcess` and older-guest replay limits). With `-reactive-wake`, if an
+environment fails on a cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry
+and runs a bounded read-only actor-state check before any wake probe. `CRASHED` fails at once with
+`FailedPrecondition` (`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at
+once with `NotFound`. Otherwise, idempotent calls and `StartProcess` (to a guest with
+`start-request-id`) wake and retry, while `SignalProcess` and `StartProcess` to an older guest
+return `Unavailable` without replaying. If the control plane is slow or hangs, that state check can
+add up to `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
 `Unavailable` proceeds to wake or returns `Unavailable`.
 
-Measured in-cluster on GKE (2x `n2-standard-4` worker nodes, 1 `ate-env-api` replica, Go client
-with 4 connections, 8 warm actors, 64 `Env.Shell("true")` execs per batch over 6 rounds plus 30
-sequential execs, 0 failures; 16 concurrent actors exceeded the 2-node cluster's worker capacity):
+Measured in-cluster on GKE (`env-rl` `9357884d`, Substrate `e25999d93`, 2x `n2-standard-4` worker
+nodes, 1 `ate-env-api` replica, Go client with 4 connections, 8 warm actors, 64 `Env.Shell("true")`
+execs per batch over 6 rounds plus 30 sequential execs, 0 failures; 16 concurrent actors exceeded
+the 2-node cluster's worker capacity):
 
 | `ate-env-api` setting | seq p50 | batch(64) exec p50 / p95 | batch(64) wall p50 / p95 | throughput |
 | --- | ---: | ---: | ---: | ---: |

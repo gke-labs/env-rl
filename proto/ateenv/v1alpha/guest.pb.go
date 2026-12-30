@@ -1035,10 +1035,11 @@ type ReadFileRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Absolute or workspace-relative path of the file to read.
 	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	// Optional POSIX file mode permission (e.g. 0644). When set and the file
-	// does not exist, it is created empty with this mode (parent directories
-	// included) and the stream ends without chunks. When zero, a missing file
-	// is a NOT_FOUND error. Existing files are never modified.
+	// Optional POSIX file mode permission (e.g. 0644). When permission bits are
+	// set (mode & 0777 != 0) and the file does not exist, it is created empty
+	// with mode & 0777 (parent directories included) and the stream sends one
+	// trailing empty-chunk message carrying sha256. When mode & 0777 == 0, a
+	// missing file is a NOT_FOUND error. Existing files are never modified.
 	Mode          uint32 `protobuf:"varint,2,opt,name=mode,proto3" json:"mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1092,7 +1093,12 @@ func (x *ReadFileRequest) GetMode() uint32 {
 type ReadFileResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Raw binary or text chunk of the file.
-	Chunk         []byte `protobuf:"bytes,1,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	Chunk []byte `protobuf:"bytes,1,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	// Lowercase 64-character hexadecimal SHA-256 digest of all bytes streamed by
+	// this ReadFile call. Empty on every data chunk message; set on one final
+	// trailing message with an empty chunk after EOF (including 0-byte files).
+	// Omitted when the call fails before EOF or when served by an older guest.
+	Sha256        string `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1134,8 +1140,15 @@ func (x *ReadFileResponse) GetChunk() []byte {
 	return nil
 }
 
-// Streamed request chunk for writing data to a file. path, mode and
-// seek_offset are read from the first message only and ignored on all
+func (x *ReadFileResponse) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+// Streamed request chunk for writing data to a file. path, mode, seek_offset
+// and expected_sha256 are read from the first message only and ignored on all
 // subsequent messages; every message may carry a chunk.
 type WriteFileRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1143,7 +1156,13 @@ type WriteFileRequest struct {
 	// first message.
 	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	// Optional POSIX file mode permission (e.g. 0644 or 0755), applied when the
-	// file is created.
+	// file is created. With expected_sha256 and seek_offset == 0, an existing
+	// regular file keeps its permission bits (0777, clearing special bits; a
+	// 0444 file in a writable directory is replaced), a new file gets
+	// mode & 0777 (or 0644 when zero) with the process umask applied, a symlink
+	// or FIFO at the target path is replaced with a new regular file rather than
+	// followed, and targeting the sandbox root or an existing directory returns
+	// INVALID_ARGUMENT.
 	Mode uint32 `protobuf:"varint,2,opt,name=mode,proto3" json:"mode,omitempty"`
 	// Byte offset at which writing starts. Zero, the default, truncates the
 	// file and rewrites it from the beginning. A positive offset keeps existing
@@ -1151,9 +1170,28 @@ type WriteFileRequest struct {
 	// if it is shorter), and leaves bytes after the written range in place.
 	SeekOffset int64 `protobuf:"varint,3,opt,name=seek_offset,json=seekOffset,proto3" json:"seek_offset,omitempty"`
 	// Raw binary or text chunk to write to the file.
-	Chunk         []byte `protobuf:"bytes,4,opt,name=chunk,proto3" json:"chunk,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Chunk []byte `protobuf:"bytes,4,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	// Optional lowercase 64-character hexadecimal SHA-256 digest ([0-9a-f]{64})
+	// of the bytes streamed in this RPC, read from the first message only. When
+	// empty, verification is skipped and WriteFileResponse.sha256 is still
+	// computed. When non-empty and malformed, WriteFile fails with
+	// INVALID_ARGUMENT before creating any parent directory, target file, or
+	// temporary file. With seek_offset == 0, the guest writes into a sibling
+	// temporary file and atomically renames it into place on match (replacing
+	// any symlink, FIFO, or 0444 file in a writable directory rather than
+	// following it, and rejecting the sandbox root or an existing directory with
+	// INVALID_ARGUMENT), or removes the temporary file and returns DATA_LOSS on
+	// mismatch without modifying any existing target file. With seek_offset > 0,
+	// the digest covers only the bytes streamed in this RPC (not zero-fill);
+	// writes occur in place, and a mismatch returns DATA_LOSS without rolling
+	// back the in-place write. Older guests return WriteFileResponse.sha256 ==
+	// ""; guests built from 66c34639 before file_sha256 reject non-empty
+	// expected_sha256 with INVALID_ARGUMENT ("carries field numbers"), while
+	// pre-66c34639 guests ignore expected_sha256 and write without verifying, so
+	// callers must check WriteFileResponse.sha256 != "" to confirm verification.
+	ExpectedSha256 string `protobuf:"bytes,5,opt,name=expected_sha256,json=expectedSha256,proto3" json:"expected_sha256,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *WriteFileRequest) Reset() {
@@ -1214,11 +1252,21 @@ func (x *WriteFileRequest) GetChunk() []byte {
 	return nil
 }
 
+func (x *WriteFileRequest) GetExpectedSha256() string {
+	if x != nil {
+		return x.ExpectedSha256
+	}
+	return ""
+}
+
 // Response confirming the write operation.
 type WriteFileResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Total number of bytes written across all stream chunks.
-	BytesWritten  int64 `protobuf:"varint,1,opt,name=bytes_written,json=bytesWritten,proto3" json:"bytes_written,omitempty"`
+	BytesWritten int64 `protobuf:"varint,1,opt,name=bytes_written,json=bytesWritten,proto3" json:"bytes_written,omitempty"`
+	// Lowercase 64-character hexadecimal SHA-256 digest of all bytes streamed in
+	// this RPC (empty when served by an older guest).
+	Sha256        string `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1258,6 +1306,13 @@ func (x *WriteFileResponse) GetBytesWritten() int64 {
 		return x.BytesWritten
 	}
 	return 0
+}
+
+func (x *WriteFileResponse) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
 }
 
 // Request to resolve hostnames inside the environment.
@@ -1598,17 +1653,20 @@ const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"\x15ResizeProcessResponse\"9\n" +
 	"\x0fReadFileRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
-	"\x04mode\x18\x02 \x01(\rR\x04mode\"(\n" +
+	"\x04mode\x18\x02 \x01(\rR\x04mode\"@\n" +
 	"\x10ReadFileResponse\x12\x14\n" +
-	"\x05chunk\x18\x01 \x01(\fR\x05chunk\"q\n" +
+	"\x05chunk\x18\x01 \x01(\fR\x05chunk\x12\x16\n" +
+	"\x06sha256\x18\x02 \x01(\tR\x06sha256\"\x9a\x01\n" +
 	"\x10WriteFileRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04mode\x18\x02 \x01(\rR\x04mode\x12\x1f\n" +
 	"\vseek_offset\x18\x03 \x01(\x03R\n" +
 	"seekOffset\x12\x14\n" +
-	"\x05chunk\x18\x04 \x01(\fR\x05chunk\"8\n" +
+	"\x05chunk\x18\x04 \x01(\fR\x05chunk\x12'\n" +
+	"\x0fexpected_sha256\x18\x05 \x01(\tR\x0eexpectedSha256\"P\n" +
 	"\x11WriteFileResponse\x12#\n" +
-	"\rbytes_written\x18\x01 \x01(\x03R\fbytesWritten\"3\n" +
+	"\rbytes_written\x18\x01 \x01(\x03R\fbytesWritten\x12\x16\n" +
+	"\x06sha256\x18\x02 \x01(\tR\x06sha256\"3\n" +
 	"\x13ResolveHostsRequest\x12\x1c\n" +
 	"\thostnames\x18\x01 \x03(\tR\thostnames\"P\n" +
 	"\x14ResolveHostsResponse\x128\n" +

@@ -15,6 +15,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"flag"
@@ -30,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -323,7 +326,7 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 		{
 			name:         "defaults when unset",
 			wantPoolSize: 4,
-			wantReactive: true,
+			wantReactive: false,
 		},
 		{
 			name: "environment variables opt out when flags are omitted",
@@ -500,7 +503,7 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 		"ate-env-api",
 		"-listen=127.0.0.1:0",
 		"-ateapi=" + lis.Addr().String(),
-		"-skip-tls-verify=true",
+		"-skip-verify=true",
 		"-router-pool-size=-1",
 	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainExitsOnBadRouterPoolSizeBeforeControlPlane$")
@@ -515,11 +518,94 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 	if err == nil {
 		t.Fatalf("main exited 0 with -router-pool-size=-1; output:\n%s", out)
 	}
-	if !strings.Contains(string(out), "-router-pool-size") {
-		t.Fatalf("expected -router-pool-size error in output, got:\n%s", out)
+	if !strings.Contains(string(out), "-router-pool-size must be >= 0") {
+		t.Fatalf("expected -router-pool-size range error in output, got:\n%s", out)
 	}
 	if got := accepted.Load(); got != 0 {
 		t.Fatalf("control-plane listener accepted %d connection(s) before -router-pool-size was rejected, want 0", got)
+	}
+}
+
+// TestMainDefaultGuestRPCOptions checks WF-9 through main(): when neither
+// -router-pool-size nor -reactive-wake (nor their env vars) is set, main
+// starts with router_pool_size=4 and reactive_wake=false.
+func TestMainDefaultGuestRPCOptions(t *testing.T) {
+	if os.Getenv("GO_WANT_ATE_ENV_API_MAIN") == "1" {
+		flag.CommandLine = flag.NewFlagSet("ate-env-api", flag.ExitOnError)
+		os.Args = strings.Split(os.Getenv("GO_ATE_ENV_API_ARGS"), "\n")
+		main()
+		return
+	}
+
+	ctrlAddr := startControl(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	args := []string{
+		"ate-env-api",
+		"-listen=127.0.0.1:0",
+		"-ateapi=" + ctrlAddr,
+		"-skip-verify=true",
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainDefaultGuestRPCOptions$")
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "ATE_ENV_ROUTER_POOL_SIZE=") || strings.HasPrefix(kv, "ATE_ENV_REACTIVE_WAKE=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env,
+		"GO_WANT_ATE_ENV_API_MAIN=1",
+		"GO_ATE_ENV_API_ARGS="+strings.Join(args, "\n"),
+	)
+	var buf bytes.Buffer
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start main: %v", err)
+	}
+
+	ready := make(chan struct{})
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		sc := bufio.NewScanner(pr)
+		for sc.Scan() {
+			line := sc.Text()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			if strings.Contains(line, "listening on") {
+				select {
+				case <-ready:
+				default:
+					close(ready)
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = pw.Close()
+		<-scanDone
+		t.Fatalf("main did not start listening before timeout; output:\n%s", buf.String())
+	}
+
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	err := cmd.Wait()
+	_ = pw.Close()
+	<-scanDone
+	if err != nil {
+		t.Fatalf("main exited with %v after SIGTERM; output:\n%s", err, buf.String())
+	}
+	out := buf.String()
+	if !strings.Contains(out, "router_pool_size=4 reactive_wake=false") {
+		t.Fatalf("expected default router_pool_size=4 reactive_wake=false in startup log, got:\n%s", out)
 	}
 }
 
