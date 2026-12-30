@@ -278,11 +278,11 @@ entry too.
   error stops the follow without a reopen (outside the model, like `Stopped`), and the disconnect
   and reconnect hooks observe resumable failures that pass the budget check and reopened headers
   without changing the loop state.
-- In `output_resume.dfy` the spools only grow. The guest's pruner (`Tracker.pruneExpired`) removes
-  the spools of an exited process after the retention period or past the retained count, and
-  `ReadSpool` reads a removed spool as an end with no bytes. A follow that has not read each spool
-  to the size it had at the prune then fails with `NotFound` before its exit message (`RS-48`). The
-  model does not cover this.
+- In `output_resume.dfy` the spools only grow. The guest removes the spools of an exited process
+  after the retention period (`Tracker.pruneExpired`) or past the retained count
+  (`Tracker.trimRetained` at each exit, `WF-31`), and `ReadSpool` reads a removed spool as an end
+  with no bytes. A follow that has not read each spool to the size it had at the removal then fails
+  with `NotFound` before its exit message (`RS-48`). The model does not cover this.
 - In `output_resume.dfy` the guest sends no message with no bytes (`outputCursor.send`), so `Send`
   needs at least one byte. The clients count any message as progress, also one with no bytes or with
   an unknown field. `RecvSafe` covers a wire that holds an empty message, and PROGRESS holds for it,
