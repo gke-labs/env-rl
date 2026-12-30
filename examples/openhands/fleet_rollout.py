@@ -23,14 +23,19 @@ The agent-sandbox-rl rollout shape, with the imports changed:
         ...
     fleet.run(rollout)
 
-Environment: SUBSTRATE_ENV_API (ate-env-api host:port, through a port-forward),
+Environment: SUBSTRATE_ENV_API (ate-env-api address, default 127.0.0.1:7777 for
+--api-tls=off. For default --api-tls=podcert, pass https://127.0.0.1:7777 with
+SUBSTRATE_ENV_TLS_CA_FILE and SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc),
 OH_TEMPLATE (the base template with the agent-server layer, see demo.sh),
 OH_SESSION_KEY (the template's session key), OH_IMAGE (digest-pinned task
-image; repeat with commas for several tasks), OH_PROXY_URL (default: http://
-plus SUBSTRATE_ENV_API), OH_API_TOKEN (ate-env-api bearer, when it runs with
+image; repeat with commas for several tasks), OH_PROXY_URL (default:
+SUBSTRATE_ENV_API as-is when it includes a scheme, otherwise http:// plus
+SUBSTRATE_ENV_API), OH_API_TOKEN (ate-env-api bearer, when it runs with
 -auth-token-file), ATESPACE (default ate-env), OH_WARM (idle sandboxes to keep
 per image, default 0). Each rollout runs one command through the agent-server
-and reports it; replace the body with a Conversation or a tool loop.
+and reports it; replace the body with a Conversation or a tool loop. Over TLS, a
+Conversation needs SUBSTRATE_ENV_API=https://ate-env-api.ate-env.svc:7777 and
+SSL_CERT_FILE instead of 127.0.0.1 with a server name (README.md, "TLS").
 """
 
 from __future__ import annotations

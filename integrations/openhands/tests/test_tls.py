@@ -16,12 +16,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.server
+import importlib
+import json
 import logging
 import shutil
 import ssl
 import subprocess
+import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -29,6 +35,7 @@ from ate_env_rl import InfrastructureError, RpcError
 
 from .conftest import IMAGE, SESSION_KEY
 from .fakes import FakeAteEnv, serve
+from .test_demo import DEMO, demo_env
 from .test_workspace import make
 
 
@@ -520,3 +527,104 @@ def test_oh28_alive_api_url_tls_error_is_raised(agent_server, pki, tmp_path, mon
                 assert len(state.received) == received_before
             finally:
                 monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE", raising=False)
+
+
+# -- examples/openhands over TLS ---------------------------------------------
+
+
+class _AgentServer(http.server.BaseHTTPRequestHandler):
+    """The answers demo.sh and run_trajectory.py's ToolRunner need."""
+
+    def _answer(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        keyed = self.path == "/health" or self.headers.get("X-Session-API-Key") == SESSION_KEY
+        body = json.dumps({"ok": True, "stdout": "ran", "exit_code": 0}).encode()
+        self.send_response(200 if keyed else 401)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _answer
+
+    def log_message(self, *args):
+        pass
+
+
+@contextlib.contextmanager
+def _https_server(cert, client_ca=None):
+    """The port of an HTTPS server on 127.0.0.1 with the certificate cert."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(*cert)
+    if client_ca:
+        ctx.load_verify_locations(cafile=client_ca)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AgentServer)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.fixture
+def tool_runner(monkeypatch):
+    """Makes a run_trajectory.ToolRunner on a port of 127.0.0.1."""
+    monkeypatch.syspath_prepend(str(DEMO.parent))
+    module = importlib.import_module("run_trajectory")
+
+    def make_runner(port):
+        workspace = SimpleNamespace(
+            port_url=lambda _: f"https://127.0.0.1:{port}",
+            proxy_headers=dict,
+            file_upload=lambda *a: None,
+            execute_command=lambda *a, **kw: SimpleNamespace(exit_code=0, stdout="", stderr=""),
+        )
+        return module.ToolRunner(workspace, SESSION_KEY)
+
+    return make_runner
+
+
+def test_run_trajectory_tool_runner_uses_the_tls_settings(pki, tls_env, tool_runner):
+    with _https_server(pki["server"]) as port:
+        runner = tool_runner(port)
+        runner.start()
+        assert runner.request("/", {"tool": "file_editor"})["ok"] is True
+
+
+def test_run_trajectory_tool_runner_stops_on_a_tls_error(pki, tls_env, tool_runner):
+    with _https_server(pki["other"]) as port:
+        started = time.monotonic()
+        with pytest.raises(ConnectionError, match="TLS to ate-env-api"):
+            tool_runner(port).start()
+        assert time.monotonic() - started < 30  # not the 120 s wait
+
+
+@pytest.mark.skipif(shutil.which("curl") is None, reason="curl is not installed")
+def test_demo_script_over_mutual_tls(pki, tmp_path):
+    """demo.sh with the real curl: the combined bundle without --key, a path
+    with a colon and a space, the server name, and a proxy variable that does
+    not apply to loopback."""
+    odd = tmp_path / "a:b c"
+    odd.mkdir()
+    bundle = shutil.copy(pki["client-bundle"], odd / "bundle.pem")
+    with _https_server(pki["server"], client_ca=pki["ca"]) as port:
+        env, _ = demo_env(
+            tmp_path,
+            curl=False,
+            API=f"https://127.0.0.1:{port}",
+            NO_PROXY="127.0.0.1,localhost",
+            https_proxy="http://127.0.0.1:1",
+            SUBSTRATE_ENV_TLS_CA_FILE=pki["ca"],
+            SUBSTRATE_ENV_TLS_CLIENT_CERT=str(bundle),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=SERVER_NAME,
+            SESSION_KEY=SESSION_KEY,
+        )
+        # The health loop retries for 10 minutes; a TLS failure must not.
+        res = subprocess.run(["bash", str(DEMO)], env=env, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "HTTP 401" in res.stdout

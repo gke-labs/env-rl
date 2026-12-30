@@ -11,12 +11,31 @@ base template; these scripts assume both.
 | [`codeact_agent.py`](codeact_agent.py) | OpenHands' CodeAct agent in an existing environment, with a model or `--scripted` |
 | [`scripted_llm.py`](scripted_llm.py) | a stand-in model that replays a fixed CodeAct trajectory, for runs without a model |
 | [`run_trajectory.py`](run_trajectory.py), [`oh_tool.py`](oh_tool.py), [`trajectories/`](trajectories) | executes a CodeAct trajectory from outside and records the observations |
-| [`demo.sh`](demo.sh) | registers the base template and drives the agent-server over plain HTTP, one environment per image |
+| [`demo.sh`](demo.sh) | registers the base template and drives the agent-server over HTTP or HTTPS, one environment per image |
 | [`_common.py`](_common.py) | `attach(env_id)`: an `AteEnvWorkspace` on an existing environment, from `API`, `API_TOKEN`, `ATESPACE`, `PORT`, `SESSION_KEY`, `WORKDIR` |
 
 ```bash
 pip install ./clients/python './integrations/openhands[examples]'   # from the repository root
 ```
+
+## TLS
+
+The default address `127.0.0.1:7777` is a port-forward to a deployment made with
+`ate-env manifest --api-tls=off`. The default deployment (`--api-tls=podcert`) serves TLS with a
+certificate for `ate-env-api.ate-env.svc`. Write its trust bundle to `ca.pem` as in the
+[top-level README](../../README.md), and export `SUBSTRATE_ENV_TLS_CA_FILE=$PWD/ca.pem`. The
+address depends on the script:
+
+| script | address | also set |
+|---|---|---|
+| `demo.sh`, `run_trajectory.py`, `fleet_rollout.py` | `https://127.0.0.1:7777` | `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc` |
+| `convo_with_ate_env.py`, `codeact_agent.py`, and `fleet_rollout.py` with a `Conversation` | `https://ate-env-api.ate-env.svc:7777`, with that name on `127.0.0.1` in `/etc/hosts` | `SSL_CERT_FILE`: the system roots plus `ca.pem` (on a Python built by Nix, also `NIX_SSL_CERT_FILE`) |
+
+The second group opens the event WebSocket of a `RemoteConversation`. The SDK opens it with Python's
+default TLS context, which ignores `SUBSTRATE_ENV_TLS_*` and checks the host in the URL, so
+`https://127.0.0.1:7777` fails there. The
+[package README](../../integrations/openhands/README.md) has the commands for this setup. The
+address is in `API`, or in `SUBSTRATE_ENV_API` for `fleet_rollout.py`.
 
 ## A conversation and the CodeAct agent
 
@@ -34,7 +53,8 @@ SESSION_KEY=<key> LLM_API_KEY=<key> [LLM_MODEL=<litellm model>] [LLM_BASE_URL=<u
 
 It creates an environment from `ATE_ENV_TEMPLATE` (default `oh-agent-server`) with `TASK_IMAGE`
 (default: the template's image) through ate-env-api at `API`, and deletes it at the end. Set
-`API_TOKEN` when ate-env-api runs with `-auth-token-file`.
+`API_TOKEN` when ate-env-api runs with `-auth-token-file`. For a deployment with TLS, see
+[TLS](#tls): this script and `codeact_agent.py` need `API=https://ate-env-api.ate-env.svc:7777`.
 
 The CodeAct agent, OpenHands' default agent (terminal, file editor, task tracker, finish) running on
 the agent-server inside an existing environment:
@@ -121,10 +141,10 @@ On the SWE-bench `django__django-11099` image (username validators accept a trai
 hidden test change for that instance and runs the target tests with the fix (`OK`) and with the fix
 stashed (`FAILED (failures=2)`).
 
-## The plain-HTTP demo
+## The HTTP demo
 
-`demo.sh` registers the base template and checks the agent-server over plain HTTP for a list of
-images:
+`demo.sh` registers the base template and checks the agent-server over HTTP or HTTPS for a list of
+images (`API`, default `127.0.0.1:7777`; see [TLS](#tls)):
 
 ```bash
 kubectl -n ate-env port-forward deploy/ate-env-api 7777:7777 &
@@ -137,9 +157,11 @@ examples/openhands/demo.sh
 It also takes `BASE_IMAGE` (the glibc image the base template runs in, default a pinned
 `debian:bookworm-slim`), `PORT`, `AGENT_SERVER_ENV` (extra `NAME=VALUE` settings), `COMMAND`,
 `WORKDIR`, `API_TOKEN` (when ate-env-api runs with `-auth-token-file`) and `KEEP=1` (leave the
-environments up for the SDK scripts); see its header. Set `SNAPSHOTS_BUCKET` only on a cluster with
-Substrate's `PerTemplateSnapshotLocation` preview gate on, to give the templates a snapshot location
-of their own; otherwise the cluster's location applies. It exits 1 if any agent-server did not
+environments up for the SDK scripts); see its header. `SUBSTRATE_ENV_TLS_CLIENT_CERT` is one PEM
+file with the certificate chain and the key, and excludes `API_TOKEN`. Before it changes a template,
+the demo checks these settings and that ate-env-api answers at `API`. Set `SNAPSHOTS_BUCKET` only on
+a cluster with Substrate's `PerTemplateSnapshotLocation` preview gate on, to give the templates a
+snapshot location of their own; otherwise the cluster's location applies. It exits 1 if any agent-server did not
 answer, did not answer 401 to its call without the key, or if a command that ate-env-api starts in
 an environment sees the session key.
 
@@ -181,8 +203,9 @@ SUBSTRATE_ENV_API=127.0.0.1:7777 OH_TEMPLATE=oh-agent-server OH_SESSION_KEY=<key
 
 `OH_WARM` keeps that many idle sandboxes per image (`set_pool_replicas`); `OH_API_TOKEN` is the
 ate-env-api bearer when the API runs with `-auth-token-file`. `OH_PROXY_URL` is the port proxy
-base URL (default: `http://` and `SUBSTRATE_ENV_API`), and `ATESPACE` the atespace (default
-`ate-env`).
+base URL (default: `SUBSTRATE_ENV_API` as-is when it includes a scheme, otherwise `http://` and
+`SUBSTRATE_ENV_API`), and `ATESPACE` the atespace (default `ate-env`). For a deployment with TLS, see
+[TLS](#tls); the address changes when a rollout opens a `Conversation`.
 
 ## Limits
 

@@ -14,7 +14,12 @@
 
 """Shared by the examples: a workspace attached to an existing environment.
 
-Environment: ``API`` (ate-env-api address, default 127.0.0.1:7777),
+Environment: ``API`` (ate-env-api address, default ``127.0.0.1:7777`` for
+``--api-tls=off``; for the default ``--api-tls=podcert`` see "TLS" in
+README.md: ``run_trajectory.py`` accepts ``https://127.0.0.1:7777`` with
+``SUBSTRATE_ENV_TLS_CA_FILE`` and ``SUBSTRATE_ENV_TLS_SERVER_NAME``, but
+``codeact_agent.py`` opens a WebSocket that ignores both and needs
+``https://ate-env-api.ate-env.svc:7777`` and ``SSL_CERT_FILE``),
 ``API_TOKEN`` (ate-env-api's bearer token, when it runs with
 ``-auth-token-file``), ``ATESPACE`` (default ate-env), ``PORT`` (agent-server
 port, default 8000), ``SESSION_KEY`` (the template's
