@@ -325,7 +325,7 @@ func (s *Service) WriteProcessInput(stream grpc.ClientStreamingServer[ateenvv1al
 			}
 		}
 		if req.GetClose() {
-			if err := s.tracker.CloseInput(processID); err != nil {
+			if err := s.tracker.CloseInputContext(stream.Context(), processID); err != nil {
 				return rpcError(err, processID)
 			}
 		}

@@ -79,8 +79,9 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   closed (`os.ErrClosed`), and returns `nil` on the timeout (`#37`). The token is a channel, and the
   write has a deadline that the caller's context sets when it ends, so a `WriteProcessInput` stream
   to a process that reads none of its stdin returns within `reapWaitTimeout` of a cancel, whether it
-  waits for the token or for room in the pipe or the PTY (`WF-30`). `CloseInput` waits at most
-  `eotWaitTimeout` (500 ms) for room for EOT on a PTY.
+  waits for the token or for room in the pipe or the PTY (`WF-30`). `CloseInputContext` honors `ctx`
+  while waiting for the token or for EOT room on a PTY, and `CloseInput` / `CloseInputContext` wait
+  at most `eotWaitTimeout` (500 ms) for room for EOT on a PTY.
 
 ## Server networking and Substrate boundaries
 

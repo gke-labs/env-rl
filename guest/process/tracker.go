@@ -1038,6 +1038,16 @@ const eotWaitTimeout = reapWaitTimeout / 2
 // returns an error that wraps context.DeadlineExceeded and leaves stdin
 // open, so that a later CloseInput can deliver EOT.
 func (t *Tracker) CloseInput(processID string) error {
+	return t.CloseInputContext(context.Background(), processID)
+}
+
+// CloseInputContext closes the stdin of a process, delivering EOF, while
+// honoring ctx while waiting for the stdin token or for room in a PTY's
+// terminal input queue (WF-30). It is idempotent. On a PTY whose terminal
+// input queue stays full for eotWaitTimeout while ctx remains active, it
+// returns an error that wraps context.DeadlineExceeded and leaves stdin open,
+// so that a later CloseInputContext can deliver EOT.
+func (t *Tracker) CloseInputContext(ctx context.Context, processID string) error {
 	state, err := t.Get(processID)
 	if err != nil {
 		return err
@@ -1045,8 +1055,13 @@ func (t *Tracker) CloseInput(processID string) error {
 	if state.stdin == nil {
 		return ErrNoStdin
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	_ = state.lockStdin(context.Background())
+	if err := state.lockStdin(ctx); err != nil {
+		return err
+	}
 	defer state.unlockStdin()
 	if state.stdinClosed {
 		return nil
@@ -1055,9 +1070,12 @@ func (t *Tracker) CloseInput(processID string) error {
 		// On a PTY, ptmx is shared with output reading and Resize; deliver
 		// EOT (Ctrl-D) rather than closing the master fd prematurely. A
 		// process that reads none of its input can keep the queue full.
-		ctx, cancel := context.WithTimeout(context.Background(), eotWaitTimeout)
+		eotCtx, cancel := context.WithTimeout(ctx, eotWaitTimeout)
 		defer cancel()
-		if _, err := state.writeStdin(ctx, []byte{0x04}); errors.Is(err, os.ErrDeadlineExceeded) {
+		if _, err := state.writeStdin(eotCtx, []byte{0x04}); errors.Is(err, os.ErrDeadlineExceeded) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("delivering EOT: the terminal input queue stayed full for %v: %w", eotWaitTimeout, context.DeadlineExceeded)
 		}
 		// As before WF-30, another error (reap closed ptmx) marks stdin

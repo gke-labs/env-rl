@@ -34,7 +34,7 @@ import (
 	"time"
 	"unsafe"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -575,4 +575,138 @@ func TestWF30CancelWhileQueuedBehindBlockedWrite(t *testing.T) {
 	}
 	cancelBlocked()
 	<-blocked.done
+}
+
+// TestWF30CloseOnlyCancelWhileQueuedBehindBlockedWrite verifies that a
+// WriteProcessInput stream carrying only close=true returns within
+// reapWaitTimeout when its context is canceled while waiting for the stdin
+// token behind a blocked write, without marking stdin closed.
+func TestWF30CloseOnlyCancelWhileQueuedBehindBlockedWrite(t *testing.T) {
+	tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	returned := make(chan time.Time, 8)
+	server := grpc.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		err := handler(srv, ss)
+		if info.FullMethod == ateenvv1alpha.ProcessService_WriteProcessInput_FullMethodName {
+			returned <- time.Now()
+		}
+		return err
+	}))
+	ateenvv1alpha.RegisterProcessServiceServer(server, NewService(tracker))
+	lis := bufconn.Listen(1 << 20)
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(server.Stop)
+
+	conn, err := grpc.NewClient("passthrough://bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client := ateenvv1alpha.NewProcessServiceClient(conn)
+
+	dir := t.TempDir()
+	started := start(t, client, &ateenvv1alpha.StartProcessRequest{
+		Command: []string{"sh", "-c", wf30Script},
+		Cwd:     dir,
+		Stdin:   true,
+	})
+	id := started.GetProcessId()
+	t.Cleanup(func() { _ = syscall.Kill(-int(started.GetPid()), syscall.SIGKILL) })
+	wf30Await(t, filepath.Join(dir, "ready"), 0, func(int64) bool { return true })
+
+	// Fill the 64 KiB stdin pipe with a 1 MiB write so the first stream holds
+	// the stdin token inside writeStdin.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	in1, err := client.WriteProcessInput(ctx1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in1.Send(&ateenvv1alpha.WriteProcessInputRequest{
+		ProcessId: id,
+		Data:      bytes.Repeat([]byte("A"), 1<<20),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for wf30PipeBytes(t, int(started.GetPid())) < 4096 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first write did not fill the pipe")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Send a close-only stream that queues behind in1's token, then cancel it.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	in2, err := client.WriteProcessInput(ctx2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in2.Send(&ateenvv1alpha.WriteProcessInputRequest{ProcessId: id, Close: true}); err != nil {
+		t.Fatal(err)
+	}
+	close2Done := make(chan error, 1)
+	go func() {
+		_, err := in2.CloseAndRecv()
+		close2Done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-returned:
+		t.Fatal("a WriteProcessInput handler returned before cancellation")
+	default:
+	}
+
+	cancelAt := time.Now()
+	cancel2()
+	select {
+	case at := <-returned:
+		if took := at.Sub(cancelAt); took > reapWaitTimeout {
+			t.Fatalf("close-only handler returned %v after cancel, want at most %v", took, reapWaitTimeout)
+		}
+	case <-time.After(reapWaitTimeout + 2*time.Second):
+		t.Fatalf("close-only handler still waiting %v after cancel", time.Since(cancelAt))
+	}
+	select {
+	case err := <-close2Done:
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("close-only CloseAndRecv = %v (code %v), want Canceled", err, status.Code(err))
+		}
+	case <-time.After(reapWaitTimeout):
+		t.Fatal("close-only CloseAndRecv did not finish after handler returned")
+	}
+
+	// The blocked writer should still be running until its own cancel.
+	select {
+	case <-returned:
+		t.Fatal("the blocked write returned before its own cancel")
+	default:
+	}
+	cancel1()
+	_, _ = in1.CloseAndRecv()
+	select {
+	case <-returned:
+	case <-time.After(reapWaitTimeout + 2*time.Second):
+		t.Fatal("the blocked write handler did not return after cancel")
+	}
+
+	// The canceled close-only stream must not have marked stdin closed.
+	in3, err := client.WriteProcessInput(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in3.Send(&ateenvv1alpha.WriteProcessInputRequest{ProcessId: id, Close: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in3.CloseAndRecv(); err != nil {
+		t.Fatalf("follow-up close-only WriteProcessInput = %v, want nil", err)
+	}
 }
