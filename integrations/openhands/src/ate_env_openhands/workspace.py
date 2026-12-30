@@ -183,7 +183,8 @@ def _rebuild_health_timeout_error(
     status: str | None,
     retryable: bool | None,
     reason: str | None,
-    has_timeout_cause: bool = False,
+    cause: BaseException | None = None,
+    cause_is_timeout: bool = False,
 ) -> HealthTimeoutError:
     err = cls(
         message,
@@ -192,8 +193,12 @@ def _rebuild_health_timeout_error(
         retryable=retryable,
         reason=reason,
     )
-    if has_timeout_cause:
-        err.__cause__ = TimeoutError(message)
+    if cause is not None:
+        # Pickle protocols 0-2 map builtin TimeoutError to OSError via
+        # _compat_pickle; restore TimeoutError with its original args.
+        if cause_is_timeout and type(cause) is OSError:
+            cause = TimeoutError(*cause.args)
+        err.__cause__ = cause
     return err
 
 
@@ -237,7 +242,8 @@ class HealthTimeoutError(SandboxStartError, RuntimeError):
                 self.status,
                 self.retryable,
                 self.reason,
-                isinstance(self.__cause__, TimeoutError),
+                self.__cause__,
+                type(self.__cause__) is TimeoutError,
             ),
         )
 
@@ -797,13 +803,13 @@ class _LostSandboxTransport(httpx.BaseTransport):
             return self._wrap_response(resp)
 
         consecutive_5xx = 0
-        if ws is not None and ws.probe_on_persistent_5xx:
+        if code < 500:
             with self._state_lock:
-                if code in _PERSISTENT_5XX_STATUSES:
-                    self._consecutive_5xx += 1
-                    consecutive_5xx = self._consecutive_5xx
-                elif code < 500:
-                    self._consecutive_5xx = 0
+                self._consecutive_5xx = 0
+        elif ws is not None and ws.probe_on_persistent_5xx and code in _PERSISTENT_5XX_STATUSES:
+            with self._state_lock:
+                self._consecutive_5xx += 1
+                consecutive_5xx = self._consecutive_5xx
 
         media_type = _media_type(resp)
         if code in _AMBIGUOUS_STATUSES:
@@ -1523,10 +1529,16 @@ class AteEnvWorkspace(RemoteWorkspace):
 
     def _reset_persistent_5xx(self) -> None:
         client = self._client
-        transport = getattr(client, "_transport", None) if client is not None else None
-        if isinstance(transport, _LostSandboxTransport):
-            with transport._state_lock:
-                transport._consecutive_5xx = 0
+        if client is None:
+            return
+        transports: list[Any] = [getattr(client, "_transport", None)]
+        mounts = getattr(client, "_mounts", None)
+        if isinstance(mounts, dict):
+            transports.extend(mounts.values())
+        for transport in transports:
+            if isinstance(transport, _LostSandboxTransport):
+                with transport._state_lock:
+                    transport._consecutive_5xx = 0
 
     def assert_alive(
         self,
@@ -1540,9 +1552,11 @@ class AteEnvWorkspace(RemoteWorkspace):
         requires ``EnvironmentStatus.RUNNING`` and ``GuestProbe.REACHABLE``,
         verifies non-empty ``(uid, guest_boot_id)`` identity when
         ``require_identity=True``, and checks ``GET /health`` within one shared
-        monotonic ``timeout`` budget. Neither ``ProbeEnvironment`` nor
-        ``/health`` reads the task rootfs; callers must still inspect
-        patch-extraction exit status and errors for live-guest rootfs ``EIO``.
+        monotonic ``timeout`` budget (note: ``httpx.Timeout(remaining)`` applies
+        per phase rather than as a hard wall-clock cap on slow-drip responses).
+        Neither ``ProbeEnvironment`` nor ``/health`` reads the task rootfs;
+        callers must still inspect patch-extraction exit status and errors for
+        live-guest rootfs ``EIO``.
 
         Notes:
             - Callers must call ``resume()`` before ``assert_alive()`` on a
@@ -1565,11 +1579,11 @@ class AteEnvWorkspace(RemoteWorkspace):
             timeout_f = float(timeout)
         except OverflowError as exc:
             raise ValueError(
-                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}], got {timeout!r}"
+                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}]"
             ) from exc
         if not math.isfinite(timeout_f) or timeout_f <= 0.0 or timeout_f > _MAX_TIMEOUT_S:
             raise ValueError(
-                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}], got {timeout!r}"
+                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}], got {timeout_f!r}"
             )
         verify = self._verify()
         where = f"environment {self.atespace}/{self.env_id}"
@@ -1582,8 +1596,8 @@ class AteEnvWorkspace(RemoteWorkspace):
             )
             self._record_infra_error(err)
             raise err
-        deadline = time.monotonic() + timeout_f
         client = self._ate()
+        deadline = time.monotonic() + timeout_f
         try:
             result = self._call(
                 client.probe(self.env_id, atespace=self.atespace, timeout=timeout_f),
@@ -1651,28 +1665,10 @@ class AteEnvWorkspace(RemoteWorkspace):
                 )
                 self._record_infra_error(err)
                 raise err
-            if result.guest != GuestProbe.REACHABLE:
-                err = SandboxLostError(
-                    f"{where} guest probe is not reachable ({result.guest.name})",
-                    sandbox_id=self.env_id,
-                    status=f"GuestProbe.{result.guest.name}",
-                    reason="unreachable",
-                )
-                self._record_infra_error(err)
-                raise err
             with _IDENTITY_LOCK:
                 has_baseline = bool(
                     self._initial_identity_recorded and self._uid and self._guest_boot_id
                 )
-            if require_identity and not has_baseline:
-                err = SandboxUnavailableError(
-                    f"{where} has no recorded startup identity (uid/guest_boot_id); "
-                    "refusing to trust unverified sandbox for grading",
-                    sandbox_id=self.env_id,
-                    status="missing_baseline_identity",
-                )
-                self._record_infra_error(err)
-                raise err
             uid_mismatch, boot_mismatch = self._record_and_compare_identity(
                 result.uid, result.guest_boot_id
             )
@@ -1691,6 +1687,24 @@ class AteEnvWorkspace(RemoteWorkspace):
                     sandbox_id=self.env_id,
                     status="boot_id_mismatch",
                     reason="restarted",
+                )
+                self._record_infra_error(err)
+                raise err
+            if result.guest != GuestProbe.REACHABLE:
+                err = SandboxLostError(
+                    f"{where} guest probe is not reachable ({result.guest.name})",
+                    sandbox_id=self.env_id,
+                    status=f"GuestProbe.{result.guest.name}",
+                    reason="unreachable",
+                )
+                self._record_infra_error(err)
+                raise err
+            if require_identity and not has_baseline:
+                err = SandboxUnavailableError(
+                    f"{where} has no recorded startup identity (uid/guest_boot_id); "
+                    "refusing to trust unverified sandbox for grading",
+                    sandbox_id=self.env_id,
+                    status="missing_baseline_identity",
                 )
                 self._record_infra_error(err)
                 raise err
@@ -2131,8 +2145,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         logger.info("Resuming environment %s/%s", self.atespace, self.env_id)
         if self._has_credential():
             self._set_host()
-        self._reset_persistent_5xx()
         self._wait_for_health(timeout=self.health_check_timeout, strict=False)
+        self._reset_persistent_5xx()
 
     def __enter__(self) -> AteEnvWorkspace:
         return self

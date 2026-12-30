@@ -355,14 +355,18 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   For fleet callers, `alive` does not mark a `SandboxHandle` for deletion on recycle. Call
   `handle.is_alive()` or `handle.is_alive_async()` to mark an unhealthy handle so
   `fleet.recycle(handle)` deletes it instead of pooling it.
-- `assert_alive(timeout=ALIVE_PROBE_TIMEOUT, require_identity=True)` (and its pre-grading alias
-  `ensure_alive_for_grading(timeout=ALIVE_PROBE_TIMEOUT)`, `OH-49`) runs `Client.probe` and
-  `GET /health` under one shared monotonic `timeout` budget and raises typed `InfrastructureError`
-  on failure. It fails closed on `UNIMPLEMENTED`, rejects non-`RUNNING` states with
-  `SandboxUnavailableError` (call `resume()` first for suspended/paused sandboxes), requires
-  `GuestProbe.REACHABLE`, and enforces recorded startup `(uid, guest_boot_id)` identity when
-  `require_identity=True` (raising `SandboxUnavailableError` on missing identity and
-  `SandboxLostError` on mismatch). Neither `ProbeEnvironment` nor `/health` reads the task rootfs,
+- `assert_alive(*, timeout=5.0, require_identity=True)` (and its pre-grading alias
+  `ensure_alive_for_grading(*, timeout=5.0)`, defaulting to `workspace.ALIVE_PROBE_TIMEOUT` = 5 s,
+  `OH-49`) runs `Client.probe` and `GET /health` under one shared monotonic `timeout` budget and
+  raises typed `InfrastructureError` on failure (`httpx.get` applies the remaining budget per socket
+  phase/read, and a late 2xx past `deadline` still raises `SandboxUnavailableError`; `timeout < 3 s`
+  sits below the server's `DefaultProbeRunningBudget` of 3 s). It fails closed on `UNIMPLEMENTED`,
+  rejects non-`RUNNING` states with `SandboxUnavailableError` (call `resume()` first for
+  suspended/paused sandboxes), checks recorded `(uid, guest_boot_id)` mismatches (`SandboxLostError`)
+  and `GuestProbe.REACHABLE` (`SandboxLostError`), and enforces recorded startup identity when
+  `require_identity=True` (raising `SandboxUnavailableError` on missing identity; passing
+  `require_identity=False` skips missing-identity rejection while still raising `SandboxLostError`
+  on a kept-identity mismatch). Neither `ProbeEnvironment` nor `/health` reads the task rootfs,
   so callers must still check patch-extraction exit status and errors for live-guest rootfs `EIO`.
   Like `alive`, `assert_alive()` does not mark a `SandboxHandle` for deletion on recycle.
 - Requests through `workspace.client` classify a lost sandbox with zero retries. A crashed
