@@ -20,11 +20,18 @@ anywhere; the pool logic is exercised against a fake client that records creates
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
 
 import pytest
+
+EXAMPLE = Path(__file__).resolve().parents[1]
+CA_FILE = "/run/servicedns-ca/trust-bundle.pem"
 
 
 def _install_stubs():
@@ -79,11 +86,13 @@ class FakeClient:
     deleted: list[str] = []
     script: list[tuple[int, str]] = []
     auth_tokens: list = []
+    endpoints: list[str] = []
     fail_create = False
 
     def __init__(self, endpoint, auth_token=None):
         self.endpoint = endpoint
         FakeClient.auth_tokens.append(auth_token)
+        FakeClient.endpoints.append(endpoint)
 
     async def create(self, env_id, rootfs_image=None):
         if FakeClient.fail_create:
@@ -109,7 +118,7 @@ def tool_module(monkeypatch):
     import ate_env_tool
 
     FakeClient.created, FakeClient.deleted, FakeClient.script, FakeClient.auth_tokens = [], [], [], []
-    FakeClient.fail_create = False
+    FakeClient.endpoints, FakeClient.fail_create = [], False
     ate_env_tool._POOLS.clear()
     yield ate_env_tool
     ate_env_tool._POOLS.clear()
@@ -203,5 +212,89 @@ def test_default_endpoint_uses_https_and_allows_plaintext_override(tool_module):
         tool_module.AteEnvCodeTool({"endpoint": "ate-env-api.ate-env.svc:7777"}, {}).endpoint
         == "ate-env-api.ate-env.svc:7777"
     )
-    tool_cfg = (Path(__file__).resolve().parents[1] / "tool_config.yaml").read_text(encoding="utf-8")
-    assert f'endpoint: "{expected}"' in tool_cfg
+    assert _endpoints((EXAMPLE / "tool_config.yaml").read_text(encoding="utf-8")) == [expected]
+    asyncio.run(tool_module.AteEnvCodeTool({}, {}).code_interpreter("print(1)"))
+    assert FakeClient.endpoints == [expected], "the client dials the default endpoint"
+
+
+def _endpoints(tool_cfg):
+    """The active (not commented out) endpoint values of a tool_config.yaml."""
+    return re.findall(r'^\s*endpoint:\s*"([^"]+)"', tool_cfg, re.M)
+
+
+def _active(text):
+    """text without YAML comments."""
+    return "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in text.splitlines())
+
+
+def _jobs(manifest):
+    jobs = [d for d in _active(manifest).split("\n---\n") if "kind: Job" in d]
+    assert len(jobs) == 2, "head and worker"
+    return jobs
+
+
+def _deploy(tmp_path, *args, **env):
+    """Run deploy.sh with a kubectl that records its arguments and stdin; returns (result, calls, files)."""
+    bindir, out = tmp_path / "bin", tmp_path / "out"
+    bindir.mkdir()
+    out.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(f"""#!{shutil.which("bash")}
+echo "$*" >> "$OUT/calls"
+case "$*" in
+  *"create configmap"*)
+    for a in "$@"; do case "$a" in --from-file=tool_config.yaml=*) cat "${{a#*=*=}}" > "$OUT/tool_config.yaml" ;; esac; done ;;
+  *"create secret"*) cat > "$OUT/token" ;;
+  *" apply "*) cat >> "$OUT/applied.yaml" ;;
+esac
+""")
+    kubectl.chmod(0o755)
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("API_TLS", "GPU_POOL", "GPU_TOLERATIONS", "KUBECTL_ATE", "ENV_PREFIX")
+            and not k.startswith("SUBSTRATE_ENV_")}
+    base.update(PATH=f"{bindir}{os.pathsep}{base['PATH']}", OUT=str(out), KUBE_CONTEXT="test", **env)
+    res = subprocess.run(["bash", str(EXAMPLE / "deploy.sh"), *args], env=base, capture_output=True, text=True, timeout=60)
+    files = {p.name: p.read_text() for p in out.iterdir()}
+    return res, files.pop("calls", ""), files
+
+
+def test_both_jobs_trust_the_servicedns_bundle():
+    for job in _jobs((EXAMPLE / "job-fully-async.yaml").read_text(encoding="utf-8")):
+        assert f'{{name: SUBSTRATE_ENV_TLS_CA_FILE, value: "{CA_FILE}"}}' in job
+        assert "{name: servicedns-ca, mountPath: /run/servicedns-ca, readOnly: true}" in job
+        assert "- {name: servicedns-ca, projected: {sources: [{clusterTrustBundle: {" in job
+        assert "signerName: servicedns.podcert.ate.dev/identity" in job
+        assert "labelSelector: {matchLabels: {podcert.ate.dev/canarying: live}}, path: trust-bundle.pem" in job
+        assert "name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: verl-qwen3-1p7b-fully-async-substrate-token" in job
+
+
+def test_deploy_up_defaults_to_tls_and_forwards_the_token(tmp_path):
+    res, calls, files = _deploy(tmp_path, "up", SUBSTRATE_ENV_AUTH_TOKEN="s3cret")
+    assert res.returncode == 0, res.stderr
+    assert _endpoints(files["tool_config.yaml"]) == ["https://ate-env-api.ate-env.svc:7777"]
+    for job in _jobs(files["applied.yaml"]):
+        assert CA_FILE in job and "clusterTrustBundle" in job
+    assert files["token"] == "s3cret"
+    assert "s3cret" not in calls, "the token is not on a command line"
+
+
+def test_deploy_up_with_api_tls_off_is_plaintext_without_tls_settings(tmp_path):
+    res, calls, files = _deploy(tmp_path, "up", API_TLS="off")
+    assert res.returncode == 0, res.stderr
+    assert _endpoints(files["tool_config.yaml"]) == ["ate-env-api.ate-env.svc:7777"]
+    for job in _jobs(files["applied.yaml"]):
+        assert "servicedns" not in job and "SUBSTRATE_ENV_TLS" not in job
+        assert "mountPath: /dev/shm" in job and "sizeLimit: 64Gi" in job
+    assert "create secret" not in calls
+
+
+def test_deploy_rejects_an_unknown_api_tls_mode(tmp_path):
+    res, calls, _ = _deploy(tmp_path, "up", API_TLS="secret")
+    assert res.returncode == 2 and "API_TLS must be podcert or off" in res.stderr
+    assert calls == ""
+
+
+def test_deploy_down_deletes_the_token_secret(tmp_path):
+    res, calls, _ = _deploy(tmp_path, "down")
+    assert res.returncode == 0, res.stderr
+    assert "delete secret verl-qwen3-1p7b-fully-async-substrate-token --ignore-not-found" in calls

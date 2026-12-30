@@ -15,20 +15,25 @@ bundled from this checkout by `deploy.sh`; validated at `eedeb63`), model and da
   `ate-env` per the Quickstart (which puts `ate-env-api` on the router's allow-list), with
   template `default-template` whose golden bake succeeded (`kubectl-ate get actor-template
   -a ate-env` shows a GOLDEN TAG, not ERROR; delete and recreate it otherwise). If
-  `ate-env-api` requires a caller token, export
-  `SUBSTRATE_ENV_AUTH_TOKEN` in the pods; the tool and the probe send it as the bearer token.
-  `tool_config.yaml` and `AteEnvCodeTool` default `endpoint` to
-  `https://ate-env-api.ate-env.svc:7777` (TLS, matching `ate-env manifest --api-tls=podcert`).
-  Mount the servicedns trust bundle and set `SUBSTRATE_ENV_TLS_CA_FILE` in the pods. Against a
-  cluster running `ate-env manifest --api-tls=off`, set `endpoint` to
-  `ate-env-api.ate-env.svc:7777` in `tool_config.yaml` and leave `SUBSTRATE_ENV_TLS_*` unset.
+  `ate-env-api` requires a caller token (the `ate-env manifest` default), export
+  `SUBSTRATE_ENV_AUTH_TOKEN` before `deploy.sh up`: it goes to both pods through a Secret, and the
+  tool and the probe send it as the bearer token.
+- TLS to `ate-env-api`: `tool_config.yaml` and `AteEnvCodeTool` default `endpoint` to
+  `https://ate-env-api.ate-env.svc:7777`, for the default `ate-env manifest --api-tls=podcert`.
+  Both Jobs in `job-fully-async.yaml` project the servicedns `ClusterTrustBundle` (signer
+  `servicedns.podcert.ate.dev/identity`, label `podcert.ate.dev/canarying: live`) at
+  `/run/servicedns-ca/trust-bundle.pem` and set `SUBSTRATE_ENV_TLS_CA_FILE` to it. Against a
+  cluster that runs `ate-env manifest --api-tls=off`, run `API_TLS=off ./deploy.sh up`: it drops
+  `https://` from the endpoint and the bundle and `SUBSTRATE_ENV_TLS_CA_FILE` from both Jobs. If you
+  apply `job-fully-async.yaml` yourself, remove the lines that end in `# api-tls` and the `https://`
+  in `tool_config.yaml`. `--api-tls=secret` has a CA of its own, which the Jobs do not mount.
 - Two GKE GPU nodes with 8 GPUs each (validated on a3-ultragpu-8g / H200).
   Standard `nvidia.com/gpu` taint is tolerated; extra taints go in
   `GPU_TOLERATIONS`.
 - CPU for the environments: the run keeps 64 environments (2 CPU / 4 GiB
   limits each) on Substrate's workers, which schedule on untainted nodes.
 - GPU pod egress to GitHub, PyPI and Hugging Face; `kubectl` rights for Jobs,
-  Services and ConfigMaps in `default`. No Ray operator needed.
+  Services, ConfigMaps and Secrets in `default`. No Ray operator needed.
 
 ## Run
 
@@ -36,6 +41,8 @@ bundled from this checkout by `deploy.sh`; validated at `eedeb63`), model and da
 export KUBE_CONTEXT=<context>          # or PROJECT_ID ZONE CLUSTER
 # export GPU_POOL=<node-pool>          # pin GPU pods to a pool (default: any GPU node)
 # export GPU_TOLERATIONS=key=value     # extra NoSchedule taints on GPU nodes
+# export API_TLS=off                   # ate-env-api deployed with --api-tls=off (default: podcert)
+# export SUBSTRATE_ENV_AUTH_TOKEN=...  # caller token of ate-env-api
 # export KUBECTL_ATE=<path>            # lets up/down delete leftover environments
 ./deploy.sh up
 ./deploy.sh logs

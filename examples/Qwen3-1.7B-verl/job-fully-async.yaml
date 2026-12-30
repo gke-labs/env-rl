@@ -17,6 +17,9 @@
 # hosts; verl's trainer pool and rollout pool are each sized to a full node (8 GPUs, STRICT_PACK
 # placement groups), so the trainer lands on one machine and the vLLM rollout engines on the other.
 # deploy.sh fills the node selector (GPU_POOL) and extra tolerations (GPU_TOLERATIONS) placeholders below.
+# Both pods call ate-env-api (the head probes it, the rollout workers run tool calls), so both trust the
+# servicedns ClusterTrustBundle that signs its certificate. `API_TLS=off ./deploy.sh up` drops the lines that
+# end in "api-tls". SUBSTRATE_ENV_AUTH_TOKEN comes from the Secret deploy.sh creates when it is exported.
 apiVersion: v1
 kind: Service
 metadata: {name: verl-qwen3-1p7b-fully-async-head, namespace: default}
@@ -57,6 +60,8 @@ spec:
         - {name: NGPUS_ROLLOUT, value: "8"}     # rollout pool = the other whole node
         - {name: LOCAL_UPDATES, value: "24"}       # 4 smoke, 24 performance numbers (12 logged steps), 468 full (one epoch); see run_fully_async.sh
         - {name: MODEL_ID, value: "Qwen/Qwen3-1.7B"}
+        - {name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: verl-qwen3-1p7b-fully-async-substrate-token, key: token, optional: true}}}
+        - {name: SUBSTRATE_ENV_TLS_CA_FILE, value: "/run/servicedns-ca/trust-bundle.pem"}   # api-tls
         - {name: NODE_WAIT_S, value: "3600"}       # how long the head waits for the worker node to join
         resources:
           requests: {cpu: "48", memory: "300Gi", nvidia.com/gpu: 8}
@@ -65,6 +70,7 @@ spec:
         - {name: cfg, mountPath: /workspace/cfg}
         - {name: work, mountPath: /workspace}
         - {name: dshm, mountPath: /dev/shm}
+        - {name: servicedns-ca, mountPath: /run/servicedns-ca, readOnly: true}   # api-tls
       volumes:
       - name: cfg
         configMap: {name: verl-qwen3-1p7b-fully-async, defaultMode: 0755}
@@ -72,6 +78,7 @@ spec:
         emptyDir: {}
       - name: dshm
         emptyDir: {medium: Memory, sizeLimit: 64Gi}
+      - {name: servicedns-ca, projected: {sources: [{clusterTrustBundle: {signerName: servicedns.podcert.ate.dev/identity, labelSelector: {matchLabels: {podcert.ate.dev/canarying: live}}, path: trust-bundle.pem}}]}}   # api-tls
 ---
 apiVersion: batch/v1
 kind: Job
@@ -100,6 +107,8 @@ spec:
         - {name: ROLE, value: "worker"}
         - {name: RAY_HEAD_HOST, value: "verl-qwen3-1p7b-fully-async-head.default.svc"}
         - {name: MODEL_ID, value: "Qwen/Qwen3-1.7B"}
+        - {name: SUBSTRATE_ENV_AUTH_TOKEN, valueFrom: {secretKeyRef: {name: verl-qwen3-1p7b-fully-async-substrate-token, key: token, optional: true}}}
+        - {name: SUBSTRATE_ENV_TLS_CA_FILE, value: "/run/servicedns-ca/trust-bundle.pem"}   # api-tls
         resources:
           requests: {cpu: "48", memory: "300Gi", nvidia.com/gpu: 8}
           limits:   {memory: "600Gi", nvidia.com/gpu: 8}
@@ -107,6 +116,7 @@ spec:
         - {name: cfg, mountPath: /workspace/cfg}
         - {name: work, mountPath: /workspace}
         - {name: dshm, mountPath: /dev/shm}
+        - {name: servicedns-ca, mountPath: /run/servicedns-ca, readOnly: true}   # api-tls
       volumes:
       - name: cfg
         configMap: {name: verl-qwen3-1p7b-fully-async, defaultMode: 0755}
@@ -114,3 +124,4 @@ spec:
         emptyDir: {}
       - name: dshm
         emptyDir: {medium: Memory, sizeLimit: 64Gi}
+      - {name: servicedns-ca, projected: {sources: [{clusterTrustBundle: {signerName: servicedns.podcert.ate.dev/identity, labelSelector: {matchLabels: {podcert.ate.dev/canarying: live}}, path: trust-bundle.pem}}]}}   # api-tls
