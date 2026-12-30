@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
+	"github.com/gke-labs/env-rl/internal/ate"
 )
 
 func TestServeHTTPTargetActorHeader(t *testing.T) {

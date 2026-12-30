@@ -19,7 +19,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/tool"
+	"github.com/gke-labs/env-rl/internal/tool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

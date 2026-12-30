@@ -18,8 +18,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

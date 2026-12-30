@@ -31,9 +31,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/internal/apiservice"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 	"google.golang.org/grpc/codes"

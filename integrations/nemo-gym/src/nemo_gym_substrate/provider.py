@@ -15,7 +15,7 @@
 """NeMo Gym sandbox provider backed by Agent Substrate.
 
 Each sandbox is a Substrate actor fronted by the ``ate-env`` API
-(https://github.com/agent-substrate/env), reached through this repo's Python
+(https://github.com/gke-labs/env-rl), reached through this repo's Python
 client, ``ate_env_rl`` (``clients/python``). Environment lifecycle (create, get, delete) goes to
 ``ateenv.v1alpha.EnvironmentService`` on ``ate-env-api``; command execution and
 file transfer go to the ``ProcessService`` / ``FileSystemService`` served by
