@@ -22,6 +22,9 @@ unmodified; the agent-server comes from the base template's runtime layer.
 Prerequisites (see README.md and ../../integrations/openhands/README.md):
   1. ate-env-api reachable, for example
        kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
+     The default API=127.0.0.1:7777 needs ate-env manifest --api-tls=off. For
+     the default --api-tls=podcert, set API=https://ate-env-api.ate-env.svc:7777,
+     SUBSTRATE_ENV_TLS_CA_FILE and SSL_CERT_FILE (README.md, "TLS").
   2. The base template with the agent-server layer, registered once
      (README, "Register the base template").
   3. pip install ./clients/python './integrations/openhands[examples]'

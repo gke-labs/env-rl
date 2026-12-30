@@ -33,7 +33,9 @@ SUBSTRATE_ENV_API as-is when it includes a scheme, otherwise http:// plus
 SUBSTRATE_ENV_API), OH_API_TOKEN (ate-env-api bearer, when it runs with
 -auth-token-file), ATESPACE (default ate-env), OH_WARM (idle sandboxes to keep
 per image, default 0). Each rollout runs one command through the agent-server
-and reports it; replace the body with a Conversation or a tool loop.
+and reports it; replace the body with a Conversation or a tool loop. Over TLS, a
+Conversation needs SUBSTRATE_ENV_API=https://ate-env-api.ate-env.svc:7777 and
+SSL_CERT_FILE instead of 127.0.0.1 with a server name (README.md, "TLS").
 """
 
 from __future__ import annotations

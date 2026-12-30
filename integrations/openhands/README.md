@@ -41,7 +41,7 @@ How it fits together:
 | [`src/ate_env_openhands/`](src/ate_env_openhands) | `AteEnvWorkspace`, `port_url`, the fleet adapters, the `r2egym` re-export, `agent_sandbox_rl` |
 | [`layer/`](layer) | the runtime layer: Dockerfile, hash-locked dependencies, `lock.sh` |
 | [`hack/setup.sh`](hack/setup.sh) | builds and pushes the layer (optional) and registers or prints the `oh-agent-server` base template |
-| [`../../examples/openhands`](../../examples/openhands) | the examples: OpenHands' agent-sandbox example 17, CodeAct, trajectory execution, a plain-HTTP demo, a fleet rollout |
+| [`../../examples/openhands`](../../examples/openhands) | the examples: OpenHands' agent-sandbox example 17, CodeAct, trajectory execution, an HTTP or HTTPS demo, a fleet rollout |
 | [`tests/`](tests) | unit and integration tests: a fake ate-env-api and port proxy in front of a real agent-server |
 
 ## 1. Install
@@ -432,7 +432,7 @@ the repository's other examples:
 | [`convo_with_ate_env.py`](../../examples/openhands/convo_with_ate_env.py) | OpenHands' agent-sandbox example 17 with the workspace line changed |
 | [`codeact_agent.py`](../../examples/openhands/codeact_agent.py) | OpenHands' CodeAct agent in an environment, with a model or `--scripted` |
 | [`run_trajectory.py`](../../examples/openhands/run_trajectory.py) | executes a CodeAct trajectory from outside and records the observations |
-| [`demo.sh`](../../examples/openhands/demo.sh) | registers the base template and drives the agent-server over plain HTTP |
+| [`demo.sh`](../../examples/openhands/demo.sh) | registers the base template and drives the agent-server over HTTP or HTTPS |
 | [`fleet_rollout.py`](../../examples/openhands/fleet_rollout.py) | an agent-sandbox-rl style rollout: `fleet.run` with `make_handle_workspace` |
 
 ## 6. Fleet adapters

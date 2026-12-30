@@ -39,6 +39,7 @@ its files when the script ends.
     SESSION_KEY=<key> python codeact_agent.py --scripted <env-id>
 
 Environment as in _common.py (API, API_TOKEN, ATESPACE, PORT, SESSION_KEY, WORKDIR).
+Over TLS, API must use a name the certificate holds (README.md, "TLS").
 """
 
 from __future__ import annotations
