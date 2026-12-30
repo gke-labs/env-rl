@@ -435,7 +435,7 @@ func (cw *cappedWriter) warnOnce() {
 }
 
 // Start launches a new background process, enforcing concurrency and resource limits.
-func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
+func (t *Tracker) Start(opts StartOptions) (_ *ProcessState, err error) {
 	if len(opts.Command) == 0 {
 		return nil, errors.New("command cannot be empty")
 	}
@@ -457,6 +457,13 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 		t.decrementActive()
 		return nil, fmt.Errorf("creating stdout log: %w", err)
 	}
+	// A start that fails leaves no spool file (WF-29).
+	defer func() {
+		if err != nil {
+			_ = os.Remove(stdoutPath)
+			_ = os.Remove(stderrPath)
+		}
+	}()
 	stderrFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		stdoutFile.Close()
