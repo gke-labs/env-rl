@@ -2090,6 +2090,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
+  non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
+  #415).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first
