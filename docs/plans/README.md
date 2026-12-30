@@ -11,13 +11,15 @@ rules for criteria.
 
 | Plan | Title | Owner | Prefixes |
 | --- | --- | --- | --- |
-| [`ate-env-api`](./ate-env-api/) | ate-env-api: derived templates and their garbage collection, guest wake, probes, environment metadata | sunnylovestiramisu | `AE`, `WF`, `TS`, `EM`, `TG` |
+| [`ate-env-api`](./ate-env-api/) | ate-env-api: derived templates and their garbage collection, guest wake, probes, environment metadata, named snapshots | sunnylovestiramisu | `AE`, `WF`, `TS`, `EM`, `TG`, `SN` |
 | [`caller-auth`](./caller-auth/) | TLS, caller authentication and per-caller authorization | sunnylovestiramisu | `CA` |
 | [`e2b-runtime-support`](./e2b-runtime-support/) | E2B runtime support | tomergee | `E2B` |
 | [`egress-policy`](./egress-policy/) | Per-environment egress policy | sunnylovestiramisu | `EG` |
+| [`file-sha256`](./file-sha256/) | SHA-256 digests on ReadFile and WriteFile | StevenHrovat | `SH` |
 | [`fleet-sdk`](./fleet-sdk/) | Client-only fleet gaps | sunnylovestiramisu | `FL` |
 | [`go-client-parity`](./go-client-parity/) | Go client parity with the Python client | tomergee | none |
 | [`harbor`](./harbor/) | Harbor environment provider | tomergee | `HB` |
+| [`interactive-attach`](./interactive-attach/) | Interactive attach over ate-env | sunnylovestiramisu | `AT` |
 | [`manifest-hardening`](./manifest-hardening/) | Manifest hardening | sunnylovestiramisu | `MH` |
 | [`nemo-gym`](./nemo-gym/) | NeMo Gym sandbox provider | tomergee | `NG` |
 | [`openhands`](./openhands/) | OpenHands integration | tomergee | `OH` |
@@ -29,3 +31,4 @@ rules for criteria.
 | [`telemetry`](./telemetry/) | Telemetry and the OpenTelemetry adapter | tomergee | `AC` |
 | [`tunix`](./tunix/) | Tunix integration | Edwinhr716 | `TX` |
 | [`uni-agent`](./uni-agent/) | uni-agent provider | Edwinhr716 | `UA` |
+| [`verl-integration`](./verl-integration/) | Ray and verl integration, and a framework-agnostic benchmarking job | vicentefb | `VL` |
