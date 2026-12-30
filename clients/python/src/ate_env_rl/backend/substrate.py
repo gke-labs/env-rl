@@ -137,7 +137,7 @@ class _ReleaseClaim:
     count: int
     instance: RawSandboxInstance | None
     teardowns: int = 0
-    state: Literal["current", "untracked", "pending", "stale"] = "current"
+    state: Literal["current", "delete_only", "pending", "stale"] = "current"
 
 
 def _is_store_or_feature_error(
@@ -3368,11 +3368,16 @@ class SubstrateBackendDriver(BackendDriver):
                 and instance._lifetime is claim.instance._lifetime
                 and instance.recycle_count == claim.count
             )
-            claim.state = "current" if same else "stale"
+            if not same:
+                claim.state = "stale"
+            elif instance._lifetime.reaping or instance._lifetime.delete_only:
+                claim.state = "delete_only"
+            else:
+                claim.state = "current"
         elif (count := self._inflight_releases.get(claim.instance_id)) is not None:
             claim.state = "pending" if count == claim.count else "stale"
         else:
-            claim.state = "untracked"
+            claim.state = "delete_only"
 
     @contextmanager
     def _handle_release(self, claim: _ReleaseClaim) -> Iterator[_ReleaseClaim]:
@@ -3432,12 +3437,18 @@ class SubstrateBackendDriver(BackendDriver):
                 self._check_release_claim(claim)
                 if claim.state in ("pending", "stale"):
                     return
+                # A delete may have landed before its response. Never send
+                # another RPC by ID while the reap owns this claim.
+                if claim.instance is not None and claim.instance._lifetime.reaping:
+                    claim.instance._lifetime.delete_only = True
+                    claim.state = "pending"
+                    return
                 if self._has_pending_background_delete_locked(instance_id):
                     claim.state = "pending"
                     return
                 teardowns = claim.teardowns
                 recycle = (
-                    recycle and self._may_pool(teardowns)
+                    recycle and claim.state == "current" and self._may_pool(teardowns)
                     and instance_id not in self._failed_background_deletes
                 )
             instance = self._owned_actors.pop(instance_id, None)
@@ -3617,6 +3628,9 @@ class SubstrateBackendDriver(BackendDriver):
             record_reap_targets(self._reap_targets, run_id, to_reap)
             self._ttl_reap_seq += 1
             reap_seq = self._ttl_reap_seq
+            for owner in owners.values():
+                if owner is not None:
+                    owner._lifetime.reaping += 1
         # The pool is empty now; the gauge follows, so a direct reap (not
         # through a fleet, which also resets it) keeps the two equal (P-9).
         if warm_actors:
@@ -3648,18 +3662,25 @@ class SubstrateBackendDriver(BackendDriver):
                         async with reap_lock:
                             failed_actors.append(aid)
                     with self._lock:
-                        # A release can restore ownership for a later reap
-                        # while this delete is pending (AC-15.5). Its failure
-                        # applies only to the entry we took in our snapshot.
+                        owner = owners[aid]
                         if not failed:
-                            self._record_delete_locked(aid, owners[aid])
-                        elif self._owned_actors.get(aid) is owners[aid]:
-                            self._owned_actors.pop(aid, None)
+                            self._record_delete_locked(aid, owner)
+                        elif owner is not None and self._owned_actors.get(aid) is owner:
+                            if owner._lifetime.delete_only:
+                                # A concurrent release deferred to us. Keep
+                                # its failed delete retryable by any reap.
+                                self._own_for_any_reap(aid, owner)
+                            else:
+                                self._owned_actors.pop(aid, None)
             except BaseException:
                 # Cancelled in delete(), or while it waited for the semaphore.
                 # By close(): no reap follows, so delete the actor in the
                 # background, before the channels close. By anything else:
-                # the actor stays owned as it was, for the next reap.
+                # the actor stays owned for cleanup. A cancelled delete
+                # may have landed. Do not issue further guest commands.
+                owner = owners[aid]
+                if owner is not None:
+                    owner._lifetime.delete_only = True
                 self._delete_unreaped_in_close(aid)
                 raise
 
@@ -3674,6 +3695,11 @@ class SubstrateBackendDriver(BackendDriver):
             for aid in to_reap:
                 self._delete_unreaped_in_close(aid)
             raise
+        finally:
+            with self._lock:
+                for owner in owners.values():
+                    if owner is not None:
+                        owner._lifetime.reaping -= 1
         # A background delete that failed since the last join, or that still
         # runs at the deadline, has the same outcome for the caller as a
         # failed reap delete: the actor may be alive after teardown. Name it

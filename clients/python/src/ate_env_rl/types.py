@@ -1141,6 +1141,8 @@ class _InstanceLifetime:
     """Shared by copies of one claim, never by a newly created namesake."""
 
     deleted: bool = False
+    reaping: int = 0
+    delete_only: bool = False
 
 
 @dataclass

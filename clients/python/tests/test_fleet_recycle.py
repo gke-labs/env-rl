@@ -256,6 +256,41 @@ async def test_fl11_reap_between_commands_preserves_new_fork(
         assert ("ate-env", old.sandbox_id) in fakes.environments.environments
 
 
+@pytest.mark.parametrize("store", [True, False])
+async def test_fl11_pending_reap_preserves_new_fork(fake_stack, lifecycle_rpc_spy, monkeypatch, store):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = store
+    config = FleetConfig(endpoint=client.endpoint, recycle_reset="clean", recycle_verify="check")
+    async with (
+        AsyncSandboxFleet(config) as fleet,
+        AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, run_id="other")) as other,
+    ):
+        seed = await other.acquire(TASK)
+        old = await fleet.acquire(TASK)
+        delete = fleet.backend.client.delete
+        sent, reply = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            await delete(*args, **kwargs)
+            if not sent.is_set():
+                sent.set()
+                await asyncio.wait_for(reply.wait(), timeout=5)
+
+        monkeypatch.setattr(fleet.backend.client, "delete", delayed)
+        reap = asyncio.create_task(fleet.teardown())
+        try:
+            await asyncio.wait_for(sent.wait(), timeout=5)
+            await other.fork(seed, ids=[old.sandbox_id])
+            await fleet.recycle(old)
+        finally:
+            reply.set()
+            await reap
+        await fleet.recycle(old)
+        assert not fakes.processes.start_calls
+        assert lifecycle_rpc_spy == ([], [old.sandbox_id])
+        assert ("ate-env", old.sandbox_id) in fakes.environments.environments
+
+
 async def test_fl12_cancel_setup_yields_to_background_delete(fake_stack, monkeypatch):
     client, fakes = fake_stack
     entered = asyncio.Event()
@@ -499,9 +534,12 @@ async def test_fl12_cancel_during_suspend_discards_on_retry(fake_stack, lifecycl
 @pytest.mark.parametrize("step", ["recycle_reset", "recycle_verify"])
 async def test_fl12_teardown_during_recycle_command(fake_stack, lifecycle_rpc_spy, monkeypatch, step):
     # AC-15.2 starts before the guest command, even if the reap is cancelled.
-    client, _ = fake_stack
+    client, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy
-    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, **{step: "clean"})) as fleet:
+    options = {"recycle_verify": "check"}
+    if step == "recycle_reset":
+        options["recycle_reset"] = "clean"
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, **options)) as fleet:
         handle = await fleet.acquire(TASK)
         execute = handle.runtime.exec_async
 
@@ -527,6 +565,7 @@ async def test_fl12_teardown_during_recycle_command(fake_stack, lifecycle_rpc_sp
 
         monkeypatch.setattr(handle.runtime, "exec_async", command)
         await fleet.recycle(handle)
+        assert fakes.processes.start_calls == 1
         assert deletes == [handle.sandbox_id] and not suspends
         assert (await fleet.acquire(TASK)).sandbox_id != handle.sandbox_id
 
@@ -766,8 +805,8 @@ async def test_fl13_failed_retry_remains_reapable(fleet_api, fake_stack):
 
 @pytest.mark.parametrize("failed", [True, False])
 async def test_fl13_late_reap_observes_restored_owner(fake_stack, monkeypatch, failed):
-    # AC-15.5: the original reap reports failure after the release and its
-    # background delete both failed. The next reap must still find the actor.
+    # AC-15.5: release defers to the in-flight reap. The next reap
+    # must still find the actor if the first delete failed.
     client, fakes = fake_stack
     config = FleetConfig(endpoint=client.endpoint, recycle_verify="verify")
     async with AsyncSandboxFleet(config) as fleet:
@@ -788,7 +827,8 @@ async def test_fl13_late_reap_observes_restored_owner(fake_stack, monkeypatch, f
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             await fleet.recycle(handle)
-            await asyncio.gather(*list(driver._background_deletes))
+            assert not driver._background_deletes and not handle._released
+            assert not fakes.processes.start_calls
             assert handle.sandbox_id in driver._owned_actors
         finally:
             if not failed:

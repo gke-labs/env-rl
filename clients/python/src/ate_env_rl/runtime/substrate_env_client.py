@@ -452,8 +452,10 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         """Native async execution honoring command contract: argv list runs directly, string runs in shell."""
         self._check_open()
         # A synchronous exec may have waited on LoopRunner across a reap.
-        if self._claimed_instance is not None and self._claimed_instance._lifetime.deleted:
-            raise RuntimeError(f"environment {self.env_id} was deleted")
+        if self._claimed_instance is not None:
+            lifetime = self._claimed_instance._lifetime
+            if lifetime.deleted or lifetime.reaping or lifetime.delete_only:
+                raise RuntimeError(f"environment {self.env_id} is being deleted or was deleted")
         t0 = time.monotonic()
         grace_s = 5.0
         active_env = self.env

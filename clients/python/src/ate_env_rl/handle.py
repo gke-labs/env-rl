@@ -1238,7 +1238,7 @@ class SandboxHandle:
             with (
                 self._release_claim() as claim,
                 phase(self, lambda: recycle and claim.state == "current")
-                if phase and claim.state in ("current", "untracked") else nullcontext(),
+                if phase and claim.state in ("current", "delete_only") else nullcontext(),
             ):
                 try:
                     if claim.state in ("pending", "stale"):
@@ -1279,7 +1279,7 @@ class SandboxHandle:
             with (
                 self._release_claim() as claim,
                 phase(self, lambda: recycle and claim.state == "current")
-                if phase and claim.state in ("current", "untracked") else nullcontext(),
+                if phase and claim.state in ("current", "delete_only") else nullcontext(),
             ):
                 try:
                     if claim.state in ("pending", "stale"):
