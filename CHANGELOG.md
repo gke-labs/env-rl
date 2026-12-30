@@ -2104,6 +2104,16 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `swebench-loader` `-park-each` with a working-set flag (`-schedule`, `-tasks-per-step`,
+  `-group-size`, `-step-pause` or `-prefetch`): each sandbox is released when its replay ends, so at
+  most `-width` are awake at once, besides the sandboxes that `-prefetch` creates for the next step
+  and one whose release failed, until its retried delete ends. The run ignored `-park-each` and kept each finished sandbox awake
+  until the step barrier: `-width 1` with a three-task step had three awake. The last step deletes
+  each sandbox instead of parking it (unless `-keep`), and the run records no `park` event, as in
+  the step loop (#339, issue #314).
+- `swebench-loader` `-park delete` and `-park fork` with a working-set flag: a sandbox whose delete
+  fails or is cancelled at the end of a step before the last one is deleted again on a context that
+  survives the run. It stayed awake after the run ended (#339).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

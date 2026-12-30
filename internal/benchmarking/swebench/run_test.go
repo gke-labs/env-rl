@@ -49,12 +49,15 @@ type fakeBackend struct {
 	deletedByID    map[string]int
 	// onCreate, when set, runs after every successful create; tests use it
 	// to cancel a run at a known point.
-	onCreate    func(id string)
-	commands    []string
-	files       map[string]string
-	failCreate  map[string]bool
-	failDelete  map[string]int // sandbox deletes still to refuse, by id
-	unavailable int32          // first-command Unavailable errors still to return
+	onCreate   func(id string)
+	commands   []string
+	files      map[string]string
+	failCreate map[string]bool
+	failDelete map[string]int // sandbox deletes still to refuse, by id
+	// onDelete, when set, runs at the start of every sandbox delete; tests
+	// use it to cancel a run during a delete.
+	onDelete    func(id string)
+	unavailable int32 // first-command Unavailable errors still to return
 
 	// failSuspend is the suspends still to refuse with suspendErr, by id;
 	// suspendCalls counts every suspend, refused or not, and suspendModes
@@ -232,6 +235,9 @@ func (s *fakeSandbox) Fork(ctx context.Context, newID string) (Sandbox, error) {
 // Delete fails on a done context, as the real API would, so a cleanup that
 // runs on a cancelled run context is visible as a leak.
 func (s *fakeSandbox) Delete(ctx context.Context) error {
+	if s.b.onDelete != nil {
+		s.b.onDelete(s.id)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -676,6 +682,237 @@ func TestStepsParkEachBoundsAwakeEnvironments(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// SL-36: a schedule with ParkEach releases each sandbox as its replay ends,
+// so no more than Width are awake at once (issue #314). The last step deletes
+// instead of parking, as the step loop does.
+func TestSL36ScheduledParkEachWidth(t *testing.T) {
+	for _, park := range []Park{ParkSuspend, ParkSuspendSync, ParkSuspendAsync, ParkDelete} {
+		for _, steps := range []int{1, 3} {
+			t.Run(fmt.Sprintf("%s/steps=%d", park, steps), func(t *testing.T) {
+				f := newFake()
+				var out bytes.Buffer
+				cfg := baseConfig(t, f, &out)
+				cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, park, true
+				cfg.Width, cfg.Rollouts, cfg.Steps = 1, 1, steps
+				sched, err := ResolveSingleJobSchedule(cfg.RunID, 0, schema.ParkPolicy(park), steps, 3, 1, cfg.Instances)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Schedule = sched
+
+				sum, err := Run(context.Background(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sum.Tasks != 3*steps || sum.Failed != 0 {
+					t.Fatalf("tasks=%d failed=%d, want %d and 0", sum.Tasks, sum.Failed, 3*steps)
+				}
+				if got := f.maxAwake.Load(); got > int32(cfg.Width) {
+					t.Fatalf("peak awake=%d, width=%d", got, cfg.Width)
+				}
+				// A suspend park creates each sandbox once and wakes it on
+				// the later steps; a delete park creates one per task.
+				wantCreated := 3
+				if park == ParkDelete {
+					wantCreated = 3 * steps
+				}
+				if len(f.created) != wantCreated || len(f.deleted) != wantCreated || f.awake.Load() != 0 {
+					t.Fatalf("created %d deleted %d awake %d, want %d created and each deleted",
+						len(f.created), len(f.deleted), f.awake.Load(), wantCreated)
+				}
+				if sum.WorkingSetHits != 3*steps-wantCreated {
+					t.Fatalf("working-set hits %d, want %d", sum.WorkingSetHits, 3*steps-wantCreated)
+				}
+				// Each release happens inside its step: no park event, and
+				// the last step's deletes precede its barrier event.
+				events := parseEvents(t, out.String())
+				lastBarrier, lastDeletes, suspends := -1, 0, 0
+				for i, ev := range events {
+					switch {
+					case ev.Event == EventPark:
+						t.Fatalf("park event %+v, want none with ParkEach", ev)
+					case ev.Event == EventBarrier && ev.Step == steps:
+						lastBarrier = i
+					case ev.Event == EventDelete && ev.Step == steps && lastBarrier < 0:
+						lastDeletes++
+					case ev.Event == EventSuspend:
+						suspends++
+					}
+				}
+				if lastBarrier < 0 || lastDeletes != 3 {
+					t.Fatalf("%d of 3 last-step deletes recorded before the last barrier (at %d)", lastDeletes, lastBarrier)
+				}
+				wantSuspends, wantAsync := 3*(steps-1), 0
+				if park == ParkDelete {
+					wantSuspends = 0
+				}
+				if park == ParkSuspendAsync {
+					wantAsync = wantSuspends
+				}
+				async := 0
+				for _, n := range f.suspendedAsync {
+					async += n
+				}
+				if suspends != wantSuspends || async != wantAsync {
+					t.Fatalf("suspend events %d (local %d), want %d (local %d)", suspends, async, wantSuspends, wantAsync)
+				}
+			})
+		}
+	}
+}
+
+// SL-36: with Keep, a scheduled ParkEach run leaves the last step's
+// sandboxes in place: suspended under a suspend park, awake under a delete
+// park.
+func TestSL36ScheduledParkEachKeep(t *testing.T) {
+	for _, park := range []Park{ParkSuspendSync, ParkSuspendAsync, ParkDelete} {
+		t.Run(string(park), func(t *testing.T) {
+			f := newFake()
+			cfg := baseConfig(t, f, nil)
+			cfg.Mode, cfg.Park, cfg.ParkEach, cfg.Keep = ModeSteps, park, true, true
+			cfg.Width, cfg.Rollouts, cfg.Steps = 1, 1, 1
+			sched, err := ResolveSingleJobSchedule(cfg.RunID, 0, schema.ParkPolicy(park), 1, 3, 1, cfg.Instances)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Schedule = sched
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			wantAwake, wantPeak := int32(0), int32(1)
+			if park == ParkDelete {
+				wantAwake, wantPeak = 3, 3
+			}
+			if len(f.created) != 3 || len(f.deleted) != 0 || f.awake.Load() != wantAwake || f.maxAwake.Load() != wantPeak {
+				t.Fatalf("created %d deleted %d awake %d peak %d, want 3, 0, %d and %d",
+					len(f.created), len(f.deleted), f.awake.Load(), f.maxAwake.Load(), wantAwake, wantPeak)
+			}
+		})
+	}
+}
+
+// SL-36: a delete park whose delete fails or is cancelled before the last
+// step does not leak the sandbox, with ParkEach or at the step barrier: the
+// delete is sent again on a context that survives the run.
+func TestSL36ScheduledDeleteParkFailureLeaksNothing(t *testing.T) {
+	for _, parkEach := range []bool{true, false} {
+		for _, mode := range []string{"cancelled", "refused", "refused with keep"} {
+			t.Run(fmt.Sprintf("parkEach=%t/%s", parkEach, mode), func(t *testing.T) {
+				f := newFake()
+				var out bytes.Buffer
+				cfg := baseConfig(t, f, &out)
+				cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, ParkDelete, parkEach
+				cfg.Width, cfg.Rollouts, cfg.Steps = 1, 1, 2
+				cfg.Keep = mode == "refused with keep"
+				sched, err := ResolveSingleJobSchedule(cfg.RunID, 0, schema.ParkDelete, 2, 3, 1, cfg.Instances)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Schedule = sched
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var once sync.Once
+				f.onDelete = func(id string) {
+					once.Do(func() {
+						if mode == "cancelled" {
+							cancel()
+							return
+						}
+						f.mu.Lock()
+						f.failDelete[id] = 1
+						f.mu.Unlock()
+					})
+				}
+				if _, err := Run(ctx, cfg); err != nil && mode != "cancelled" {
+					t.Fatal(err)
+				}
+				failed := 0
+				for _, ev := range parseEvents(t, out.String()) {
+					if ev.Event == EventDelete && !ev.OK {
+						failed++
+					}
+				}
+				if failed != 1 {
+					t.Fatalf("%d failed delete events, want 1", failed)
+				}
+				// Keep leaves only the three sandboxes of the last step.
+				kept := 0
+				if cfg.Keep {
+					kept = 3
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.deleted) != len(f.created)-kept || f.awake.Load() != int32(kept) {
+					t.Fatalf("created %d deleted %d awake %d, want %d left",
+						len(f.created), len(f.deleted), f.awake.Load(), kept)
+				}
+			})
+		}
+	}
+}
+
+// SL-36: the fork park deletes a fork child on release; a refused delete is
+// sent again.
+func TestSL36WorkingSetForkChildDeleteRetried(t *testing.T) {
+	f := newFake()
+	ctx := context.Background()
+	ws, err := NewWorkingSet(WorkingSetConfig{JobID: "j", Backend: f, ParkPolicy: schema.ParkFork})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.failDelete["child"] = 1
+	entry := &WorkingSetEntry{SandboxID: "child", Sandbox: &fakeSandbox{b: f, id: "child"}, IsForkChild: true}
+	if err := ws.Release(ctx, entry); err == nil {
+		t.Fatal("Release = nil, want the refused delete")
+	}
+	if err := ws.awaitRetires(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.deleted["child"] != 1 {
+		t.Fatalf("child deleted %d times, want 1", f.deleted["child"])
+	}
+}
+
+// SL-36: Suspend, like Release, ignores an entry without a sandbox.
+func TestSL36WorkingSetSuspendNilEntry(t *testing.T) {
+	ws, err := NewWorkingSet(WorkingSetConfig{JobID: "j", Backend: newFake(), ParkPolicy: schema.ParkSuspendSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []*WorkingSetEntry{nil, {SandboxID: "s"}} {
+		if err := ws.Suspend(context.Background(), entry); err != nil {
+			t.Fatalf("Suspend(%+v) = %v, want nil", entry, err)
+		}
+	}
+}
+
+// SL-36: without ParkEach a schedule parks at the step barrier, as before.
+func TestSL36ScheduledBarrierParkUnchanged(t *testing.T) {
+	f := newFake()
+	var out bytes.Buffer
+	cfg := baseConfig(t, f, &out)
+	cfg.Mode, cfg.Park = ModeSteps, ParkDelete
+	cfg.Width, cfg.Rollouts, cfg.Steps = 1, 1, 2
+	sched, err := ResolveSingleJobSchedule(cfg.RunID, 0, schema.ParkDelete, 2, 3, 1, cfg.Instances)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Schedule = sched
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	parks := 0
+	for _, ev := range parseEvents(t, out.String()) {
+		if ev.Event == EventPark {
+			parks++
+		}
+	}
+	if got := f.maxAwake.Load(); got != 3 || parks != 1 || len(f.deleted) != 6 {
+		t.Fatalf("peak awake %d park events %d deleted %d, want 3, 1 and 6", got, parks, len(f.deleted))
 	}
 }
 
