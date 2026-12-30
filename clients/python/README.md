@@ -1733,8 +1733,9 @@ backend-agnostic `Sandbox`, `SandboxProvider`, and `WarmupController` protocols 
   default, or deny-all when `None`). When the effective rollout policy is also deny-all, rollout and
   grading share a single `"shared"` `LookaheadWarmer`.
 - **Clean-copy grading handoff:** `release_rollout_before_grade(provider, rollout_sandbox, grade_spec)`
-  validates `grade_spec`, releases the rollout handle before acquiring a deny-all grading sandbox,
-  returns a `CleanGradeTransition` timing record, and always releases the grading sandbox on exit.
+  is a context manager that validates `grade_spec`, releases the rollout handle before acquiring a
+  deny-all grading sandbox, yields `(grade_sandbox, transition)` (a `CleanGradeTransition` timing
+  record), and always releases the grading sandbox on exit.
 
 ### Observability
 

@@ -457,6 +457,8 @@ class SubstrateSandboxProvider:
         self._keep_finished = keep_finished
         self._warmer_cls = warmer_cls
         self._lock = threading.Lock()
+        self._acquire_cv = threading.Condition(self._lock)
+        self._inflight_acquires = 0
         self._closed = False
         self._rollout_warmer: Any | None = None
         self._grading_warmer: Any | None = None
@@ -487,9 +489,6 @@ class SubstrateSandboxProvider:
         return self._grading_warmer
 
     def acquire(self, spec: SandboxSpec) -> SubstrateSandbox:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("SubstrateSandboxProvider is closed")
         _validate_substrate_spec(spec)
         policy = self._egress_for_spec(spec)
         task = Task(
@@ -498,8 +497,31 @@ class SubstrateSandboxProvider:
             metadata=dict(spec.metadata),
             egress_policy=policy,
         )
-        handle = self._fleet.acquire(task)
-        return SubstrateSandbox(handle, spec, release_fn=self.release, _provider=self)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("SubstrateSandboxProvider is closed")
+            self._inflight_acquires += 1
+        try:
+            handle = self._fleet.acquire(task)
+            with self._lock:
+                closing = self._closed
+            if closing:
+                try:
+                    self._fleet.release(handle)
+                except Exception:
+                    logger.warning(
+                        "Failed to release sandbox acquired concurrently with provider.close()",
+                        exc_info=True,
+                    )
+                raise RuntimeError("SubstrateSandboxProvider is closed")
+            return SubstrateSandbox(
+                handle, spec, release_fn=self.release, _provider=self
+            )
+        finally:
+            with self._lock:
+                self._inflight_acquires -= 1
+                if self._inflight_acquires == 0:
+                    self._acquire_cv.notify_all()
 
     def release(self, sandbox: Sandbox) -> None:
         if not isinstance(sandbox, SubstrateSandbox):
@@ -661,6 +683,8 @@ class SubstrateSandboxProvider:
         """Close warmers and shut down the underlying fleet (TX-38)."""
         with self._lock:
             self._closed = True
+            while self._inflight_acquires > 0:
+                self._acquire_cv.wait()
         first_err: BaseException | None = None
         try:
             self.close_warmers()
@@ -708,11 +732,10 @@ def release_rollout_before_grade(
     handle_release_s = time.monotonic() - t_rel
 
     t_acq = time.monotonic()
-    grade_sandbox = provider.acquire(effective_grade_spec)
-    grade_acquire_s = time.monotonic() - t_acq
-
     body_exc: BaseException | None = None
+    grade_sandbox = provider.acquire(effective_grade_spec)
     try:
+        grade_acquire_s = time.monotonic() - t_acq
         transition = CleanGradeTransition(
             rollout_sandbox_id=rollout_id,
             grade_sandbox_id=grade_sandbox.sandbox_id,
