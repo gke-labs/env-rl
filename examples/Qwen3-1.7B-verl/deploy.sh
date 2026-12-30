@@ -85,12 +85,13 @@ up_job() {
     printf '%s' "$SUBSTRATE_ENV_AUTH_TOKEN" | $K -n default create secret generic "$JOB-substrate-token" \
         --from-file=token=/dev/stdin --dry-run=client -o yaml | $K -n default apply -f -
   fi
+  # Server-side: the client tarball makes the ConfigMap larger than the 256 KiB annotation of a client-side apply.
   $K -n default create configmap "$JOB" \
       --from-file=run_fully_async.sh="$HERE/run_fully_async.sh" \
       --from-file=tool_config.yaml="$tmp/tool_config.yaml" \
       --from-file=ate_env_tool.py="$HERE/ate_env_tool.py" \
       --from-file=ate-env-rl.tgz="$tmp/ate-env-rl.tgz" \
-      --dry-run=client -o yaml | $K -n default apply -f -
+      --dry-run=client -o yaml | $K -n default apply --server-side --force-conflicts -f -
   render_job "$JOB_YAML" | $K -n default apply -f -
 }
 case "${1:-up}" in

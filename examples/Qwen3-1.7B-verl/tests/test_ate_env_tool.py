@@ -276,6 +276,7 @@ def test_deploy_up_defaults_to_tls_and_forwards_the_token(tmp_path):
         assert CA_FILE in job and "clusterTrustBundle" in job
     assert files["token"] == "s3cret"
     assert "s3cret" not in calls, "the token is not on a command line"
+    assert "apply --server-side --force-conflicts" in calls
 
 
 def test_deploy_up_with_api_tls_off_is_plaintext_without_tls_settings(tmp_path):
