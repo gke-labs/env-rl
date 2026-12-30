@@ -7,6 +7,19 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
+  `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
+  `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
+  (`SH-1` to `SH-12`, Ref #308). `ReadFile` now emits one trailing empty-chunk message carrying the
+  lowercase 64-character hex SHA-256 of all bytes read (including 0-byte files; omitted on error).
+  `WriteFile` always returns `WriteFileResponse.sha256` over the bytes streamed in that RPC,
+  validates `seek_offset < 0` and malformed `expected_sha256` before creating directories, stages
+  verified `seek_offset == 0` writes through `os.Root` into a `0600` sibling `.sha256-*` temporary
+  file with `f.Chmod` and atomic rename on match (preserving an existing regular file's permission
+  bits (`0777`), replacing `0444` files in writable directories, FIFOs, and symlinks rather than
+  following them, rejecting the sandbox root and existing directories with `INVALID_ARGUMENT`,
+  applying umask to new files, and removing the temporary file on `DATA_LOSS` mismatch, cancel, or
+  error), and checks `expected_sha256` in place without rollback when `seek_offset > 0`.
 - `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
   `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
   through `BackendDriver`, track `shared=False` snapshots for teardown, and merge

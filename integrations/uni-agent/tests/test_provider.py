@@ -924,6 +924,9 @@ async def test_ua2_file_ops_map_lost_sandbox_via_guest_infra_error(fake_stack, t
         InvalidArgumentError("file path cannot be empty"),
         InvalidArgumentError("seek_offset cannot be negative"),
         InvalidArgumentError("no file data received"),
+        InvalidArgumentError("expected_sha256 must be 64 lowercase hexadecimal characters"),
+        InvalidArgumentError("cannot overwrite sandbox root directory"),
+        InvalidArgumentError("target path is a directory"),
     ):
         async def fail_guest_fs_exc(*_a, _exc=guest_exc, **_kw):
             raise _exc
