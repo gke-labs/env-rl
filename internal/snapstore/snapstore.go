@@ -43,7 +43,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/envstore"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

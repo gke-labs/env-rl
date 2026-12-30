@@ -32,8 +32,8 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/agent-substrate/env/clients/go"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

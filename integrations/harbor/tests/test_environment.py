@@ -1418,6 +1418,24 @@ async def test_hb49_guest_fs_internal_stays_rpc_error_while_transport_internal_m
             InvalidArgumentError,
         ),
         (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "expected_sha256 must be 64 lowercase hexadecimal characters",
+            InvalidArgumentError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "cannot overwrite sandbox root directory",
+            InvalidArgumentError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "target path is a directory",
+            InvalidArgumentError,
+        ),
+        (
             "download_file",
             grpc.StatusCode.INVALID_ARGUMENT,
             "invalid environment id",

@@ -23,9 +23,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/agent-substrate/env/internal/benchmarking/measure"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/measure"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 // IngestContext configures a scoped telemetry ingestion pass over an artifact directory.

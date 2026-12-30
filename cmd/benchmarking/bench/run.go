@@ -31,12 +31,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/job"
-	"github.com/agent-substrate/env/internal/benchmarking/measure"
-	"github.com/agent-substrate/env/internal/benchmarking/overlay"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/sut"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/job"
+	"github.com/gke-labs/env-rl/internal/benchmarking/measure"
+	"github.com/gke-labs/env-rl/internal/benchmarking/overlay"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/sut"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 func runScenarioCmd(args []string, stdout, stderr io.Writer) error {

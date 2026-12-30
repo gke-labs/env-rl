@@ -28,7 +28,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/agent-substrate/env/guest"
+	"github.com/gke-labs/env-rl/guest"
 )
 
 func main() {

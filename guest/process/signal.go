@@ -17,7 +17,7 @@ package process
 import (
 	"syscall"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 )
 
 // signalTable maps API signals to the host's syscall signals by name, so the
