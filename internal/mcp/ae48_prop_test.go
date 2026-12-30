@@ -25,11 +25,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
-	internalmcp "github.com/agent-substrate/env/internal/mcp"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakerouter"
+	internalmcp "github.com/gke-labs/env-rl/internal/mcp"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"pgregory.net/rapid"
 )
