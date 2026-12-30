@@ -35,7 +35,8 @@ The rules, each named in the message of a violation:
                   login, and prefixes of 2 to 4 capitals and digits.
   row-format      A table row of acceptance-criteria.md whose first cell looks
                   like an ID is a criteria row: the ID is plain or in code
-                  quotes, with nothing else in the cell and no leading zero.
+                  quotes, with nothing else in the cell (no strikethrough, note
+                  or second ID) and no leading zero. A range is not a row.
   prefix-shared   No two plans own the same prefix.
   prefix-unowned  The prefix of each criteria row is one its plan owns.
   prefix-unused   Each prefix a plan owns has at least one criteria row.
@@ -68,8 +69,15 @@ KEYS = {"title", "owner", "prefixes"}
 PREFIX_RE = re.compile(r"[A-Z][A-Z0-9]{1,3}")
 # The first cell of a criteria row: an ID, alone, with or without code quotes.
 ROW_RE = re.compile(r"^\|\s*`?([A-Z][A-Z0-9]{1,3})-([1-9][0-9]*|0)`?\s*\|")
-# A first cell that starts like an ID, in any markup, with any suffix.
-LOOSE_ROW_RE = re.compile(r"^\|\s*[*_`\[]*[A-Za-z][A-Za-z0-9]*-[0-9]+[^|\s]*\s*\|")
+# What can come before an ID in a first cell: markup, a backslash, an HTML tag.
+MARKUP_RE = re.compile(r"\A(?:[\s*_~`\[\\]|<[^>]*>)+")
+# The hyphens and dashes that look like '-'.
+DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2212"), "-")
+# A first cell, with no markup before it, that is one ID-like word, or that is
+# an ID with text after it. `AE-4 to AE-6` is a range and not a row.
+ID_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+\S*")
+ID_TEXT_RE = re.compile(r"[A-Z][A-Z0-9]{1,3}-[0-9]+(?![A-Za-z0-9])")
+RANGE_RE = re.compile(r"`?[A-Z][A-Z0-9]{1,3}-[0-9]+`? to `?[A-Z][A-Z0-9]{1,3}-[0-9]+`?")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 # A GitHub login: at most 39 letters, digits and single '-', none at an end.
 OWNER_RE = re.compile(r"(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -100,6 +108,15 @@ class Plan:
         self.ids: list[str] = []  # one entry for each criteria row, in file order
 
 
+def looks_like_id(cell: str) -> bool:
+    """Whether a first cell that is not a plain ID starts like one."""
+    if RANGE_RE.fullmatch(cell):
+        return False
+    bare = MARKUP_RE.sub("", cell)
+    bare = bare.translate(DASHES)
+    return bool(ID_WORD_RE.fullmatch(bare) or ID_TEXT_RE.match(bare))
+
+
 def criteria_rows(text: str, where: str) -> tuple[list[str], list[str]]:
     """The IDs of the criteria rows of one file and its row-format violations."""
     ids, out = [], []
@@ -108,8 +125,7 @@ def criteria_rows(text: str, where: str) -> tuple[list[str], list[str]]:
         m = ROW_RE.match(line)
         if m:
             ids.append(f"{m.group(1)}-{m.group(2)}")
-        elif LOOSE_ROW_RE.match(line):
-            cell = line.split("|")[1].strip()
+        elif line.startswith("|") and line.count("|") > 1 and looks_like_id(cell := line.split("|")[1].strip()):
             out.append(f"row-format: {where}:{number}: the first cell {cell!r} is not a plain criteria ID")
     return ids, out
 
@@ -129,6 +145,7 @@ def parse_plan(name: str, text: str) -> tuple[Plan, list[str]]:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
+        plan.valid = False
         return plan, [f"plan-invalid: {where}: {e}"]
     out = []
     for key in sorted(set(data) - KEYS):
