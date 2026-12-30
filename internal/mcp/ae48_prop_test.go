@@ -40,7 +40,7 @@ const (
 )
 
 var (
-	ae48Atespaces = []string{"team-a", "team-b"}
+	ae48Atespaces = []string{"team-a", "team-b", ate.DefaultAtespace}
 	ae48IDs       = []string{"web-0", "web-1", "web-2"}
 )
 
@@ -52,10 +52,24 @@ type ae48Guest struct {
 	ateenvv1alpha.UnimplementedProcessServiceServer
 	name  string
 	count func()
+	gate  *ae48Gate // nil, or holds read_file (one call only)
+}
+
+// ae48Gate holds a guest's read_file: the guest closes entered when the call
+// arrives, then waits for release or the end of the stream.
+type ae48Gate struct {
+	entered, release chan struct{}
 }
 
 func (g *ae48Guest) ReadFile(_ *ateenvv1alpha.ReadFileRequest, s grpc.ServerStreamingServer[ateenvv1alpha.ReadFileResponse]) error {
 	g.count()
+	if g.gate != nil {
+		close(g.gate.entered)
+		select {
+		case <-g.gate.release:
+		case <-s.Context().Done():
+		}
+	}
 	return s.Send(&ateenvv1alpha.ReadFileResponse{Chunk: []byte(g.name)})
 }
 
@@ -87,6 +101,7 @@ type ae48Env struct {
 	guests map[string]http.Handler // by "<atespace>/<id>"
 	served map[string]int          // guest calls, by "<atespace>/<id>"
 	gen    int
+	gate   *ae48Gate // for the guest that create starts next
 }
 
 func newAE48Env(tb testing.TB) *ae48Env {
@@ -135,24 +150,26 @@ func (e *ae48Env) close() {
 	}
 }
 
-// create creates the environment and starts a new guest for it. It returns
-// the actor's uid and the guest's name.
+// create creates the environment and starts a new guest for it. An empty
+// atespace is ate.DefaultAtespace. It returns the actor's uid and the guest's
+// name.
 func (e *ae48Env) create(ctx context.Context, atespace, id string) (uid, name string, err error) {
 	actor, err := e.client.Create(ctx, ate.CreateOptions{ID: id, Template: "default-template", Atespace: atespace})
 	if err != nil {
 		return "", "", err
 	}
-	key := atespace + "/" + id
+	key := ae48Key(atespace, id)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.gen++
 	name = fmt.Sprintf("%s#%d", key, e.gen)
 	gs := grpc.NewServer()
-	g := &ae48Guest{name: name, count: func() {
+	g := &ae48Guest{name: name, gate: e.gate, count: func() {
 		e.mu.Lock()
 		e.served[key]++
 		e.mu.Unlock()
 	}}
+	e.gate = nil
 	ateenvv1alpha.RegisterFileSystemServiceServer(gs, g)
 	ateenvv1alpha.RegisterProcessServiceServer(gs, g)
 	e.guests[key] = gs
@@ -177,16 +194,31 @@ func (e *ae48Env) servedCounts() map[string]int {
 }
 
 // call posts one MCP tools/call for tool ("read_file" or "shell") to the
-// environment and returns the result's text and isError.
+// environment with ?atespace=atespace and returns the result's text and
+// isError.
 func (e *ae48Env) call(atespace, id, tool string) (text string, isError bool, err error) {
+	return e.callAs(id, tool, atespace, "")
+}
+
+// callAs is call with the atespace in the query (none when empty) and, when
+// ctxAtespace is set, in the request context, as apiservice.Authorizer.WrapMCP
+// sets it.
+func (e *ae48Env) callAs(id, tool, queryAtespace, ctxAtespace string) (text string, isError bool, err error) {
 	args := `{"path":"/etc/hosts"}`
 	if tool == "shell" {
 		args = `{"command":"true"}`
 	}
 	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tool, args)
-	req := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/"+id+"/mcp?atespace="+atespace, strings.NewReader(body))
+	target := "/v1alpha/envs/" + id + "/mcp"
+	if queryAtespace != "" {
+		target += "?atespace=" + queryAtespace
+	}
+	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if ctxAtespace != "" {
+		req = req.WithContext(ate.WithAtespace(req.Context(), ctxAtespace))
+	}
 	rec := httptest.NewRecorder()
 	e.mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -225,7 +257,23 @@ type ae48Live struct {
 	uid, name string
 }
 
-func ae48Key(atespace, id string) string { return atespace + "/" + id }
+// ae48Key is the guest key of an environment. An empty atespace is
+// ate.DefaultAtespace.
+func ae48Key(atespace, id string) string {
+	if atespace == "" {
+		atespace = ate.DefaultAtespace
+	}
+	return atespace + "/" + id
+}
+
+// ae48Spell returns how a request names atespace: ate.DefaultAtespace is
+// sometimes the empty atespace, which ate.Client normalizes to it.
+func ae48Spell(rt *rapid.T, atespace string) string {
+	if atespace == ate.DefaultAtespace && rapid.Bool().Draw(rt, "emptyAtespace") {
+		return ""
+	}
+	return atespace
+}
 
 func ae48AllKeys() []string {
 	var keys []string
@@ -249,7 +297,7 @@ func (m *ae48Machine) keys(live bool) []string {
 
 func (m *ae48Machine) create(rt *rapid.T, key string) {
 	atespace, id, _ := strings.Cut(key, "/")
-	uid, name, err := m.e.create(context.Background(), atespace, id)
+	uid, name, err := m.e.create(context.Background(), ae48Spell(rt, atespace), id)
 	if err != nil {
 		rt.Fatalf("Create %s: %v", key, err)
 	}
@@ -261,7 +309,8 @@ func (m *ae48Machine) create(rt *rapid.T, key string) {
 // rollbacks (Client.DeleteWithUID), and "replica" is a delete by another
 // ate-env-api replica.
 func (m *ae48Machine) del(rt *rapid.T, key, how string) {
-	atespace, id, _ := strings.Cut(key, "/")
+	as, id, _ := strings.Cut(key, "/")
+	atespace := ae48Spell(rt, as)
 	ctx := context.Background()
 	var err error
 	switch how {
@@ -275,7 +324,7 @@ func (m *ae48Machine) del(rt *rapid.T, key, how string) {
 	if err != nil {
 		rt.Fatalf("Delete(%s) %s: %v", how, key, err)
 	}
-	m.e.forget(atespace, id)
+	m.e.forget(as, id)
 	delete(m.live, key)
 	m.lastDeleted = key
 }
@@ -315,10 +364,12 @@ func (m *ae48Machine) Recreate(rt *rapid.T) {
 	m.create(rt, key)
 }
 
-// Call makes an MCP tool call, most often on a live environment. Each call
-// reaches the router once. A call on a live environment reaches its current
-// guest once, and no other guest. A call on one that does not exist gets the
-// router's not found as a tool error and reaches no guest.
+// Call makes an MCP tool call, most often on a live environment. The
+// atespace comes from the query or, as in production, from the request
+// context, with another atespace in the query. Each call reaches the router
+// once. A call on a live environment reaches its current guest once, and no
+// other guest. A call on one that does not exist gets the router's 404 as a
+// tool error and reaches no guest.
 func (m *ae48Machine) Call(rt *rapid.T) {
 	keys := ae48AllKeys()
 	if live := m.keys(true); len(live) > 0 && rapid.Bool().Draw(rt, "pickLive") {
@@ -331,10 +382,23 @@ func (m *ae48Machine) Call(rt *rapid.T) {
 		path = ae48StartProcess
 	}
 	atespace, id, _ := strings.Cut(key, "/")
+	query, ctxAtespace := "", ""
+	if rapid.Bool().Draw(rt, "fromContext") {
+		ctxAtespace = atespace
+		var others []string
+		for _, as := range ae48Atespaces {
+			if as != atespace {
+				others = append(others, as)
+			}
+		}
+		query = rapid.SampledFrom(others).Draw(rt, "wrongQuery")
+	} else {
+		query = ae48Spell(rt, atespace)
+	}
 
 	before := m.e.servedCounts()
 	_, routedBefore := m.e.router.GuestRequests(path)
-	text, isError, err := m.e.call(atespace, id, tool)
+	text, isError, err := m.e.callAs(id, tool, query, ctxAtespace)
 	if err != nil {
 		rt.Fatalf("%s on %s: %v", tool, key, err)
 	}
@@ -351,8 +415,8 @@ func (m *ae48Machine) Call(rt *rapid.T) {
 			rt.Fatalf("%s on live %s = (%q, isError %t), want (%q, false)", tool, key, text, isError, l.name)
 		}
 		want[key]++
-	} else if !isError || strings.Contains(text, "Canceled") {
-		rt.Fatalf("%s on deleted %s = (%q, isError %t), want the router's not found", tool, key, text, isError)
+	} else if !isError || strings.Contains(text, "Canceled") || !strings.Contains(text, "404 (Not Found)") {
+		rt.Fatalf("%s on deleted %s = (%q, isError %t), want the router's 404", tool, key, text, isError)
 	}
 	// Either way the call reaches the router once.
 	if routedAfter != routedBefore+1 {
@@ -394,9 +458,10 @@ func ae48WaitNoOpenStreams(tb testing.TB, fail func(string, ...any), r *fakerout
 
 // TestAE48MCPSurvivesDeleteAndRecreate checks AE-48: for any sequence of
 // creates, deletes (by a caller, with a uid as the TTL sweep and rollbacks
-// do, or by another replica) and MCP tool calls over 2 atespaces x 3 ids,
-// each tool call on an environment that exists reaches its current guest,
-// and a call on one that does not is a tool error.
+// do, or by another replica) and MCP tool calls over 3 atespaces (one of
+// them the default) x 3 ids, each tool call on an environment that exists
+// reaches its current guest, and a call on one that does not gets the
+// router's 404 as a tool error.
 func TestAE48MCPSurvivesDeleteAndRecreate(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		m := &ae48Machine{e: newAE48Env(t), live: make(map[string]ae48Live)}
@@ -434,4 +499,79 @@ func TestAE48MCPCallAfterDeleteAndRecreate(t *testing.T) {
 		t.Fatalf("call after recreate = (%q, isError %t, err %v), want (%q, false, nil)", text, isError, err, name)
 	}
 	ae48WaitNoOpenStreams(t, t.Fatalf, e.router)
+}
+
+// TestAE48MCPCallDuringDelete checks AE-48 for a delete while a tool call is
+// in flight: the guest holds read_file, the environment is deleted, then the
+// guest answers. The call returns the guest's answer or a tool error within
+// 5 seconds. It never hangs and never gets a JSON-RPC error.
+func TestAE48MCPCallDuringDelete(t *testing.T) {
+	const bound = 5 * time.Second
+	for _, how := range []string{"caller", "uid", "replica"} {
+		t.Run(how, func(t *testing.T) {
+			e := newAE48Env(t)
+			defer e.close()
+			ctx := t.Context()
+
+			gate := &ae48Gate{entered: make(chan struct{}), release: make(chan struct{})}
+			e.gate = gate
+			uid, name, err := e.create(ctx, "team-a", "web-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				text    string
+				isError bool
+				err     error
+			}
+			done := make(chan result, 1)
+			go func() {
+				text, isError, err := e.call("team-a", "web-0", "read_file")
+				done <- result{text, isError, err}
+			}()
+			select {
+			case <-gate.entered:
+			case r := <-done:
+				t.Fatalf("call returned %+v before the guest got it", r)
+			case <-time.After(bound):
+				t.Fatal("the guest did not get the call")
+			}
+
+			deleted := make(chan error, 1)
+			go func() {
+				switch how {
+				case "caller":
+					deleted <- e.client.Delete(ctx, "team-a", "web-0")
+				case "uid":
+					deleted <- e.client.DeleteWithUID(ctx, "team-a", "web-0", uid)
+				case "replica":
+					deleted <- e.other.Delete(ctx, "team-a", "web-0")
+				}
+			}()
+			select {
+			case err := <-deleted:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(bound):
+				t.Fatal("Delete hangs while a call is in flight")
+			}
+			e.forget("team-a", "web-0")
+			close(gate.release)
+
+			select {
+			case r := <-done:
+				if r.err != nil {
+					t.Fatalf("call: %v", r.err)
+				}
+				if !r.isError && r.text != name {
+					t.Fatalf("call = (%q, isError false), want (%q, false) or a tool error", r.text, name)
+				}
+				t.Logf("call = (%q, isError %t)", r.text, r.isError)
+			case <-time.After(bound):
+				t.Fatal("call hangs after the delete")
+			}
+			ae48WaitNoOpenStreams(t, t.Fatalf, e.router)
+		})
+	}
 }
