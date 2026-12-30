@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -145,7 +146,8 @@ func wf30PipeBytes(tb rapid.TB, pid int) int {
 // Each stream returns within reapWaitTimeout of its cancel, the close-input
 // and the signal each return within reapWaitTimeout, and once the process
 // reads, it reads exactly the bytes the streams reported as written, in
-// order: nothing more arrives after they returned.
+// order: nothing more arrives after they returned. While stdin is still
+// open, a last write with a live context then succeeds and arrives.
 func TestWF30BlockedWriteInputHonorsCancel(t *testing.T) {
 	if f := flag.Lookup("rapid.checks"); f != nil && f.Value.String() == f.DefValue {
 		prev := f.Value.String()
@@ -170,7 +172,9 @@ func checkWF30(rt *rapid.T) {
 	// returned, so the first may wait for a token that the second holds.
 	secondLate := rapid.Bool().Draw(rt, "secondCancelledLate")
 	closeWhen := rapid.SampledFrom([]string{"none", "concurrent", "after"}).Draw(rt, "close")
-	sig := rapid.SampledFrom([]syscall.Signal{0, syscall.SIGCONT, syscall.SIGKILL}).Draw(rt, "signal")
+	// SIGKILL is drawn 1 in 6, because it skips the checks of what the
+	// process reads.
+	sig := rapid.SampledFrom([]syscall.Signal{0, 0, 0, syscall.SIGCONT, syscall.SIGCONT, syscall.SIGKILL}).Draw(rt, "signal")
 	signalFirst := rapid.Bool().Draw(rt, "signalFirst")
 	rng := rand.New(rand.NewPCG(rapid.Uint64().Draw(rt, "seed"), 0))
 
@@ -407,6 +411,24 @@ func checkWF30(rt *rapid.T) {
 	}
 	if firstUpper >= 0 && lastUpper-firstUpper+1 != len(upper) {
 		rt.Fatalf("the bytes of the second stream are interleaved with the first between %d and %d", firstUpper, lastUpper)
+	}
+	// A cancelled write leaves no write deadline behind: while stdin is
+	// open, a write with a live context succeeds and arrives.
+	stdinOpen := closed == nil || closed.err != nil
+	for _, s := range streams {
+		stdinOpen = stdinOpen && !errors.Is(s.err, ErrStdinClosed)
+	}
+	if stdinOpen {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		n, err := tracker.WriteInput(ctx, proc.ProcessID, []byte("0"))
+		cancel()
+		if n != 1 || err != nil {
+			rt.Fatalf("WriteInput with a live context after the streams = (%d, %v), want (1, nil)", n, err)
+		}
+		wf30Await(rt, out, want+1, func(n int64) bool { return n > want })
+		if got, err := os.ReadFile(out); err != nil || len(got) != int(want)+1 || got[want] != '0' {
+			rt.Fatalf("after the last write the process read %d bytes (%v), want %d ending in '0'", len(got), err, want+1)
+		}
 	}
 	cleanup()
 	wf30NoLeak(rt, goroutines)
@@ -709,4 +731,205 @@ func TestWF30CloseOnlyCancelWhileQueuedBehindBlockedWrite(t *testing.T) {
 	if _, err := in3.CloseAndRecv(); err != nil {
 		t.Fatalf("follow-up close-only WriteProcessInput = %v, want nil", err)
 	}
+}
+
+// wf30CancelBlockedWrite writes 1 MiB of 'a' to a process started by
+// wf30Start that does not read yet, cancels the write once it blocks, and
+// returns the bytes it wrote.
+func wf30CancelBlockedWrite(t *testing.T, tracker *Tracker, proc *ProcessState, tty bool) int {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := wf30Feed(ctx, tracker, proc.ProcessID, [][]byte{bytes.Repeat([]byte("a"), 1<<20)})
+	if tty {
+		time.Sleep(100 * time.Millisecond)
+	} else {
+		deadline := time.Now().Add(10 * time.Second)
+		for wf30PipeBytes(t, proc.Pid) < 4096 {
+			if time.Now().After(deadline) {
+				t.Fatal("the write did not fill the pipe")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	cancel()
+	select {
+	case <-s.done:
+	case <-time.After(reapWaitTimeout + 2*time.Second):
+		t.Fatalf("the write still runs %v after its cancel", reapWaitTimeout+2*time.Second)
+	}
+	if !errors.Is(s.err, context.Canceled) {
+		t.Fatalf("the blocked write wrote %d bytes: %v, want context.Canceled", s.n, s.err)
+	}
+	return s.n
+}
+
+// TestWF30WriteAfterCancelledWrite checks that a cancelled write of WF-30
+// leaves stdin usable: once the process reads, a write with a live context
+// succeeds and arrives after the bytes of the cancelled write.
+func TestWF30WriteAfterCancelledWrite(t *testing.T) {
+	for _, tty := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pipe", true: "pty"}[tty], func(t *testing.T) {
+			tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tracker.Close)
+			dir := t.TempDir()
+			proc := wf30Start(t, tracker, dir, tty)
+			t.Cleanup(func() { _ = syscall.Kill(-proc.Pid, syscall.SIGKILL) })
+
+			written := wf30CancelBlockedWrite(t, tracker, proc, tty)
+			if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if n, err := tracker.WriteInput(ctx, proc.ProcessID, []byte("B")); n != 1 || err != nil {
+				t.Fatalf("WriteInput after a cancelled write = (%d, %v), want (1, nil)", n, err)
+			}
+			out := filepath.Join(dir, "out")
+			want := int64(written + 1)
+			wf30Await(t, out, want, func(n int64) bool { return n >= want })
+			if got, err := os.ReadFile(out); err != nil || int64(len(got)) != want || got[written] != 'B' {
+				t.Fatalf("the process read %d bytes (%v), want %d ending in 'B'", len(got), err, want)
+			}
+		})
+	}
+}
+
+// TestWF30CloseInputDeliversEOTAfterFullQueue checks the last clause of
+// WF-30: on a PTY whose terminal input queue stays full, close-input returns
+// DeadlineExceeded and leaves stdin open, so that once the process reads, a
+// second close-input returns nil and the process reads EOT last.
+func TestWF30CloseInputDeliversEOTAfterFullQueue(t *testing.T) {
+	tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	// The terminal can take more input after the cancelled write, while it
+	// moves bytes into the input queue. Top it up a byte at a time until a
+	// write times out. If close-input still finds room for EOT, it delivers
+	// it, and the test starts over with a new process.
+	for attempt := 1; ; attempt++ {
+		dir := t.TempDir()
+		proc := wf30Start(t, tracker, dir, true)
+		t.Cleanup(func() { _ = syscall.Kill(-proc.Pid, syscall.SIGKILL) })
+		written := wf30CancelBlockedWrite(t, tracker, proc, true)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			n, err := tracker.WriteInput(ctx, proc.ProcessID, []byte("a"))
+			cancel()
+			written += n
+			if errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("topping up the terminal input queue: %v", err)
+			}
+		}
+		err := tracker.CloseInput(proc.ProcessID)
+		if err == nil && attempt < 5 {
+			_ = syscall.Kill(-proc.Pid, syscall.SIGKILL)
+			continue
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseInput on a full terminal input queue (attempt %d): %v, want context.DeadlineExceeded", attempt, err)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(dir, "out")
+		wf30Await(t, out, int64(written), func(n int64) bool { return n >= int64(written) })
+		if err := tracker.CloseInput(proc.ProcessID); err != nil {
+			t.Fatalf("second CloseInput: %v, want nil", err)
+		}
+		want := int64(written + 1)
+		wf30Await(t, out, want, func(n int64) bool { return n >= want })
+		if got, err := os.ReadFile(out); err != nil || int64(len(got)) != want || got[written] != 0x04 {
+			t.Fatalf("the process read %d bytes (%v), want %d ending in EOT", len(got), err, want)
+		}
+		return
+	}
+}
+
+// TestWF30WriteInputWithCancelledContext checks that WriteInput with a
+// context that has already ended writes nothing and returns
+// context.Canceled (WF-30).
+func TestWF30WriteInputWithCancelledContext(t *testing.T) {
+	tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	proc := wf30Start(t, tracker, t.TempDir(), false)
+	t.Cleanup(func() { _ = syscall.Kill(-proc.Pid, syscall.SIGKILL) })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Repeat: without the check of ctx up front, the wait for the stdin
+	// token and the write deadline each stop the write only some of the
+	// time.
+	for range 100 {
+		if n, err := tracker.WriteInput(ctx, proc.ProcessID, []byte("a")); n != 0 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("WriteInput with a cancelled context = (%d, %v), want (0, context.Canceled)", n, err)
+		}
+	}
+	if got := wf30PipeBytes(t, proc.Pid); got != 0 {
+		t.Fatalf("the stdin pipe holds %d bytes, want 0", got)
+	}
+}
+
+// TestWF30ReapClosesStdinPipe checks that reap closes the write end of the
+// stdin pipe that Start creates for WF-30: once processes with stdin have
+// exited, the guest holds no more file descriptors than before.
+func TestWF30ReapClosesStdinPipe(t *testing.T) {
+	logDir := t.TempDir()
+	tracker, err := NewTracker(DefaultConfig(logDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	// Keep the states reachable, so that no finalizer closes a file that
+	// reap leaves open.
+	var procs []*ProcessState
+	run := func() {
+		proc, err := tracker.Start(StartOptions{Command: []string{"true"}, Stdin: true})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		<-proc.Done()
+		procs = append(procs, proc)
+	}
+	// countFDs waits up to 2 s until the tracker has closed the log spools
+	// of the processes, which it may do after Done, and counts the open
+	// file descriptors.
+	countFDs := func() int {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			entries, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			spool := false
+			for _, e := range entries {
+				target, _ := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+				spool = spool || strings.HasPrefix(target, logDir)
+			}
+			if !spool || time.Now().After(deadline) {
+				return len(entries)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	run() // opens what the first process opens once, such as the poller
+	before := countFDs()
+	for range 3 {
+		run()
+	}
+	if got := countFDs(); got > before {
+		t.Fatalf("%d open file descriptors after 3 processes with stdin exited, want %d as before", got, before)
+	}
+	runtime.KeepAlive(procs)
 }
