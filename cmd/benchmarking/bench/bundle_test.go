@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 func TestValidateGCSFolderName(t *testing.T) {

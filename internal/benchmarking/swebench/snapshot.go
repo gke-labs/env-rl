@@ -28,7 +28,7 @@ import (
 	"sync"
 	"time"
 
-	env "github.com/agent-substrate/env/clients/go"
+	env "github.com/gke-labs/env-rl/clients/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

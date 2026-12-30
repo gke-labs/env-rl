@@ -24,7 +24,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/apiservice"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"

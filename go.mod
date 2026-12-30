@@ -1,4 +1,4 @@
-module github.com/agent-substrate/env
+module github.com/gke-labs/env-rl
 
 go 1.27.0
 

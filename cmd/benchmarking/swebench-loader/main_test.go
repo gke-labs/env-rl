@@ -40,9 +40,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"pgregory.net/rapid"
 )
 

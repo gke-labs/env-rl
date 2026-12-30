@@ -27,8 +27,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"

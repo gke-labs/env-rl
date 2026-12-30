@@ -20,7 +20,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
 )
 
 // TestControlTLSConfig checks AE-16, FS-20 and SL-20. Without

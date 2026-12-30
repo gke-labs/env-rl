@@ -1,28 +1,24 @@
-# Go client: package `env` (`github.com/agent-substrate/env/clients/go`)
+# Go client: package `env` (`github.com/gke-labs/env-rl/clients/go`)
 
 The Go client library for the Agent Substrate Environment API provides a programmatic interface to
 lifecycle and guest operations.
 
 ## Install
 
-The module path is a separate decision (README D8 of the Go client parity plan). Until it is made,
-`github.com/agent-substrate/env` on the public proxy resolves to the previous repository, so point
-the module at this repository with a `replace` directive.
-
 `github.com/gke-labs/env-rl` is a public repository, so `go` resolves it through `proxy.golang.org`
 like any other module (Go 1.27 or later):
 
 ```bash
-go mod edit -replace github.com/agent-substrate/env=github.com/gke-labs/env-rl@main
-go mod tidy
+go get github.com/gke-labs/env-rl/clients/go
 ```
 
-Check the pseudo-version that `go mod tidy` writes in the `replace` line against the current `main`.
-A `GOPRIVATE=github.com/ai-on-gke/*` setting from the previous private repository
-(`ai-on-gke/sandboxenv-rl`) is no longer needed.
+`go get` takes the latest release tag. Tags up to v0.3.0 declare the old module path (below), so
+until the next release use `@main`, which `go` pins to a pseudo-version. To build against a local
+clone instead, use `go mod edit -replace github.com/gke-labs/env-rl=/path/to/env-rl`.
 
-`go mod tidy` pins `@main` to a pseudo-version. To build against a local clone instead, use
-`go mod edit -replace github.com/agent-substrate/env=/path/to/env-rl`.
+The module path was `github.com/agent-substrate/env` before #118. Code that imports it, with a
+`replace github.com/agent-substrate/env => github.com/gke-labs/env-rl` line, rewrites its import
+paths to `github.com/gke-labs/env-rl` and drops the `replace` (see the CHANGELOG).
 
 ## Connect
 
@@ -30,8 +26,8 @@ The snippets below use these two imports:
 
 ```go
 import (
-	envclient "github.com/agent-substrate/env/clients/go"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	envclient "github.com/gke-labs/env-rl/clients/go"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 )
 ```
 
