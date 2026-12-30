@@ -22,9 +22,9 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/tool"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/tool"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

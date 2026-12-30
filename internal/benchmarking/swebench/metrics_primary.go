@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 func promSeriesWindowDelta(ps schema.PrometheusSeries) float64 {
@@ -304,7 +304,15 @@ func (rep *Report) upsertStatPrimary(st Stat) {
 				st.SizeMBP50 = rep.Stats[i].SizeMBP50
 				st.SizeMBP95 = rep.Stats[i].SizeMBP95
 				st.SizeMBMax = rep.Stats[i].SizeMBMax
-				st.CheckpointMBS = rep.Stats[i].CheckpointMBS
+				if st.Event == EventSuspend {
+					if st.SizeMBP50 > 0 && st.P50MS > 0 {
+						st.CheckpointMBS = round2(st.SizeMBP50 / (st.P50MS / 1000.0))
+					} else {
+						st.CheckpointMBS = 0
+					}
+				} else {
+					st.CheckpointMBS = rep.Stats[i].CheckpointMBS
+				}
 			}
 			if st.Retried == 0 {
 				st.Retried = rep.Stats[i].Retried
@@ -480,6 +488,12 @@ func (rep *Report) refreshHeadlineFromReport() {
 		hb.SustainedClaimsPerSec = old.SustainedClaimsPerSec
 		if hb.TasksPerMin == 0 {
 			hb.TasksPerMin = old.TasksPerMin
+		}
+		if cm, ok := rep.CustomMetrics["sdk_slot_wait_ms"]; (!ok || cm.Count <= 0) &&
+			hb.SDKSlotWaitP50MS == 0 && hb.SDKSlotWaitP95MS == 0 && hb.SDKSlotWaitP99MS == 0 {
+			hb.SDKSlotWaitP50MS = old.SDKSlotWaitP50MS
+			hb.SDKSlotWaitP95MS = old.SDKSlotWaitP95MS
+			hb.SDKSlotWaitP99MS = old.SDKSlotWaitP99MS
 		}
 	}
 	rep.Headline = hb

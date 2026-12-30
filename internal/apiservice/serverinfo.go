@@ -18,7 +18,7 @@ import (
 	"context"
 	"runtime/debug"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 )
 
 // ServerName is the server implementation GetServerInfo reports. Another
@@ -66,9 +66,25 @@ const (
 	FeatureEgressPolicyWait = "egress_policy_wait"
 	// FeatureForkEnvironment: ForkEnvironment is served.
 	FeatureForkEnvironment = "fork_environment"
+	// FeatureSnapshots: CreateSnapshot, GetSnapshot, ListSnapshots, and
+	// DeleteSnapshot are served, CreateEnvironment accepts source_snapshot, and
+	// ForkEnvironment accepts source_snapshot and snapshot_id.
+	FeatureSnapshots = "snapshots"
+	// FeatureFileSHA256: ReadFile and WriteFile forward sha256 and
+	// expected_sha256 fields (whether a response carries sha256 also depends on
+	// the environment's guest binary).
+	FeatureFileSHA256 = "file_sha256"
+	// FeatureSnapshotPolicy: the server runs with the snapshot store, so
+	// CreateSnapshot accepts labels and time_to_live, ListSnapshots accepts
+	// label_selector, ForkEnvironment accepts snapshot_time_to_live,
+	// SetSnapshotTimeToLive is served, and expired snapshots enter deferred
+	// deletion. Without the name, those policy operations are refused with
+	// FailedPrecondition.
+	FeatureSnapshotPolicy = "snapshot_policy"
 	// FeatureDefaultEgressPolicy: the server runs with a default egress
-	// policy, thus CreateEnvironment without egress_policy writes that
-	// policy. Without the name, such an environment gets no policy, and
+	// policy, thus CreateEnvironment without egress_policy and ForkEnvironment
+	// with source_snapshot write that policy. Without the name, such an
+	// environment gets no policy, and
 	// Substrate denies all its egress.
 	FeatureDefaultEgressPolicy = "default_egress_policy"
 	// FeaturePortCapabilityMint: the server runs with
@@ -106,12 +122,15 @@ func (s *Server) GetServerInfo(ctx context.Context, req *ateenvv1alpha.GetServer
 
 // features lists the optional features this server serves, in a fixed order.
 func (s *Server) features() []string {
-	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}
+	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureFileSHA256}
 	if s.Info.PortProxy {
 		f = append(f, FeaturePortProxy)
 	}
 	if s.Store != nil {
 		f = append(f, FeatureTimeToLive, FeatureLabels)
+	}
+	if s.SnapshotStore != nil {
+		f = append(f, FeatureSnapshotPolicy)
 	}
 	if s.DefaultEgressPolicy != nil {
 		f = append(f, FeatureDefaultEgressPolicy)

@@ -17,15 +17,39 @@ from __future__ import annotations
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from datetime import timedelta
 from typing import Any
 
-from ..types import EgressPolicy, EnvironmentSpec, RawSandboxInstance, TeardownReport
+from ..config import ValidationError
+from ..types import (
+    EgressPolicy,
+    EnvironmentSpec,
+    RawSandboxInstance,
+    SnapshotInfo,
+    SnapshotPage,
+    TeardownReport,
+)
+
+# Sentinel first element for snapshot-keyed warm pools (FL-81, FL-86). It never
+# equals any str template ID, so snapshot pools stay disjoint from image pools.
+_SNAPSHOT_POOL_TAG = object()
 
 # How many runs a driver keeps reap targets for, for verify_teardown (FL-18).
 # A reap cannot tell whether a verify follows, so each one records; past this
 # many runs the least recently reaped is dropped. A fleet verifies right after
 # its reap, so the run it reads is the newest.
 REAP_TARGET_RUNS = 64
+
+
+def _validate_source_snapshot(source_snapshot: Any) -> str | None:
+    """Validate an optional ``source_snapshot`` argument as a non-empty ``str``."""
+    if source_snapshot is None:
+        return None
+    if not isinstance(source_snapshot, str) or not source_snapshot:
+        raise ValidationError(
+            f"source_snapshot must be a non-empty str or None, got {source_snapshot!r}"
+        )
+    return source_snapshot
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
@@ -117,12 +141,14 @@ class BackendDriver(ABC):
         run_id: str | None = None,
         rootfs_image: str | None = None,
         egress_policy: EgressPolicy | None = None,
+        source_snapshot: str | None = None,
     ) -> None:
         """Provision warm replicas (Ready pods in K8s or Paused Actors in Substrate).
 
         Each replica is created with ``egress_policy`` and joins the pool of
-        its key (FL-22). The pool calls take ``egress_policy`` as ``acquire``
-        does: the fleet passes it only for a pool with a policy.
+        its key (FL-22). When ``source_snapshot`` is set, replicas are created
+        from that snapshot in a snapshot-keyed pool (FL-86). The fleet passes
+        ``egress_policy`` and ``source_snapshot`` only when set.
         """
 
     @abstractmethod
@@ -131,8 +157,9 @@ class BackendDriver(ABC):
         template_id: str,
         rootfs_image: str | None = None,
         egress_policy: EgressPolicy | None = None,
+        source_snapshot: str | None = None,
     ) -> None:
-        """Scale down warm pool for the template to 0."""
+        """Scale down warm pool for the template or snapshot to 0."""
 
     def resize_pool(
         self,
@@ -141,6 +168,7 @@ class BackendDriver(ABC):
         wait: bool = True,
         rootfs_image: str | None = None,
         egress_policy: EgressPolicy | None = None,
+        source_snapshot: str | None = None,
     ) -> None:
         """Set the warm pool to exactly ``replicas``: grow by provisioning, shrink
         by deleting idle warm replicas, never touching claimed ones. Drivers
@@ -153,6 +181,7 @@ class BackendDriver(ABC):
         template_id: str,
         rootfs_image: str | None = None,
         egress_policy: EgressPolicy | None = None,
+        source_snapshot: str | None = None,
     ) -> int | None:
         """Idle warm replicas in the pool, or None when the driver cannot tell."""
         return None
@@ -165,13 +194,16 @@ class BackendDriver(ABC):
         timeout_s: float = 180.0,
         rootfs_image: str | None = None,
         egress_policy: EgressPolicy | None = None,
+        source_snapshot: str | None = None,
     ) -> RawSandboxInstance:
         """Instantly claim a sandbox instance from warm pool or golden.
 
         A warm claim takes a sandbox only from the pool of ``egress_policy``'s
         key (FL-23), and a create sends ``egress_policy`` when set (FL-20).
-        The fleet passes the keyword only for a task with a policy, so a
-        driver without it keeps working for tasks without one.
+        When ``source_snapshot`` is set, the driver seeds the sandbox from that
+        snapshot and omits ``template`` and ``rootfs_image`` (FL-81). The fleet
+        passes ``egress_policy`` and ``source_snapshot`` only when set, so a
+        driver without them keeps working for calls that omit them.
         """
 
     @abstractmethod
@@ -202,3 +234,45 @@ class BackendDriver(ABC):
     def configure_labels(self, run_id: str, owner: str, labels: Mapping[str, str]) -> None:
         """Configure server-side labels attached to environments created by this driver (FL-64)."""
         raise NotImplementedError(f"{type(self).__name__} does not support label_environments")
+
+    def create_snapshot(
+        self,
+        name: str,
+        source_environment_id: str,
+        *,
+        time_to_live: float | timedelta | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> SnapshotInfo:
+        """Save ``source_environment_id`` as named snapshot ``name`` (FL-80)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support snapshots")
+
+    def list_snapshots(
+        self,
+        *,
+        label_selector: Mapping[str, str] | None = None,
+        include_internal: bool = False,
+        page_size: int = 0,
+        page_token: str = "",
+    ) -> SnapshotPage:
+        """Return one page of snapshots in the driver's atespace (FL-83)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support snapshots")
+
+    def delete_snapshot(self, name: str, *, force: bool = False) -> None:
+        """Delete snapshot ``name`` in the driver's atespace (FL-83)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support snapshots")
+
+    def fork(
+        self,
+        run_id: str,
+        count: int = 0,
+        *,
+        source_environment_id: str | None = None,
+        source_snapshot: str | None = None,
+        ids: Sequence[str] | None = None,
+        id_prefix: str | None = None,
+        snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+    ) -> tuple[list[RawSandboxInstance], str]:
+        """Fork an environment or snapshot and return ``(instances, source_tag)`` (FL-82)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support fork")

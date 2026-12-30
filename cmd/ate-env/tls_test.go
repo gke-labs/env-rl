@@ -24,10 +24,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	"github.com/agent-substrate/env/internal/routertls"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -128,7 +128,7 @@ func TestCA12CLITLSFlags(t *testing.T) {
 	// Surrounding whitespace is dropped, as in the Python client, thus a
 	// blank variable sets nothing.
 	t.Setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", " \n")
-	root := newRootCommand([]string{"server-info"})
+	root := newRootCommand([]string{"server-info"}, nil)
 	cmd, _, err := root.Find([]string{"server-info"})
 	if err != nil {
 		t.Fatal(err)

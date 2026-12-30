@@ -45,6 +45,11 @@ const (
 	EnvironmentService_DeleteEnvironment_FullMethodName          = "/ateenv.v1alpha.EnvironmentService/DeleteEnvironment"
 	EnvironmentService_SetEnvironmentTimeToLive_FullMethodName   = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentTimeToLive"
 	EnvironmentService_ForkEnvironment_FullMethodName            = "/ateenv.v1alpha.EnvironmentService/ForkEnvironment"
+	EnvironmentService_CreateSnapshot_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/CreateSnapshot"
+	EnvironmentService_GetSnapshot_FullMethodName                = "/ateenv.v1alpha.EnvironmentService/GetSnapshot"
+	EnvironmentService_ListSnapshots_FullMethodName              = "/ateenv.v1alpha.EnvironmentService/ListSnapshots"
+	EnvironmentService_DeleteSnapshot_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/DeleteSnapshot"
+	EnvironmentService_SetSnapshotTimeToLive_FullMethodName      = "/ateenv.v1alpha.EnvironmentService/SetSnapshotTimeToLive"
 	EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy"
 	EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy"
 	EnvironmentService_CheckEnvironmentEgress_FullMethodName     = "/ateenv.v1alpha.EnvironmentService/CheckEnvironmentEgress"
@@ -86,16 +91,129 @@ type EnvironmentServiceClient interface {
 	// call needs the environment store (GetServerInfo lists "time_to_live");
 	// without it the call is FAILED_PRECONDITION and changes nothing.
 	SetEnvironmentTimeToLive(ctx context.Context, in *SetEnvironmentTimeToLiveRequest, opts ...grpc.CallOption) (*SetEnvironmentTimeToLiveResponse, error)
-	// ForkEnvironment copies one environment count times: each copy resumes
-	// from the source's state at the time of the call, its memory and files
-	// included. The server suspends the source locally (a no-op when it is
-	// suspended or paused already), tags its snapshot in Substrate, and creates
-	// each copy from that tag under the source's template. The source stays
-	// suspended and wakes on its next call. Copies are born suspended and
-	// unplaced, like a new environment, and wake on their first call. All or
-	// nothing: when one copy fails, the server deletes the copies it created
-	// and the tag, and returns the error.
+	// ForkEnvironment copies one environment (or one saved snapshot) count
+	// times: each copy resumes from the source's state at the time of the call,
+	// or from the snapshot's saved state, its memory and files included (as the
+	// template's snapshot fidelity captures them). With id, the server suspends
+	// the source locally (a no-op when it is suspended or paused already), tags
+	// its snapshot in Substrate (under snapshot_id when set, else an internal
+	// fork-* name), and creates each copy from that tag under the source's
+	// template; the source stays suspended and wakes on its next call. With
+	// source_snapshot, the server creates each copy directly from that
+	// SNAPSHOT_STATUS_READY snapshot without suspending or tagging any actor.
+	// Copies are born suspended and unplaced, like a new environment, and wake
+	// on their first call. With id, when -max-snapshots-per-atespace is positive,
+	// the server counts non-golden tags in atespace before suspending or tagging
+	// and returns RESOURCE_EXHAUSTED at or above the limit (a soft cap;
+	// source_snapshot is not blocked). With id, snapshot_id, and a positive
+	// snapshot_time_to_live, the server writes the deadline right after creating
+	// the tag and before creating copies; if that write fails, it deletes the
+	// tag using its UID and version and returns the error (UNAVAILABLE, ABORTED,
+	// NOT_FOUND when the named tag was deleted before its deadline write,
+	// INVALID_ARGUMENT, or INTERNAL when the tag has no UID, rollback is skipped
+	// for a non-positive version, or rollback fails or aborts without confirming
+	// the tag is gone or replaced). All or nothing: when one copy fails, the
+	// server deletes the copies it created and, only when this call created the
+	// tag, the tag (plus any matching-UID deadline record written by this call
+	// once the tag is deleted; the orphan sweep collects a record written
+	// concurrently), and returns the error. A pre-existing source_snapshot is
+	// never deleted.
 	ForkEnvironment(ctx context.Context, in *ForkEnvironmentRequest, opts ...grpc.CallOption) (*ForkEnvironmentResponse, error)
+	// CreateSnapshot saves the state of an environment as a named snapshot
+	// (a Substrate Tag with TAG_SCOPE_ATESPACE) in the same atespace. The
+	// server first validates syntax (id, source_environment_id, atespace,
+	// time_to_live, labels) and rejects an empty or non-DNS-label id, a name
+	// starting with "fork-", or a name matching the UID of an ActorTemplate in
+	// the atespace with INVALID_ARGUMENT. When the snapshot store is off
+	// (GetServerInfo omits "snapshot_policy"), a positive time_to_live or
+	// non-empty labels then returns FAILED_PRECONDITION before GetTag, any
+	// suspend, or CreateTag. The server then checks whether id already exists
+	// (ALREADY_EXISTS), and when -max-snapshots-per-atespace is positive checks
+	// the atespace's non-golden tag count (RESOURCE_EXHAUSTED at or above the
+	// limit, a soft cap), before suspending or tagging. It then reads the source
+	// (NOT_FOUND when missing), suspends it locally (the source stays suspended
+	// until its next call, as in ForkEnvironment), and calls Substrate's
+	// CreateTag. With a positive time_to_live or non-empty labels, it writes the
+	// snapshot store record and returns the written expire_time and labels at
+	// once (or SNAPSHOT_STATUS_DELETING if a concurrent DeleteSnapshot marked
+	// the tag first). If that write fails, it deletes the new tag using its UID
+	// and version and returns the error (UNAVAILABLE on store failure or
+	// timeout, ABORTED after 3 store conflicts or when the tag was replaced,
+	// NOT_FOUND when the tag was deleted first, INVALID_ARGUMENT when
+	// expire_time falls outside the valid non-zero timestamp range, or INTERNAL
+	// when the tag has no UID, rollback is skipped for a non-positive version,
+	// or rollback fails or aborts without confirming the tag is gone or
+	// replaced). Without labels or a positive time_to_live,
+	// it writes no store record and returns the snapshot in
+	// SNAPSHOT_STATUS_READY. A server that lists the feature "snapshots" serves
+	// this RPC, and one that predates it answers UNIMPLEMENTED.
+	CreateSnapshot(ctx context.Context, in *CreateSnapshotRequest, opts ...grpc.CallOption) (*CreateSnapshotResponse, error)
+	// GetSnapshot retrieves one snapshot in an atespace. INVALID_ARGUMENT for
+	// an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot
+	// does not exist, is a Substrate golden tag, or has a scope other than
+	// TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED). When the snapshot store
+	// is on, GetSnapshot attaches expire_time, labels, and any deleting status
+	// from the replica's informer for a matching tag UID, and returns
+	// UNAVAILABLE before the informer finishes its first sync. A server that
+	// predates the RPC answers UNIMPLEMENTED.
+	GetSnapshot(ctx context.Context, in *GetSnapshotRequest, opts ...grpc.CallOption) (*GetSnapshotResponse, error)
+	// ListSnapshots returns the snapshots of one atespace, one page per call.
+	// Without label_selector, the server reads one page of Substrate's tags and
+	// omits Substrate golden tags, tags with a scope other than
+	// TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED), and (unless
+	// include_internal is true) internal fork-* tags. With a non-empty
+	// label_selector (requires "snapshot_policy"; FAILED_PRECONDITION when the
+	// store is off), the server matches the replica's informer in ascending
+	// snapshot ID order with no Kubernetes API calls, drops fork-* IDs unless
+	// include_internal is true, slices up to page_size strictly after
+	// page_token, and reads each matched tag from Substrate (skipping missing,
+	// empty-UID, UID-mismatched, golden, and non-TAG_SCOPE_ATESPACE tags).
+	// Because filtering runs after the read, a page can be shorter than
+	// page_size, or empty with a next_page_token: follow the token until it is
+	// empty. When the snapshot store is on, ListSnapshots attaches expire_time,
+	// labels, and any deleting status for matching tag UIDs, and returns
+	// UNAVAILABLE before the informer syncs. A server that predates the RPC
+	// answers UNIMPLEMENTED.
+	ListSnapshots(ctx context.Context, in *ListSnapshotsRequest, opts ...grpc.CallOption) (*ListSnapshotsResponse, error)
+	// DeleteSnapshot deletes one snapshot in an atespace and the snapshot
+	// objects it owns, using the tag's UID and version as the Substrate delete
+	// precondition (ABORTED if either changed concurrently, or if the snapshot
+	// store record changed on every retry). INVALID_ARGUMENT for an empty or
+	// non-DNS-label id or atespace. NOT_FOUND when the snapshot does not exist.
+	// FAILED_PRECONDITION for a Substrate golden tag or a tag with a scope other
+	// than TAG_SCOPE_ATESPACE (also with force=true). Without force, when
+	// --environment-store=configmaps is off, the server scans the atespace's
+	// actors synchronously and returns FAILED_PRECONDITION naming borrowing
+	// environment IDs when any actor still borrows the snapshot's durable URI.
+	// Without force, when --environment-store=configmaps is on, the server
+	// always marks the snapshot SNAPSHOT_STATUS_DELETING (even with zero
+	// borrowers) and deletes the tag asynchronously after a 60 s grace window
+	// once no actor borrows it (UNAVAILABLE if the store write fails; the tag
+	// stays). A repeat call keeps an earlier deleting timestamp, and resets a
+	// failed record to retry. With force=true, the server skips the borrower
+	// check, deletes the tag directly, and removes any matching snapshot store
+	// record (still returning OK if record removal fails); any environment that
+	// still borrows the tag becomes unrecoverable. A server that predates the
+	// RPC answers UNIMPLEMENTED.
+	DeleteSnapshot(ctx context.Context, in *DeleteSnapshotRequest, opts ...grpc.CallOption) (*DeleteSnapshotResponse, error)
+	// SetSnapshotTimeToLive gives a snapshot a new deadline, counted from the
+	// time the server handles the call, or removes its deadline when
+	// time_to_live is unset or zero. Once past expire_time, the sweep marks the
+	// snapshot SNAPSHOT_STATUS_DELETING and deletes it after the 60 s grace
+	// window once no actor borrows it. The call needs the snapshot store
+	// (GetServerInfo lists "snapshot_policy"). Without it, the call returns
+	// FAILED_PRECONDITION (also when clearing) and changes nothing.
+	// INVALID_ARGUMENT for an empty or non-DNS-label id or atespace, or an
+	// invalid, negative, or out-of-range time_to_live. NOT_FOUND when the
+	// snapshot does not exist or is deleted before its record is written.
+	// FAILED_PRECONDITION for a Substrate golden tag, a tag with a scope other
+	// than TAG_SCOPE_ATESPACE, or a snapshot that is already deleting (including
+	// a failed deferred delete, which DeleteSnapshot resets instead). ABORTED
+	// when the tag changed concurrently or the store record changed on each of 3
+	// tries. UNAVAILABLE when a store read or write fails or times out. INTERNAL
+	// when Substrate returns a tag with no UID. A server that predates the RPC
+	// answers UNIMPLEMENTED.
+	SetSnapshotTimeToLive(ctx context.Context, in *SetSnapshotTimeToLiveRequest, opts ...grpc.CallOption) (*SetSnapshotTimeToLiveResponse, error)
 	// SetEnvironmentEgressPolicy replaces the egress policy of an environment
 	// with the request's, or gives it one when it has none, and returns the
 	// policy as stored. It does not wake a suspended environment: the next
@@ -276,6 +394,56 @@ func (c *environmentServiceClient) ForkEnvironment(ctx context.Context, in *Fork
 	return out, nil
 }
 
+func (c *environmentServiceClient) CreateSnapshot(ctx context.Context, in *CreateSnapshotRequest, opts ...grpc.CallOption) (*CreateSnapshotResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateSnapshotResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_CreateSnapshot_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) GetSnapshot(ctx context.Context, in *GetSnapshotRequest, opts ...grpc.CallOption) (*GetSnapshotResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetSnapshotResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_GetSnapshot_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) ListSnapshots(ctx context.Context, in *ListSnapshotsRequest, opts ...grpc.CallOption) (*ListSnapshotsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListSnapshotsResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_ListSnapshots_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) DeleteSnapshot(ctx context.Context, in *DeleteSnapshotRequest, opts ...grpc.CallOption) (*DeleteSnapshotResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteSnapshotResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_DeleteSnapshot_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) SetSnapshotTimeToLive(ctx context.Context, in *SetSnapshotTimeToLiveRequest, opts ...grpc.CallOption) (*SetSnapshotTimeToLiveResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetSnapshotTimeToLiveResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_SetSnapshotTimeToLive_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *environmentServiceClient) SetEnvironmentEgressPolicy(ctx context.Context, in *SetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*SetEnvironmentEgressPolicyResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetEnvironmentEgressPolicyResponse)
@@ -423,16 +591,129 @@ type EnvironmentServiceServer interface {
 	// call needs the environment store (GetServerInfo lists "time_to_live");
 	// without it the call is FAILED_PRECONDITION and changes nothing.
 	SetEnvironmentTimeToLive(context.Context, *SetEnvironmentTimeToLiveRequest) (*SetEnvironmentTimeToLiveResponse, error)
-	// ForkEnvironment copies one environment count times: each copy resumes
-	// from the source's state at the time of the call, its memory and files
-	// included. The server suspends the source locally (a no-op when it is
-	// suspended or paused already), tags its snapshot in Substrate, and creates
-	// each copy from that tag under the source's template. The source stays
-	// suspended and wakes on its next call. Copies are born suspended and
-	// unplaced, like a new environment, and wake on their first call. All or
-	// nothing: when one copy fails, the server deletes the copies it created
-	// and the tag, and returns the error.
+	// ForkEnvironment copies one environment (or one saved snapshot) count
+	// times: each copy resumes from the source's state at the time of the call,
+	// or from the snapshot's saved state, its memory and files included (as the
+	// template's snapshot fidelity captures them). With id, the server suspends
+	// the source locally (a no-op when it is suspended or paused already), tags
+	// its snapshot in Substrate (under snapshot_id when set, else an internal
+	// fork-* name), and creates each copy from that tag under the source's
+	// template; the source stays suspended and wakes on its next call. With
+	// source_snapshot, the server creates each copy directly from that
+	// SNAPSHOT_STATUS_READY snapshot without suspending or tagging any actor.
+	// Copies are born suspended and unplaced, like a new environment, and wake
+	// on their first call. With id, when -max-snapshots-per-atespace is positive,
+	// the server counts non-golden tags in atespace before suspending or tagging
+	// and returns RESOURCE_EXHAUSTED at or above the limit (a soft cap;
+	// source_snapshot is not blocked). With id, snapshot_id, and a positive
+	// snapshot_time_to_live, the server writes the deadline right after creating
+	// the tag and before creating copies; if that write fails, it deletes the
+	// tag using its UID and version and returns the error (UNAVAILABLE, ABORTED,
+	// NOT_FOUND when the named tag was deleted before its deadline write,
+	// INVALID_ARGUMENT, or INTERNAL when the tag has no UID, rollback is skipped
+	// for a non-positive version, or rollback fails or aborts without confirming
+	// the tag is gone or replaced). All or nothing: when one copy fails, the
+	// server deletes the copies it created and, only when this call created the
+	// tag, the tag (plus any matching-UID deadline record written by this call
+	// once the tag is deleted; the orphan sweep collects a record written
+	// concurrently), and returns the error. A pre-existing source_snapshot is
+	// never deleted.
 	ForkEnvironment(context.Context, *ForkEnvironmentRequest) (*ForkEnvironmentResponse, error)
+	// CreateSnapshot saves the state of an environment as a named snapshot
+	// (a Substrate Tag with TAG_SCOPE_ATESPACE) in the same atespace. The
+	// server first validates syntax (id, source_environment_id, atespace,
+	// time_to_live, labels) and rejects an empty or non-DNS-label id, a name
+	// starting with "fork-", or a name matching the UID of an ActorTemplate in
+	// the atespace with INVALID_ARGUMENT. When the snapshot store is off
+	// (GetServerInfo omits "snapshot_policy"), a positive time_to_live or
+	// non-empty labels then returns FAILED_PRECONDITION before GetTag, any
+	// suspend, or CreateTag. The server then checks whether id already exists
+	// (ALREADY_EXISTS), and when -max-snapshots-per-atespace is positive checks
+	// the atespace's non-golden tag count (RESOURCE_EXHAUSTED at or above the
+	// limit, a soft cap), before suspending or tagging. It then reads the source
+	// (NOT_FOUND when missing), suspends it locally (the source stays suspended
+	// until its next call, as in ForkEnvironment), and calls Substrate's
+	// CreateTag. With a positive time_to_live or non-empty labels, it writes the
+	// snapshot store record and returns the written expire_time and labels at
+	// once (or SNAPSHOT_STATUS_DELETING if a concurrent DeleteSnapshot marked
+	// the tag first). If that write fails, it deletes the new tag using its UID
+	// and version and returns the error (UNAVAILABLE on store failure or
+	// timeout, ABORTED after 3 store conflicts or when the tag was replaced,
+	// NOT_FOUND when the tag was deleted first, INVALID_ARGUMENT when
+	// expire_time falls outside the valid non-zero timestamp range, or INTERNAL
+	// when the tag has no UID, rollback is skipped for a non-positive version,
+	// or rollback fails or aborts without confirming the tag is gone or
+	// replaced). Without labels or a positive time_to_live,
+	// it writes no store record and returns the snapshot in
+	// SNAPSHOT_STATUS_READY. A server that lists the feature "snapshots" serves
+	// this RPC, and one that predates it answers UNIMPLEMENTED.
+	CreateSnapshot(context.Context, *CreateSnapshotRequest) (*CreateSnapshotResponse, error)
+	// GetSnapshot retrieves one snapshot in an atespace. INVALID_ARGUMENT for
+	// an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot
+	// does not exist, is a Substrate golden tag, or has a scope other than
+	// TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED). When the snapshot store
+	// is on, GetSnapshot attaches expire_time, labels, and any deleting status
+	// from the replica's informer for a matching tag UID, and returns
+	// UNAVAILABLE before the informer finishes its first sync. A server that
+	// predates the RPC answers UNIMPLEMENTED.
+	GetSnapshot(context.Context, *GetSnapshotRequest) (*GetSnapshotResponse, error)
+	// ListSnapshots returns the snapshots of one atespace, one page per call.
+	// Without label_selector, the server reads one page of Substrate's tags and
+	// omits Substrate golden tags, tags with a scope other than
+	// TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED), and (unless
+	// include_internal is true) internal fork-* tags. With a non-empty
+	// label_selector (requires "snapshot_policy"; FAILED_PRECONDITION when the
+	// store is off), the server matches the replica's informer in ascending
+	// snapshot ID order with no Kubernetes API calls, drops fork-* IDs unless
+	// include_internal is true, slices up to page_size strictly after
+	// page_token, and reads each matched tag from Substrate (skipping missing,
+	// empty-UID, UID-mismatched, golden, and non-TAG_SCOPE_ATESPACE tags).
+	// Because filtering runs after the read, a page can be shorter than
+	// page_size, or empty with a next_page_token: follow the token until it is
+	// empty. When the snapshot store is on, ListSnapshots attaches expire_time,
+	// labels, and any deleting status for matching tag UIDs, and returns
+	// UNAVAILABLE before the informer syncs. A server that predates the RPC
+	// answers UNIMPLEMENTED.
+	ListSnapshots(context.Context, *ListSnapshotsRequest) (*ListSnapshotsResponse, error)
+	// DeleteSnapshot deletes one snapshot in an atespace and the snapshot
+	// objects it owns, using the tag's UID and version as the Substrate delete
+	// precondition (ABORTED if either changed concurrently, or if the snapshot
+	// store record changed on every retry). INVALID_ARGUMENT for an empty or
+	// non-DNS-label id or atespace. NOT_FOUND when the snapshot does not exist.
+	// FAILED_PRECONDITION for a Substrate golden tag or a tag with a scope other
+	// than TAG_SCOPE_ATESPACE (also with force=true). Without force, when
+	// --environment-store=configmaps is off, the server scans the atespace's
+	// actors synchronously and returns FAILED_PRECONDITION naming borrowing
+	// environment IDs when any actor still borrows the snapshot's durable URI.
+	// Without force, when --environment-store=configmaps is on, the server
+	// always marks the snapshot SNAPSHOT_STATUS_DELETING (even with zero
+	// borrowers) and deletes the tag asynchronously after a 60 s grace window
+	// once no actor borrows it (UNAVAILABLE if the store write fails; the tag
+	// stays). A repeat call keeps an earlier deleting timestamp, and resets a
+	// failed record to retry. With force=true, the server skips the borrower
+	// check, deletes the tag directly, and removes any matching snapshot store
+	// record (still returning OK if record removal fails); any environment that
+	// still borrows the tag becomes unrecoverable. A server that predates the
+	// RPC answers UNIMPLEMENTED.
+	DeleteSnapshot(context.Context, *DeleteSnapshotRequest) (*DeleteSnapshotResponse, error)
+	// SetSnapshotTimeToLive gives a snapshot a new deadline, counted from the
+	// time the server handles the call, or removes its deadline when
+	// time_to_live is unset or zero. Once past expire_time, the sweep marks the
+	// snapshot SNAPSHOT_STATUS_DELETING and deletes it after the 60 s grace
+	// window once no actor borrows it. The call needs the snapshot store
+	// (GetServerInfo lists "snapshot_policy"). Without it, the call returns
+	// FAILED_PRECONDITION (also when clearing) and changes nothing.
+	// INVALID_ARGUMENT for an empty or non-DNS-label id or atespace, or an
+	// invalid, negative, or out-of-range time_to_live. NOT_FOUND when the
+	// snapshot does not exist or is deleted before its record is written.
+	// FAILED_PRECONDITION for a Substrate golden tag, a tag with a scope other
+	// than TAG_SCOPE_ATESPACE, or a snapshot that is already deleting (including
+	// a failed deferred delete, which DeleteSnapshot resets instead). ABORTED
+	// when the tag changed concurrently or the store record changed on each of 3
+	// tries. UNAVAILABLE when a store read or write fails or times out. INTERNAL
+	// when Substrate returns a tag with no UID. A server that predates the RPC
+	// answers UNIMPLEMENTED.
+	SetSnapshotTimeToLive(context.Context, *SetSnapshotTimeToLiveRequest) (*SetSnapshotTimeToLiveResponse, error)
 	// SetEnvironmentEgressPolicy replaces the egress policy of an environment
 	// with the request's, or gives it one when it has none, and returns the
 	// policy as stored. It does not wake a suspended environment: the next
@@ -563,6 +844,21 @@ func (UnimplementedEnvironmentServiceServer) SetEnvironmentTimeToLive(context.Co
 }
 func (UnimplementedEnvironmentServiceServer) ForkEnvironment(context.Context, *ForkEnvironmentRequest) (*ForkEnvironmentResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForkEnvironment not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) CreateSnapshot(context.Context, *CreateSnapshotRequest) (*CreateSnapshotResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateSnapshot not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) GetSnapshot(context.Context, *GetSnapshotRequest) (*GetSnapshotResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetSnapshot not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) ListSnapshots(context.Context, *ListSnapshotsRequest) (*ListSnapshotsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListSnapshots not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) DeleteSnapshot(context.Context, *DeleteSnapshotRequest) (*DeleteSnapshotResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteSnapshot not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) SetSnapshotTimeToLive(context.Context, *SetSnapshotTimeToLiveRequest) (*SetSnapshotTimeToLiveResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetSnapshotTimeToLive not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) SetEnvironmentEgressPolicy(context.Context, *SetEnvironmentEgressPolicyRequest) (*SetEnvironmentEgressPolicyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetEnvironmentEgressPolicy not implemented")
@@ -740,6 +1036,96 @@ func _EnvironmentService_ForkEnvironment_Handler(srv interface{}, ctx context.Co
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(EnvironmentServiceServer).ForkEnvironment(ctx, req.(*ForkEnvironmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_CreateSnapshot_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateSnapshotRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).CreateSnapshot(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_CreateSnapshot_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).CreateSnapshot(ctx, req.(*CreateSnapshotRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_GetSnapshot_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSnapshotRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).GetSnapshot(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_GetSnapshot_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).GetSnapshot(ctx, req.(*GetSnapshotRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_ListSnapshots_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListSnapshotsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).ListSnapshots(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_ListSnapshots_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).ListSnapshots(ctx, req.(*ListSnapshotsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_DeleteSnapshot_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteSnapshotRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).DeleteSnapshot(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_DeleteSnapshot_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).DeleteSnapshot(ctx, req.(*DeleteSnapshotRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_SetSnapshotTimeToLive_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetSnapshotTimeToLiveRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).SetSnapshotTimeToLive(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_SetSnapshotTimeToLive_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).SetSnapshotTimeToLive(ctx, req.(*SetSnapshotTimeToLiveRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -969,6 +1355,26 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForkEnvironment",
 			Handler:    _EnvironmentService_ForkEnvironment_Handler,
+		},
+		{
+			MethodName: "CreateSnapshot",
+			Handler:    _EnvironmentService_CreateSnapshot_Handler,
+		},
+		{
+			MethodName: "GetSnapshot",
+			Handler:    _EnvironmentService_GetSnapshot_Handler,
+		},
+		{
+			MethodName: "ListSnapshots",
+			Handler:    _EnvironmentService_ListSnapshots_Handler,
+		},
+		{
+			MethodName: "DeleteSnapshot",
+			Handler:    _EnvironmentService_DeleteSnapshot_Handler,
+		},
+		{
+			MethodName: "SetSnapshotTimeToLive",
+			Handler:    _EnvironmentService_SetSnapshotTimeToLive_Handler,
 		},
 		{
 			MethodName: "SetEnvironmentEgressPolicy",

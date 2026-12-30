@@ -31,6 +31,7 @@ def _settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
         "SUBSTRATE_ENV_API",
         "SUBSTRATE_ENV_AUTH_TOKEN",
         "SUBSTRATE_ENV_ATESPACE",
+        "SUBSTRATE_ENV_E2B_HOST_SUFFIX",
         "SUBSTRATE_ENV_E2B_TEMPLATES",
         "SUBSTRATE_ENV_E2B_WAKE_WAIT",
         "SUBSTRATE_ENV_E2B_INTERNET_ACCESS",
@@ -156,3 +157,8 @@ def test_the_wake_wait_is_whole_seconds_and_zero_sends_no_header(monkeypatch, ra
 def test_a_wake_wait_that_the_port_proxy_would_refuse_is_an_error(monkeypatch, raw):
     with pytest.raises(InvalidArgumentException, match="SUBSTRATE_ENV_E2B_WAKE_WAIT"):
         _settings(monkeypatch, SUBSTRATE_ENV_E2B_WAKE_WAIT=raw)
+
+
+def test_settings_helper_clears_host_suffix_env(monkeypatch):
+    monkeypatch.setenv("SUBSTRATE_ENV_E2B_HOST_SUFFIX", "localhost")
+    assert _settings(monkeypatch).host_suffix is None

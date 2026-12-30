@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import concurrent.futures
 import logging
 import queue
 import threading
@@ -442,6 +443,8 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         cwd: str = "",
         env: dict[str, str] | None = None,
         timeout_s: float = 120.0,
+        *,
+        wait_for_output_eof: bool = False,
     ) -> ExecResult:
         """Native async execution honoring command contract: argv list runs directly, string runs in shell."""
         self._check_open()
@@ -460,7 +463,11 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                     async def _run_argv() -> ShellResult:
                         nonlocal active_proc
                         proc = await active_env.start_process(
-                            argv, cwd=cwd, env=env, timeout=timeout_s
+                            argv,
+                            cwd=cwd,
+                            env=env,
+                            timeout=timeout_s,
+                            wait_for_output_eof=wait_for_output_eof,
                         )
                         active_proc = proc
                         # Resumes a broken stream as Env.shell() does.
@@ -482,11 +489,21 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                     if hasattr(asyncio, "timeout"):
                         async with asyncio.timeout(timeout_s + grace_s):
                             shell_res = await active_env.shell(
-                                command, cwd=cwd, env=env, timeout=timeout_s
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                timeout=timeout_s,
+                                wait_for_output_eof=wait_for_output_eof,
                             )
                     else:
                         shell_res = await asyncio.wait_for(
-                            active_env.shell(command, cwd=cwd, env=env, timeout=timeout_s),
+                            active_env.shell(
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                timeout=timeout_s,
+                                wait_for_output_eof=wait_for_output_eof,
+                            ),
                             timeout=timeout_s + grace_s,
                         )
             except (builtins.TimeoutError, asyncio.TimeoutError):
@@ -562,9 +579,19 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         cwd: str = "",
         env: dict[str, str] | None = None,
         timeout_s: float = 120.0,
+        *,
+        wait_for_output_eof: bool = False,
     ) -> ExecResult:
         """Synchronous wrapper for exec_async."""
-        return self._sync(self.exec_async(command, cwd=cwd, env=env, timeout_s=timeout_s))
+        return self._sync(
+            self.exec_async(
+                command,
+                cwd=cwd,
+                env=env,
+                timeout_s=timeout_s,
+                wait_for_output_eof=wait_for_output_eof,
+            )
+        )
 
     async def stream_process_async(
         self,
@@ -596,17 +623,22 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
     ) -> Iterator[str]:
         """Synchronously stream output chunks in real time."""
         self._check_open()
-        q: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
+        q: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue()
 
         async def _pump():
             try:
                 async for item in self.stream_process_async(argv, cwd=cwd, env=env):
                     q.put((item, None))
                 q.put((None, None))
-            except Exception as e:
+            except BaseException as e:
                 q.put((None, e))
 
+        def _on_done(done: concurrent.futures.Future[Any]) -> None:
+            if done.cancelled():
+                q.put((None, concurrent.futures.CancelledError()))
+
         fut = self._get_loop_runner().submit(_pump())
+        fut.add_done_callback(_on_done)
         try:
             while True:
                 item, err = q.get()

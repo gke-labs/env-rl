@@ -33,16 +33,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/envstore"
-	"github.com/agent-substrate/env/internal/hostcheck"
-	"github.com/agent-substrate/env/internal/mcp"
-	"github.com/agent-substrate/env/internal/portproxy"
-	"github.com/agent-substrate/env/internal/routertls"
-	"github.com/agent-substrate/env/internal/telemetry"
-	"github.com/agent-substrate/env/internal/unknownfields"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/hostcheck"
+	"github.com/gke-labs/env-rl/internal/mcp"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/snapstore"
+	"github.com/gke-labs/env-rl/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/unknownfields"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -252,18 +253,24 @@ func main() {
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
 		wakeStateReadCap  = flag.Duration("wake-state-read-cap", apiservice.DefaultWakeStateReadCap, "how long a control-plane state read may take during a wake before being cut; slower reads leave the state unknown and the wait probes again; 0 or less means the default")
 		warmMaxProbes     = flag.Int("warm-max-probes-per-node", apiservice.DefaultWarmMaxProbesPerNode, "most WarmImage probe environments in flight per node of one worker selector, across calls: a round takes nodes x probes_per_node slots on its selector before it creates its probes and gives them back once they are deleted, so a pre-flight that fans out one WarmImage per image puts at most this many first boots (image unpacks) on a node at once; a request's probes_per_node above it is refused, and a round that waits for slots is logged")
+		derivedTemplates  = flag.Int("derived-templates-per-atespace", 0, "soft limit on derived ActorTemplates (without delete_time) per atespace before CreateEnvironment, EnsureImageTemplate or WarmImage refuses to create a new one with RESOURCE_EXHAUSTED (no ate-env-start-failure trailer). Existing templates and failed-template recreates still succeed. The count from ListActorTemplates is cached for 10 s per atespace and raised by each template this replica creates, so concurrent creates and other replicas can push an atespace past the limit. 0 (the default) sets no limit; a negative value ends the process")
+		maxSnapshots      = flag.Int("max-snapshots-per-atespace", 0, "soft limit on non-golden Substrate tags per atespace (including user snapshots, internal fork-* tags, pending and deleting tags, and non-golden tags of any scope) before CreateSnapshot or a tag-creating ForkEnvironment refuses with RESOURCE_EXHAUSTED. Checked with ListTags before suspending or creating a tag, with or without --environment-store=configmaps; ForkEnvironment with source_snapshot is not blocked. Concurrent creates across requests or replicas can briefly exceed the limit. 0 (the default) sets no limit; a negative value ends the process")
 		wakeNoCapGrace    = flag.Duration("wake-no-capacity-grace", 0, "when positive, fail a guest call with RESOURCE_EXHAUSTED (trailer ate-env-start-failure: no-capacity) once the router has said for this long that no worker has room for the environment, or that the environment is larger than every eligible worker, instead of waiting the whole --wake-budget; 0 (the default) keeps waiting, since capacity can come back as nodes scale up or other environments stop, and a larger worker can come")
 		allowedHosts      = flag.String("allowed-hosts", "", "comma-separated host names that HTTP callers may send in the Host header, next to IP addresses, localhost, names under .localhost and the names of --service-name, which are always allowed; a leading *. allows the names below it. Other names get 403, which blocks DNS rebinding against the listener, the MCP endpoint and the port proxy. gRPC requests are not checked")
 		serviceName       = flag.String("service-name", "ate-env-api", "name of the Kubernetes Service in front of ate-env-api; its in-cluster names are allowed hosts (<name>, <name>.<namespace>, <name>.<namespace>.svc and <name>.<namespace>.svc.<cluster domain>, with the namespace and cluster domain read from /etc/resolv.conf, else the namespace from POD_NAMESPACE). Empty allows none of them")
 		maxStreams        = flag.Int("max-concurrent-streams", DefaultMaxConcurrentStreams, "most concurrent HTTP/2 streams (gRPC calls) one client connection may have open; calls beyond it queue in the client. Go's default is 250, which a single trainer process reaches with a few hundred sandboxes, because every exec holds a stream for the whole command and its wake")
 		enableTracing     = flag.Bool("enable-tracing", false, "export OpenTelemetry traces over OTLP/gRPC, configured by OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_INSECURE; incoming W3C trace context is continued and passed on to ateapi and the guests")
 		metricsAddr       = flag.String("metrics-listen-addr", "", "address to serve Prometheus metrics on, at /metrics, on a listener of its own, e.g. :9090; empty (the default) disables metrics. The listener has no authentication and no Host check: it serves request counts by method and code, atespace names with environment counts by state, and the build version to anyone who can reach it, so bind it where only trusted scrapers can")
-		environmentStore  = flag.String("environment-store", "", "where ate-env-api keeps the labels and the deadline of an environment, which Substrate has no field for: empty (the default) keeps none and makes no call to Kubernetes; \"configmaps\" keeps one ConfigMap for each such environment in the namespace of ate-env-api, which needs the Role that ate-env manifest --environment-metadata prints")
+		environmentStore  = flag.String("environment-store", "", "where ate-env-api keeps environment and snapshot labels, deadlines, and snapshot deletion records, which Substrate has no field for: empty (the default) keeps none and makes no call to Kubernetes; \"configmaps\" keeps ConfigMaps in the namespace of ate-env-api (also turning on snapshot_policy, deferred DeleteSnapshot, and automatic cleanup of ephemeral fork-* tags), which needs the Role that ate-env manifest --environment-metadata prints")
 		storeQPS          = flag.Float64("environment-store-qps", defaultEnvironmentStoreQPS, "with --environment-store=configmaps, the most requests per second this process sends to the Kubernetes API over time; a negative value sets no limit in the client and leaves the limit to the API server (API Priority and Fairness). client-go's own default, 5, is for a command-line tool: at that rate the object deletes of a fleet teardown wait inside DeleteEnvironment")
 		storeBurst        = flag.Int("environment-store-burst", defaultEnvironmentStoreBurst, "with --environment-store=configmaps, how many requests to the Kubernetes API this process can send at once before --environment-store-qps applies")
+		templateGCIdle    = flag.Duration("template-gc-idle", 0, "delete unused derived ActorTemplates whose effective last use is older than this duration, sweeping every 5m with ±10% jitter. 0 (the default) turns the sweep off. A non-zero value must be at least 1h and needs --environment-store=configmaps. The Substrate token needs global ListActorTemplates and ListTags permissions (global viewer) and DeleteActorTemplate in each swept atespace (atespace editor). Keep node clocks within 30 s across replicas and run the same sweep flags on all replicas. Limits: docs/security/threat-model.md")
+		templateGCFailed  = flag.Duration("template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "with --template-gc-idle, idle threshold for derived ActorTemplates whose golden snapshot failed or is still baking (also requiring create_time older than this duration). Must be at least 20m when --template-gc-idle is set. Ignored when --template-gc-idle is 0")
+		templateGCDryRun  = flag.Bool("template-gc-dry-run", false, "with --template-gc-idle, log and count each derived ActorTemplate the sweep would delete (dry_run=\"true\"), clear its marks, and delete no template and no record. Ignored when --template-gc-idle is 0")
 		environmentsTTL   = flag.Duration("metrics-environments-ttl", telemetry.DefaultEnvironmentsCacheTTL, "how long ate_env_api_environments serves one read of the control plane (a ListActors per atespace) before a scrape reads it again")
 		routerPoolSize    = flag.Int("router-pool-size", 0, "number of persistent round_robin gRPC connections pooled to the atenet router; 0 opens one connection per guest call (defaults to ATE_ENV_ROUTER_POOL_SIZE when the flag is not set)")
 		reactiveWake      = flag.Bool("reactive-wake", false, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable (except StartProcess on pre-guest AssignWorker prerequisite errors, which wake and retry)")
+		streamResume      = flag.Bool("stream-output-resume", false, "reopen broken StreamProcessOutput guest streams server-side after at least one message has been forwarded (defaults to ATE_ENV_STREAM_OUTPUT_RESUME when the flag is not set; off by default to avoid multiplying retry budgets with resuming SDKs and to keep per-reopen caller authentication and atespace authorization)")
 	)
 	flag.Parse()
 
@@ -281,6 +288,9 @@ func main() {
 	// Before the first call to the control plane: a wrong flag value must
 	// not wait for Substrate to fail.
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
+		log.Fatal(err)
+	}
+	if err := checkTemplateGCFlags(*environmentStore, *templateGCIdle, *templateGCFailed); err != nil {
 		log.Fatal(err)
 	}
 	err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *authTokensFile, *oidcConfigFile, *insecurePlaintext, *insecureNoAuth)
@@ -307,6 +317,12 @@ func main() {
 	if *egressCacheTTL < 0 {
 		log.Fatalf("--egress-policy-cache-ttl %s: want 0 or more", *egressCacheTTL)
 	}
+	if *derivedTemplates < 0 {
+		log.Fatalf("--derived-templates-per-atespace %d: want 0 or more", *derivedTemplates)
+	}
+	if *maxSnapshots < 0 {
+		log.Fatalf("-max-snapshots-per-atespace %d: want 0 or more", *maxSnapshots)
+	}
 	defaultEgressPolicy, err := loadDefaultEgressPolicy(*defaultEgress, os.ReadFile)
 	if err != nil {
 		log.Fatal(err)
@@ -332,6 +348,10 @@ func main() {
 	}
 
 	routerPoolSizeVal, reactiveWakeVal, err := resolveGuestRPCOptions(flag.CommandLine, *routerPoolSize, *reactiveWake, os.Getenv)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	streamOutputResumeVal, err := resolveStreamOutputResume(flag.CommandLine, *streamResume, os.Getenv)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -456,6 +476,8 @@ func main() {
 	apisvc.WakeNoCapacityGrace = *wakeNoCapGrace
 	apisvc.WakeStateReadCap = *wakeStateReadCap
 	apisvc.WarmMaxProbesPerNode = *warmMaxProbes
+	apisvc.DerivedTemplatesPerAtespace = *derivedTemplates
+	apisvc.MaxSnapshotsPerAtespace = *maxSnapshots
 	apisvc.ListEnvironmentsAtespaces = listScope
 	apisvc.DefaultEgressPolicy = defaultEgressPolicy
 	apisvc.EgressPolicyCacheTTL = *egressCacheTTL
@@ -476,8 +498,9 @@ func main() {
 	apisvc.Metrics = metrics
 	apisvc.RouterPoolSize = routerPoolSizeVal
 	apisvc.ReactiveWake = reactiveWakeVal
-	if apisvc.RouterPoolSize > 0 || apisvc.ReactiveWake {
-		log.Printf("guest RPC optimization enabled: router_pool_size=%d reactive_wake=%v", apisvc.RouterPoolSize, apisvc.ReactiveWake)
+	apisvc.StreamOutputResume = streamOutputResumeVal
+	if apisvc.RouterPoolSize > 0 || apisvc.ReactiveWake || apisvc.StreamOutputResume {
+		log.Printf("guest RPC optimization enabled: router_pool_size=%d reactive_wake=%v stream_output_resume=%v", apisvc.RouterPoolSize, apisvc.ReactiveWake, apisvc.StreamOutputResume)
 	}
 	defer apisvc.Close()
 
@@ -558,16 +581,18 @@ func main() {
 	ctx, stop := shutdownContext(sigs, exitOnSignal)
 	defer stop()
 
-	// The store starts before the listener, thus no request sees a server
+	// The stores start before the listener, thus no request sees a server
 	// whose store is not ready.
 	if *environmentStore == environmentStoreConfigMaps {
-		store, err := newEnvironmentStore(ctx, *storeQPS, *storeBurst)
+		maps, namespace, err := newEnvironmentStoreClient(*storeQPS, *storeBurst)
 		if err != nil {
 			exitErr = fmt.Errorf("--environment-store: %w", err)
 			return
 		}
-		apisvc.Store = store
-		go envstore.RunSweep(ctx, apisvc.Sweep)
+		if err := startEnvironmentStores(ctx, maps, namespace, apisvc, *templateGCIdle, *templateGCFailed, *templateGCDryRun); err != nil {
+			exitErr = err
+			return
+		}
 	}
 
 	// A metrics server that stops with an error stops the API server too.
@@ -664,9 +689,9 @@ const shutdownDrainTimeout = 20 * time.Second
 // hijacked connection, such as a WebSocket through the port proxy: it stays
 // open during the wait and ends when the process exits.
 //
-// In main, ctx also stops the informer and the sweep of the environment
-// store, as it did before. A request that drains reads a cache of the store
-// that gets no more updates.
+// In main, ctx also stops the informers and sweeps of the environment store,
+// the snapshot store, and, when --template-gc-idle is set, the template store.
+// A request that drains reads caches of those stores that get no more updates.
 //
 // serveAndDrain returns after the shutdown is complete, so main does not
 // exit while requests drain. A shutdown is not an error.
@@ -789,6 +814,25 @@ func checkEnvironmentStoreFlags(store string, qps float64, burst int) error {
 	return nil
 }
 
+// checkTemplateGCFlags checks the template GC flags before the server dials
+// the control plane (TG-36, TG-37, TG-43). When idle is zero, failedIdle is
+// ignored so operators can turn the sweep off by setting --template-gc-idle=0.
+func checkTemplateGCFlags(store string, idle, failedIdle time.Duration) error {
+	if idle == 0 {
+		return nil
+	}
+	if idle < apiservice.MinTemplateGCIdle {
+		return fmt.Errorf("--template-gc-idle %s: want 0 or at least %s", idle, apiservice.MinTemplateGCIdle)
+	}
+	if store != environmentStoreConfigMaps {
+		return fmt.Errorf("--template-gc-idle needs --environment-store=%s", environmentStoreConfigMaps)
+	}
+	if failedIdle < apiservice.MinTemplateGCFailedIdle {
+		return fmt.Errorf("--template-gc-failed-idle %s: want at least %s when --template-gc-idle is set", failedIdle, apiservice.MinTemplateGCFailedIdle)
+	}
+	return nil
+}
+
 // environmentStoreClientConfig returns config with the rate limit of the
 // environment store. A negative qps sets no limit in the client; the API
 // server's own limit (API Priority and Fairness) then is the only one.
@@ -803,12 +847,10 @@ func environmentStoreClientConfig(config *rest.Config, qps float64, burst int) *
 	return c
 }
 
-// newEnvironmentStore returns the store on the ConfigMaps of the namespace
-// ate-env-api runs in, with its informer started. The namespace is
-// POD_NAMESPACE, else the ServiceAccount namespace file. A first list that
-// does not succeed in envstore.SyncTimeout is an error: the process then
-// ends, and does not wait without a listener.
-func newEnvironmentStore(ctx context.Context, qps float64, burst int) (*envstore.Store, error) {
+// newEnvironmentStoreClient returns the ConfigMaps client and namespace that
+// ate-env-api runs in. The namespace is POD_NAMESPACE, else the ServiceAccount
+// namespace file.
+func newEnvironmentStoreClient(qps float64, burst int) (corev1client.ConfigMapInterface, string, error) {
 	namespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
 	if namespace == "" {
 		if b, err := os.ReadFile(podNamespacePath); err == nil {
@@ -816,21 +858,55 @@ func newEnvironmentStore(ctx context.Context, qps float64, burst int) (*envstore
 		}
 	}
 	if namespace == "" {
-		return nil, errors.New("the namespace of ate-env-api is not known: set POD_NAMESPACE")
+		return nil, "", errors.New("the namespace of ate-env-api is not known: set POD_NAMESPACE")
 	}
 	config, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, fmt.Errorf("the Kubernetes API of the cluster: %w", err)
+		return nil, "", fmt.Errorf("the Kubernetes API of the cluster: %w", err)
 	}
 	client, err := corev1client.NewForConfig(environmentStoreClientConfig(config, qps, burst))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	store := envstore.New(client.ConfigMaps(namespace), namespace)
+	return client.ConfigMaps(namespace), namespace, nil
+}
+
+// startEnvironmentStores starts the environment store, the snapshot store,
+// and, when idle is positive, the template store on the same
+// ConfigMapInterface so they share one rate limiter. A first list that does
+// not succeed in envstore.SyncTimeout returns an error before any store is
+// assigned or any sweep starts; canceling ctx stops all started informers and
+// sweeps.
+func startEnvironmentStores(ctx context.Context, maps corev1client.ConfigMapInterface, namespace string, apisvc *apiservice.Server, idle, failedIdle time.Duration, dryRun bool) error {
+	store := envstore.New(maps, namespace)
 	if err := store.Run(ctx, envstore.SyncTimeout); err != nil {
-		return nil, err
+		return fmt.Errorf("--environment-store: %w", err)
 	}
-	return store, nil
+	snapshotStore := snapstore.New(maps, namespace)
+	if err := snapshotStore.Run(ctx, envstore.SyncTimeout); err != nil {
+		return fmt.Errorf("--environment-store: %w", err)
+	}
+	var templateStore *envstore.TemplateStore
+	if idle > 0 {
+		templateStore = envstore.NewTemplateStore(maps, namespace)
+		if err := templateStore.Run(ctx, envstore.SyncTimeout); err != nil {
+			return fmt.Errorf("--template-gc-idle: %w", err)
+		}
+	}
+	apisvc.Store = store
+	apisvc.SnapshotStore = snapshotStore
+	if templateStore != nil {
+		apisvc.TemplateStore = templateStore
+		apisvc.TemplateGCIdle = idle
+		apisvc.TemplateGCFailedIdle = failedIdle
+		apisvc.TemplateGCDryRun = dryRun
+		log.Printf("template GC enabled: idle=%s failed_idle=%s dry_run=%v", idle, failedIdle, dryRun)
+	}
+	go envstore.RunSweep(ctx, apisvc.Sweep)
+	if templateStore != nil {
+		go apisvc.RunTemplateGCSweep(ctx)
+	}
+	return nil
 }
 
 // grpcServerOptions returns the interceptor chain of the API's gRPC server.
@@ -958,4 +1034,29 @@ func resolveGuestRPCOptions(fs *flag.FlagSet, flagPoolSize int, flagReactiveWake
 		}
 	}
 	return poolSize, reactive, nil
+}
+
+// resolveStreamOutputResume resolves -stream-output-resume, giving an explicit
+// CLI flag priority over ATE_ENV_STREAM_OUTPUT_RESUME and rejecting unparseable
+// boolean values.
+func resolveStreamOutputResume(fs *flag.FlagSet, flagResume bool, getenv func(string) string) (bool, error) {
+	explicit := false
+	if fs != nil {
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "stream-output-resume" {
+				explicit = true
+			}
+		})
+	}
+	if explicit {
+		return flagResume, nil
+	}
+	if v := strings.TrimSpace(getenv("ATE_ENV_STREAM_OUTPUT_RESUME")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return false, fmt.Errorf("ATE_ENV_STREAM_OUTPUT_RESUME=%q: %w", v, err)
+		}
+		return b, nil
+	}
+	return flagResume, nil
 }

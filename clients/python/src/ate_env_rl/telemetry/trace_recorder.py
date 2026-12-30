@@ -156,6 +156,7 @@ def set_bench_context(
     step: int | None = None,
     instance: str | None = None,
     image: str | None = None,
+    worker: str | None = None,
 ) -> None:
     """Set process-level benchmark metadata defaults for emitted trace records."""
     with _META_LOCK:
@@ -169,6 +170,8 @@ def set_bench_context(
             _PROCESS_CONTEXT["instance"] = instance
         if image is not None:
             _PROCESS_CONTEXT["image"] = image
+        if worker is not None:
+            _PROCESS_CONTEXT["worker"] = worker
 
 
 def clear_bench_context() -> None:
@@ -671,13 +674,16 @@ def _next_span_key() -> int:
 class _TapSpan:
     """Lightweight span wrapper that forwards to an optional OTel span and TraceFileSpanProcessor."""
 
-    def __init__(self, name: str, otel_span: Any = None) -> None:
+    def __init__(
+        self, name: str, otel_span: Any = None, *, start_time: int | None = None
+    ) -> None:
         self.name = name
         self._otel_span = otel_span
         self.span_key = _next_span_key()
         self.attributes: dict[str, Any] = {}
         self.trace_annotations: dict[str, Any] = {}
-        self.start_time = time.time_ns()
+        self._explicit_start_time = start_time is not None
+        self.start_time = start_time if start_time is not None else time.time_ns()
         self.end_time: int | None = None
         self.dur_ms: float = 0.0
         self._start_mono = time.perf_counter()
@@ -717,7 +723,10 @@ class _TapSpan:
     def finish(self) -> None:
         """Record end timestamps before passing to TraceFileSpanProcessor.on_end."""
         self.end_time = time.time_ns()
-        self.dur_ms = (time.perf_counter() - self._start_mono) * 1000.0
+        if self._explicit_start_time and self.end_time >= self.start_time:
+            self.dur_ms = (self.end_time - self.start_time) / 1e6
+        else:
+            self.dur_ms = (time.perf_counter() - self._start_mono) * 1000.0
         if self._otel_span is not None:
             otel_attrs = getattr(self._otel_span, "attributes", None)
             if otel_attrs:
@@ -741,9 +750,10 @@ class TraceTapTracer:
     @contextlib.contextmanager
     def start_as_current_span(self, name: str, **kwargs: Any) -> Iterator[_TapSpan]:
         """Start a span on the underlying OTel tracer (if any) and notify processor on exit."""
+        start_time = kwargs.get("start_time")
         if self._otel_tracer is not None:
             with self._otel_tracer.start_as_current_span(name, **kwargs) as otel_span:
-                tap = _TapSpan(name, otel_span)
+                tap = _TapSpan(name, otel_span, start_time=start_time)
                 self._processor.on_start(tap)
                 try:
                     yield tap
@@ -754,7 +764,7 @@ class TraceTapTracer:
                     tap.finish()
                     self._processor.on_end(tap)
         else:
-            tap = _TapSpan(name, None)
+            tap = _TapSpan(name, None, start_time=start_time)
             self._processor.on_start(tap)
             try:
                 yield tap

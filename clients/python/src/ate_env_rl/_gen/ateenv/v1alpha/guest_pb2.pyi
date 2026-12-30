@@ -127,7 +127,7 @@ class TTY(_message.Message):
     def __init__(self, rows: _Optional[int] = ..., cols: _Optional[int] = ...) -> None: ...
 
 class StartProcessRequest(_message.Message):
-    __slots__ = ("command", "cwd", "env", "stdin", "timeout", "tty", "request_id")
+    __slots__ = ("command", "cwd", "env", "stdin", "timeout", "tty", "request_id", "wait_for_output_eof")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -142,6 +142,7 @@ class StartProcessRequest(_message.Message):
     TIMEOUT_FIELD_NUMBER: _ClassVar[int]
     TTY_FIELD_NUMBER: _ClassVar[int]
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    WAIT_FOR_OUTPUT_EOF_FIELD_NUMBER: _ClassVar[int]
     command: _containers.RepeatedScalarFieldContainer[str]
     cwd: str
     env: _containers.ScalarMap[str, str]
@@ -149,7 +150,8 @@ class StartProcessRequest(_message.Message):
     timeout: _duration_pb2.Duration
     tty: TTY
     request_id: str
-    def __init__(self, command: _Optional[_Iterable[str]] = ..., cwd: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., stdin: _Optional[bool] = ..., timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., tty: _Optional[_Union[TTY, _Mapping]] = ..., request_id: _Optional[str] = ...) -> None: ...
+    wait_for_output_eof: bool
+    def __init__(self, command: _Optional[_Iterable[str]] = ..., cwd: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., stdin: _Optional[bool] = ..., timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., tty: _Optional[_Union[TTY, _Mapping]] = ..., request_id: _Optional[str] = ..., wait_for_output_eof: _Optional[bool] = ...) -> None: ...
 
 class GetProcessRequest(_message.Message):
     __slots__ = ("process_id",)
@@ -226,28 +228,34 @@ class ReadFileRequest(_message.Message):
     def __init__(self, path: _Optional[str] = ..., mode: _Optional[int] = ...) -> None: ...
 
 class ReadFileResponse(_message.Message):
-    __slots__ = ("chunk",)
+    __slots__ = ("chunk", "sha256")
     CHUNK_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
     chunk: bytes
-    def __init__(self, chunk: _Optional[bytes] = ...) -> None: ...
+    sha256: str
+    def __init__(self, chunk: _Optional[bytes] = ..., sha256: _Optional[str] = ...) -> None: ...
 
 class WriteFileRequest(_message.Message):
-    __slots__ = ("path", "mode", "seek_offset", "chunk")
+    __slots__ = ("path", "mode", "seek_offset", "chunk", "expected_sha256")
     PATH_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     SEEK_OFFSET_FIELD_NUMBER: _ClassVar[int]
     CHUNK_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_SHA256_FIELD_NUMBER: _ClassVar[int]
     path: str
     mode: int
     seek_offset: int
     chunk: bytes
-    def __init__(self, path: _Optional[str] = ..., mode: _Optional[int] = ..., seek_offset: _Optional[int] = ..., chunk: _Optional[bytes] = ...) -> None: ...
+    expected_sha256: str
+    def __init__(self, path: _Optional[str] = ..., mode: _Optional[int] = ..., seek_offset: _Optional[int] = ..., chunk: _Optional[bytes] = ..., expected_sha256: _Optional[str] = ...) -> None: ...
 
 class WriteFileResponse(_message.Message):
-    __slots__ = ("bytes_written",)
+    __slots__ = ("bytes_written", "sha256")
     BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
     bytes_written: int
-    def __init__(self, bytes_written: _Optional[int] = ...) -> None: ...
+    sha256: str
+    def __init__(self, bytes_written: _Optional[int] = ..., sha256: _Optional[str] = ...) -> None: ...
 
 class ResolveHostsRequest(_message.Message):
     __slots__ = ("hostnames",)

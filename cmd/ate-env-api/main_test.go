@@ -33,12 +33,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	"github.com/agent-substrate/env/internal/portproxy"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -403,6 +404,53 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 	}
 }
 
+// TestResolveStreamOutputResume checks RS-33 (-stream-output-resume and
+// ATE_ENV_STREAM_OUTPUT_RESUME precedence, whitespace trimming, and invalid
+// value rejection).
+func TestResolveStreamOutputResume(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    bool
+		wantErr bool
+	}{
+		{name: "default off"},
+		{name: "env true", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "true"}, want: true},
+		{name: "env false", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "false"}, want: false},
+		{name: "whitespace-padded env true", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "  true\t"}, want: true},
+		{name: "whitespace-only env uses default", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "   "}, want: false},
+		{name: "flag false overrides env true", args: []string{"-stream-output-resume=false"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "true"}, want: false},
+		{name: "flag true overrides env false", args: []string{"-stream-output-resume=true"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "false"}, want: true},
+		{name: "explicit flag false overrides invalid env", args: []string{"-stream-output-resume=false"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, want: false},
+		{name: "explicit flag true overrides invalid env", args: []string{"-stream-output-resume=true"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, want: true},
+		{name: "invalid env fails", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			resumeFlag := fs.Bool("stream-output-resume", false, "")
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatalf("fs.Parse(%v): %v", tc.args, err)
+			}
+			got, err := resolveStreamOutputResume(fs, *resumeFlag, func(k string) string { return tc.env[k] })
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveStreamOutputResume(%v, %v) = (%v, nil), want error", tc.args, tc.env, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveStreamOutputResume(%v, %v) unexpected error: %v", tc.args, tc.env, err)
+			}
+			if got != tc.want {
+				t.Errorf("resolveStreamOutputResume(%v, %v) = %v, want %v", tc.args, tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestMainExitsOnBadRouterPoolSizeBeforeControlPlane checks that main rejects
 // an invalid -router-pool-size before dialing or waiting on the control plane.
 func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
@@ -702,5 +750,121 @@ func TestEG23DefaultEgressPolicyFile(t *testing.T) {
 	}
 	if got := accepted.Load(); got != 0 {
 		t.Fatalf("the control plane listener accepted %d connection(s) before the file was refused, want 0", got)
+	}
+}
+
+// TestTG2DerivedTemplatesPerAtespaceFlag checks TG-1 and TG-2 in main: a
+// negative --derived-templates-per-atespace exits before dialing the control
+// plane, 0 lists no templates, and a positive value enforces the quota.
+func TestTG2DerivedTemplatesPerAtespaceFlag(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+
+	out := exitMain(t, "-listen=127.0.0.1:0", "--derived-templates-per-atespace=-1")
+	if !strings.Contains(out, "--derived-templates-per-atespace") || !strings.Contains(out, "want 0 or more") {
+		t.Fatalf("negative flag output = %q, want --derived-templates-per-atespace and 'want 0 or more'", out)
+	}
+
+	control := fakecontrol.New()
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: ate.DefaultAtespace, Name: apiservice.DefaultTemplate},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@sha256:" + strings.Repeat("a", 64),
+		}},
+	})
+	controlAddr, stopControl, err := control.Serve()
+	if err != nil {
+		t.Fatalf("control.Serve: %v", err)
+	}
+	t.Cleanup(stopControl)
+
+	dial := func(addr string) ateenvv1alpha.EnvironmentServiceClient {
+		t.Helper()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient(%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return ateenvv1alpha.NewEnvironmentServiceClient(conn)
+	}
+
+	// 0 sets no limit and makes no ListActorTemplates call.
+	unlimited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "--derived-templates-per-atespace=0")
+	if _, err := dial(unlimited.addr).EnsureImageTemplate(t.Context(), &ateenvv1alpha.EnsureImageTemplateRequest{
+		RootfsImage: "example.com/task@sha256:" + strings.Repeat("1", 64),
+	}); err != nil {
+		t.Fatalf("EnsureImageTemplate with limit 0: %v", err)
+	}
+	if got := control.ListTemplateCalls(); got != 0 {
+		t.Fatalf("ListActorTemplates calls with limit 0 = %d, want 0", got)
+	}
+
+	// 1 refuses a second derived template in the same atespace.
+	limited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "--derived-templates-per-atespace=1")
+	_, err = dial(limited.addr).EnsureImageTemplate(t.Context(), &ateenvv1alpha.EnsureImageTemplateRequest{
+		RootfsImage: "example.com/task@sha256:" + strings.Repeat("2", 64),
+	})
+	if got := status.Code(err); got != codes.ResourceExhausted {
+		t.Fatalf("EnsureImageTemplate with limit 1: code = %v (%v), want ResourceExhausted", got, err)
+	}
+}
+
+// TestSN11MaxSnapshotsPerAtespaceFlag checks SN-11 in main: a negative
+// -max-snapshots-per-atespace exits before dialing the control plane, 0 calls
+// no ListTags, and a positive value enforces the quota with the store off.
+func TestSN11MaxSnapshotsPerAtespaceFlag(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+
+	out := exitMain(t, "-listen=127.0.0.1:0", "-max-snapshots-per-atespace=-1")
+	if !strings.Contains(out, "-max-snapshots-per-atespace") || !strings.Contains(out, "want 0 or more") {
+		t.Fatalf("negative flag output = %q, want -max-snapshots-per-atespace and 'want 0 or more'", out)
+	}
+
+	control := fakecontrol.New()
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: ate.DefaultAtespace, Name: apiservice.DefaultTemplate, Uid: "tmpl-uid-1"},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@sha256:" + strings.Repeat("a", 64),
+		}},
+	})
+	controlAddr, stopControl, err := control.Serve()
+	if err != nil {
+		t.Fatalf("control.Serve: %v", err)
+	}
+	t.Cleanup(stopControl)
+
+	dial := func(addr string) ateenvv1alpha.EnvironmentServiceClient {
+		t.Helper()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient(%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return ateenvv1alpha.NewEnvironmentServiceClient(conn)
+	}
+
+	// 0 sets no limit and makes no ListTags call.
+	unlimited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "-max-snapshots-per-atespace=0")
+	uc := dial(unlimited.addr)
+	if _, err := uc.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+	if _, err := uc.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{Id: "snap-1", SourceEnvironmentId: "src"}); err != nil {
+		t.Fatalf("CreateSnapshot with limit 0: %v", err)
+	}
+	if got := control.TagLists(); got != 0 {
+		t.Fatalf("ListTags calls with limit 0 = %d, want 0", got)
+	}
+
+	// 1 refuses a second snapshot in the same atespace.
+	limited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "-max-snapshots-per-atespace=1")
+	_, err = dial(limited.addr).CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{Id: "snap-2", SourceEnvironmentId: "src"})
+	if got := status.Code(err); got != codes.ResourceExhausted {
+		t.Fatalf("CreateSnapshot with limit 1: code = %v (%v), want ResourceExhausted", got, err)
 	}
 }

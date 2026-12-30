@@ -21,6 +21,7 @@ are never used: a key meant for E2B's cloud must not reach ate-env-api.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import ssl
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from urllib.parse import urlparse
 
 from ate_env_rl import DEFAULT_ATESPACE, tls_context_from_env
-from e2b import InvalidArgumentException, TemplateException
+from e2b import InvalidArgumentException, SandboxException, TemplateException
 
 # Where each refusal and limit is written down.
 DOC = "integrations/e2b/README.md"
@@ -75,6 +76,12 @@ _WAKE_WAIT = re.compile(r"0|[1-9][0-9]{0,8}")
 # port 443 to every host.
 ENV_INTERNET_ACCESS = "SUBSTRATE_ENV_E2B_INTERNET_ACCESS"
 INTERNET_ACCESS_ALLOW_ALL = "allow-all"
+# Domain suffix matching ate-env-api's --port-proxy-host-suffix (PP-4..PP-13, E2B-33).
+ENV_HOST_SUFFIX = "SUBSTRATE_ENV_E2B_HOST_SUFFIX"
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_MAX_DNS_LABEL = 63
+_MAX_DNS_NAME = 253
+_GUEST_PORT = 80
 
 _DIGEST_PINNED = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 
@@ -100,6 +107,8 @@ class Settings:
     allow_all: bool = False
     # The values of ENV_TLS, which key the gRPC client.
     tls_env: tuple[str, ...] = ()
+    # Normalized domain suffix from SUBSTRATE_ENV_E2B_HOST_SUFFIX for get_host(port).
+    host_suffix: str | None = None
 
     @classmethod
     def from_env(cls, sandbox_url: str | None = None) -> Settings:
@@ -146,6 +155,7 @@ class Settings:
             wake_wait=_parse_wake_wait(os.environ.get(ENV_WAKE_WAIT, "")),
             allow_all=_parse_internet_access(os.environ.get(ENV_INTERNET_ACCESS, "")),
             tls_env=tuple(os.environ.get(name, "").strip() for name in ENV_TLS),
+            host_suffix=_parse_host_suffix(os.environ.get(ENV_HOST_SUFFIX, "")),
         )
         # A TLS variable with a plaintext endpoint or sandbox_url, a client
         # certificate with a caller token (CA-14), or a file that does not load
@@ -218,6 +228,59 @@ class Settings:
             headers["X-Env-Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def host_for_port(self, env_id: str, port: int) -> str:
+        """Returns the port-proxy hostname for ``port`` of ``env_id`` (PP-4, PP-6, E2B-33)."""
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise InvalidArgumentException(
+                f"get_host: port must be an integer between 1 and 65535; see {DOC}"
+            )
+        port_num = int.__index__(port)
+        if port_num < 1 or port_num > 65535:
+            raise InvalidArgumentException(
+                f"get_host: port must be an integer between 1 and 65535; see {DOC}"
+            )
+        if port_num == _GUEST_PORT:
+            raise InvalidArgumentException(
+                f"get_host(port={port_num}): port {_GUEST_PORT} is reserved for the guest; see {DOC}"
+            )
+        if not self.host_suffix:
+            raise SandboxException(
+                f"Sandbox.get_host requires {ENV_HOST_SUFFIX} (matching ate-env-api's "
+                f"--port-proxy-host-suffix); see {DOC}"
+            )
+        if not isinstance(env_id, str) or not env_id.isascii():
+            raise InvalidArgumentException(
+                f"get_host: sandbox_id {env_id!r} is not a valid ASCII DNS label; see {DOC}"
+            )
+        env_label = str.__str__(env_id)
+        if not _DNS_LABEL.fullmatch(env_label):
+            raise InvalidArgumentException(
+                f"get_host: sandbox_id {env_id!r} is not a valid DNS label; see {DOC}"
+            )
+        first_label = f"{port_num}-{env_label}"
+        if len(first_label) > _MAX_DNS_LABEL:
+            raise InvalidArgumentException(
+                f"get_host: label {first_label!r} exceeds {_MAX_DNS_LABEL} bytes (PP-6); see {DOC}"
+            )
+        if not isinstance(self.atespace, str) or not self.atespace.isascii():
+            raise InvalidArgumentException(
+                f"get_host: atespace {self.atespace!r} is not a valid ASCII DNS label; see {DOC}"
+            )
+        atespace = str.__str__(self.atespace)
+        if not _DNS_LABEL.fullmatch(atespace):
+            raise InvalidArgumentException(
+                f"get_host: atespace {self.atespace!r} is not a valid DNS label; see {DOC}"
+            )
+        if atespace == DEFAULT_ATESPACE:
+            host = f"{first_label}.{self.host_suffix}"
+        else:
+            host = f"{first_label}.{atespace}.{self.host_suffix}"
+        if len(host) > _MAX_DNS_NAME:
+            raise InvalidArgumentException(
+                f"get_host: hostname {host!r} exceeds {_MAX_DNS_NAME} bytes; see {DOC}"
+            )
+        return host
+
 
 def _read_tls_file(var: str, path: str) -> bytes:
     try:
@@ -281,6 +344,50 @@ def _parse_internet_access(raw: str) -> bool:
             f"{ENV_INTERNET_ACCESS}={raw!r}: want {INTERNET_ACCESS_ALLOW_ALL!r} or unset"
         )
     return raw == INTERNET_ACCESS_ALLOW_ALL
+
+
+def _parse_host_suffix(raw: str) -> str | None:
+    """Validates and normalizes SUBSTRATE_ENV_E2B_HOST_SUFFIX (matching NormalizeHostSuffix)."""
+    if any(0x1C <= ord(ch) <= 0x1F for ch in raw):
+        raise InvalidArgumentException(
+            f"{ENV_HOST_SUFFIX}={raw!r}: host suffix contains control characters; see {DOC}"
+        )
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if not trimmed.isascii():
+        raise InvalidArgumentException(
+            f"{ENV_HOST_SUFFIX}={raw!r}: host suffix must be ASCII; see {DOC}"
+        )
+    suffix = trimmed.lower()
+    if suffix.endswith("."):
+        suffix = suffix[:-1]
+    if not suffix:
+        raise InvalidArgumentException(f"{ENV_HOST_SUFFIX}={raw!r}: host suffix is empty; see {DOC}")
+    try:
+        ipaddress.ip_address(suffix)
+    except ValueError:
+        pass
+    else:
+        raise InvalidArgumentException(
+            f"{ENV_HOST_SUFFIX}={raw!r}: host suffix is an IP address; give a domain name; see {DOC}"
+        )
+    if len(suffix) > _MAX_DNS_NAME:
+        raise InvalidArgumentException(
+            f"{ENV_HOST_SUFFIX}={raw!r}: host suffix exceeds {_MAX_DNS_NAME} bytes; see {DOC}"
+        )
+    labels = suffix.split(".")
+    if len(labels) < 2:
+        raise InvalidArgumentException(
+            f"{ENV_HOST_SUFFIX}={raw!r}: host suffix has one label; give a domain of two labels or more; see {DOC}"
+        )
+    for lbl in labels:
+        if not _DNS_LABEL.fullmatch(lbl):
+            raise InvalidArgumentException(
+                f"{ENV_HOST_SUFFIX}={raw!r}: host suffix is not a domain name "
+                f"(labels of ASCII letters, digits and '-', without scheme, port, wildcard or leading dot); see {DOC}"
+            )
+    return suffix
 
 
 def _parse_templates(raw: str) -> dict[str, str]:

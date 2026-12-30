@@ -145,7 +145,9 @@ and empty for `mtls:` and `oidc:`. The proxy authenticates the capability as its
 the server could still authenticate that principal, and with `--authz-policy-file` authorizes that
 principal on each use. A rotation or removal of its token revokes a `token:` capability, and a
 removed key or binding revokes any, on the next handshake. The principal travels in clear in the URL. The rules of the
-handshake, the single credential and the client certificate are the same as for `v1`.
+handshake, the single credential and the client certificate are the same as for `v1`. The Go
+`Client.MintPortCapability` and the Python `Client.mint_port_capability` and
+`Env.mint_port_capability` call the RPC.
 
 **Browsers.** The path form refuses a state-changing request or a WebSocket handshake that a browser
 sends from a page of another origin, so a web page cannot drive a daemon through a `kubectl

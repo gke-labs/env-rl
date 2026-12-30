@@ -270,56 +270,74 @@ async def test_server_info_unimplemented_on_an_older_server():
         await server.stop(None)
 
 
-async def test_mint_port_capability_sends_the_rpc():
-    """mint_port_capability sends the id, atespace, port and ttl as given,
-    returns the capability and its expiry, and maps FAILED_PRECONDITION."""
-    requests: list[env_pb2.MintPortCapabilityRequest] = []
+async def test_ca73_mint_port_capability(fake_stack):
+    """CA-73: Client.mint_port_capability and Env.mint_port_capability send the
+    id, the atespace (default ate-env), the port and the ttl as given (unset
+    when not given), return the capability and its expiry, and map the
+    server's INVALID_ARGUMENT for a fractional or sub-60 s ttl."""
+    client, fakes = fake_stack
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    got = await client.mint_port_capability("env1", 8000)
+    assert isinstance(got, PortCapability)
+    assert got.capability.startswith("v2.")
+    assert before + timedelta(hours=1) <= got.expire_time <= datetime.now(timezone.utc) + timedelta(hours=1)
+    await client.mint_port_capability("env1", 8001, atespace="team-a", ttl=120)
+    await client.mint_port_capability("env1", 8002, ttl=timedelta(minutes=2))
+    await client.env("env2", atespace="team-b").mint_port_capability(8003, ttl=600)
+    await client.env("env3").mint_port_capability(8004)
+    for ttl in (90.5, 59, timedelta(seconds=60, microseconds=1)):
+        with pytest.raises(InvalidArgumentError):
+            await client.mint_port_capability("env1", 8000, ttl=ttl)
 
-    class Mint(env_pb2_grpc.EnvironmentServiceServicer):
-        async def MintPortCapability(self, request, context):
-            requests.append(request)
-            if request.port == 9:
-                await context.abort(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "needs -port-capability-key-file",
-                )
-            resp = env_pb2.MintPortCapabilityResponse(capability="v2.1.k1.cA.00")
-            resp.expire_time.FromSeconds(1_900_000_000)
-            return resp
-
-    server = grpc.aio.server()
-    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(Mint(), server)
-    port = server.add_insecure_port("127.0.0.1:0")
-    await server.start()
-    client = Client(f"127.0.0.1:{port}")
-    try:
-        got = await client.mint_port_capability("env1", 8000)
-        assert got == PortCapability(
-            capability="v2.1.k1.cA.00",
-            expire_time=datetime.fromtimestamp(1_900_000_000, tz=timezone.utc),
-        )
-        await client.mint_port_capability("env1", 8001, atespace="team-a", ttl=1.5)
-        await client.mint_port_capability("env1", 8002, ttl=timedelta(minutes=2))
-        with pytest.raises(FailedPreconditionError):
-            await client.mint_port_capability("env1", 9)
-    finally:
-        await client.close()
-        await server.stop(None)
-    assert [(r.id, r.atespace, r.port) for r in requests] == [
+    assert [(r.id, r.atespace, r.port) for r in fakes.environments.mint_requests] == [
         ("env1", "ate-env", 8000),
         ("env1", "team-a", 8001),
         ("env1", "ate-env", 8002),
-        ("env1", "ate-env", 9),
+        ("env2", "team-b", 8003),
+        ("env3", "ate-env", 8004),
+        ("env1", "ate-env", 8000),
+        ("env1", "ate-env", 8000),
+        ("env1", "ate-env", 8000),
     ]
-    assert not requests[0].HasField("time_to_live")
-    assert (requests[1].time_to_live.seconds, requests[1].time_to_live.nanos) == (
-        1,
-        500_000_000,
-    )
-    assert (requests[2].time_to_live.seconds, requests[2].time_to_live.nanos) == (
-        120,
-        0,
-    )
+    ttls = [
+        (r.time_to_live.seconds, r.time_to_live.nanos) if r.HasField("time_to_live") else None
+        for r in fakes.environments.mint_requests
+    ]
+    assert ttls == [
+        None,
+        (120, 0),
+        (120, 0),
+        (600, 0),
+        None,
+        (90, 500_000_000),
+        (59, 0),
+        (60, 1_000),
+    ]
+
+async def test_ca73_mint_port_capability_span(fake_stack, spans):
+    """CA-73/CA-77: the mint_port_capability span names the environment and
+    atespace and carries no capability or MAC on success or error."""
+    from ate_env_rl import TracerConfig
+    from ate_env_rl.telemetry import tracing
+
+    client, _ = fake_stack
+    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    await client.mint_port_capability("env1", 8000)
+    await client.env("env2", atespace="team-b").mint_port_capability(8003, ttl=600)
+    with pytest.raises(InvalidArgumentError):
+        await client.mint_port_capability("env1", 8000, ttl=59)
+
+    minted = [s for s in spans.get_finished_spans() if s.name == "ate_env_client.mint_port_capability"]
+    assert len(minted) == 3
+    assert dict(minted[0].attributes)["ate.actor.name"] == "env1"
+    assert dict(minted[0].attributes)["ate.atespace"] == "ate-env"
+    assert dict(minted[1].attributes)["ate.actor.name"] == "env2"
+    assert dict(minted[1].attributes)["ate.atespace"] == "team-b"
+    for span in minted:
+        values = [str(v) for v in span.attributes.values()]
+        values += [str(v) for e in span.events for v in e.attributes.values()]
+        values.append(span.status.description or "")
+        assert not any(v.startswith("v2.") or f"{port:064x}" in v for v in values for port in (8000, 8003))
 
 
 async def test_env_factory_makes_no_rpc(fake_stack):

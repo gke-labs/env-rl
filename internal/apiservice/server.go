@@ -23,17 +23,19 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/envstore"
-	"github.com/agent-substrate/env/internal/routertls"
-	"github.com/agent-substrate/env/internal/telemetry"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/snapstore"
+	"github.com/gke-labs/env-rl/internal/telemetry"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -71,9 +73,47 @@ type Server struct {
 	hostSuffix string
 
 	// Store keeps the labels and the deadline of an environment
-	// (internal/envstore). Nil, the default, means the store is off: the
-	// server then makes no call to Kubernetes.
+	// (internal/envstore) and, when set, coordinates cross-replica AE-5
+	// failed-template recreates via ate-env-recreate.<atespace>.<name>
+	// ConfigMaps. Nil, the default, means the store is off: when
+	// SnapshotStore is also nil and TemplateGCIdle is zero, the server makes
+	// no call to Kubernetes.
 	Store *envstore.Store
+	// SnapshotStore keeps snapshot labels, deadlines, deletion tombstones, and
+	// ephemeral fork-* tag cleanup records (internal/snapstore). When non-nil,
+	// GetServerInfo lists "snapshot_policy", snapshot labels and TTLs are
+	// served, DeleteSnapshot(force=false) defers deletion through
+	// SweepSnapshots, and ForkEnvironment records ephemeral fork-* tags for
+	// cleanup (SN-7, SN-9, SN-10, SN-16, SN-17). Nil, the default, refuses
+	// snapshot labels and TTLs with FailedPrecondition, keeps DeleteSnapshot
+	// synchronous, and leaves fork-* tags for manual deletion. Set it before
+	// the server serves.
+	SnapshotStore *snapstore.Store
+	// TemplateStore keeps derived-template last-use records, GC marks, and the
+	// GC epoch (internal/envstore.TemplateStore). Required when TemplateGCIdle
+	// is positive. Set it before the server serves.
+	TemplateStore *envstore.TemplateStore
+	// TemplateGCIdle, when positive, turns on derived-template last-use
+	// tracking, GC mark handling, the 10-minute create cap, and the template
+	// GC sweep (SweepTemplates, RunTemplateGCSweep, and SweepTemplateRecords).
+	// Zero, the default, leaves them off. A non-zero value must be at least
+	// MinTemplateGCIdle (1h) with a non-nil TemplateStore. The
+	// --template-gc-idle flag sets it. Set it before the server serves.
+	TemplateGCIdle time.Duration
+	// TemplateGCFailedIdle is the idle threshold for failed and stuck derived
+	// templates, and combines with TemplateGCIdle as T = min(D, F) for the
+	// write-on-use interval G = min(T/10, 1h) and the TG-14 limit T/4. Zero
+	// means DefaultTemplateGCFailedIdle (1h). When TemplateGCIdle is positive,
+	// a non-zero value must be at least MinTemplateGCFailedIdle (20m). Ignored
+	// when TemplateGCIdle is zero. The --template-gc-failed-idle flag sets it.
+	// Set it before the server serves.
+	TemplateGCFailedIdle time.Duration
+	// TemplateGCDryRun, when true, makes the template GC sweep log and count
+	// each template it would delete (dry_run="true"), clear its marks, and
+	// delete no template and no record (TG-32). Ignored when TemplateGCIdle is
+	// zero. The --template-gc-dry-run flag sets it. Set it before the server
+	// serves.
+	TemplateGCDryRun bool
 
 	// WakeBudget bounds how long a guest call waits for a suspended
 	// environment to wake; see ensureAwake. Zero means DefaultWakeBudget.
@@ -99,6 +139,26 @@ type Server struct {
 	// unpacks) on a node at once. A request's probes_per_node above it is
 	// refused. Zero means DefaultWarmMaxProbesPerNode.
 	WarmMaxProbesPerNode int
+	// DerivedTemplatesPerAtespace, when positive, is the soft limit on derived
+	// ActorTemplates without delete_time in one atespace before
+	// CreateEnvironment, EnsureImageTemplate, or WarmImage refuses to create a
+	// new one with ResourceExhausted (TG-1 to TG-5). Zero or less sets no
+	// limit. The --derived-templates-per-atespace flag sets it. Set it before
+	// the server serves.
+	DerivedTemplatesPerAtespace int
+	// MaxSnapshotsPerAtespace, when positive, is the soft limit on non-golden
+	// Substrate tags in one atespace before CreateSnapshot or a tag-creating
+	// ForkEnvironment refuses with ResourceExhausted (SN-11). It runs whether
+	// SnapshotStore is set or nil, and does not block ForkEnvironment with
+	// source_snapshot. Zero or less sets no limit. The
+	// -max-snapshots-per-atespace flag sets it. Set it before the server
+	// serves.
+	MaxSnapshotsPerAtespace int
+	// MaxForkWaitersPerSource caps how many concurrent ForkEnvironment calls
+	// may coalesce on a single source's in-flight suspend/tag preparation;
+	// further concurrent calls receive ResourceExhausted. Zero or less means
+	// DefaultMaxForkWaitersPerSource.
+	MaxForkWaitersPerSource int
 	// WakeStateReadCap bounds one control-plane state read of a wake; see
 	// ensureAwake. Zero or less means DefaultWakeStateReadCap; the
 	// -wake-state-read-cap flag sets it.
@@ -106,7 +166,8 @@ type Server struct {
 	// Info is the build and configuration GetServerInfo reports.
 	Info ServerInfo
 	// DefaultEgressPolicy, when set, is the egress policy CreateEnvironment
-	// writes for a request without egress_policy (EG-20). Nil, the default,
+	// writes for a request without egress_policy and ForkEnvironment writes
+	// for a request with source_snapshot (EG-20, SN-3). Nil, the default,
 	// writes none, and Substrate then denies all egress of such an
 	// environment. The -default-egress-policy-file flag sets it, from
 	// ParseDefaultEgressPolicy. Set it before the server serves.
@@ -154,10 +215,20 @@ type Server struct {
 	// start-request-id otherwise wake and retry, and SignalProcess and
 	// StartProcess to an older guest return Unavailable without replaying.
 	ReactiveWake bool
+	// StreamOutputResume, when true, reopens a broken StreamProcessOutput guest
+	// stream server-side after at least one message has been forwarded
+	// (RS-33..36, RS-43..44), waking through guestSession and resuming from
+	// request offset + forwarded bytes (saturating at math.MaxInt64). Off by
+	// default so resuming SDKs keep a single retry budget and per-reopen caller
+	// authz stays intact.
+	StreamOutputResume bool
 
 	// Metrics, when set, receives the create_to_ready and wake_wait
-	// observations and tracks the atespaces ate_env_api_environments
-	// reports (see EnvironmentCounts). Nil records nothing.
+	// observations, counts deadline and snapshot delete failures,
+	// derived-template quota refusals, template GC deletes and failures, and
+	// tolerated template last-use write failures, and tracks the atespaces
+	// ate_env_api_environments reports (see EnvironmentCounts). Nil records
+	// nothing.
 	Metrics *telemetry.Metrics
 
 	routerPoolMu  sync.Mutex
@@ -173,9 +244,28 @@ type Server struct {
 	// imageTemplates serializes the recreate of a failed derived template
 	// with the creates that use it.
 	imageTemplates imageTemplateLocks
+	// templateCounts caches derived-template counts per atespace for
+	// DerivedTemplatesPerAtespace.
+	templateCounts templateCountCache
 	// warmSlots are the WarmImage probe slots per worker selector; see
 	// WarmMaxProbesPerNode.
 	warmSlots warmSlotRegistry
+	// forkOps coalesces concurrent ForkEnvironment suspend/tag preparations
+	// on the same source environment (#69).
+	forkOps forkCoalescer
+	// forkRecords bounds and drains detached ephemeral fork-* snapshot store
+	// writes (SN-7).
+	forkRecords forkRecordPool
+	// snapshotSweepSpaceCursor and snapshotSweepTick rotate atespaces and
+	// shuffle due candidates across SweepSnapshots passes so backlogs and
+	// stalled RPCs do not starve later items (SN-16).
+	snapshotSweepSpaceCursor atomic.Uint64
+	snapshotSweepTick        atomic.Uint64
+	// now returns the wall clock for template GC and snapshot store timestamps
+	// written to or compared against shared objects (records, epoch, template
+	// create_time). Local elapsed-time deadlines and timers always use
+	// time.Now.
+	now func() time.Time
 }
 
 // New creates a new Server.
@@ -194,11 +284,14 @@ func New(client *ate.Client, routerAddr, hostSuffix string) *Server {
 		ProbeRunningBudget:   DefaultProbeRunningBudget,
 		EgressPolicyCacheTTL: DefaultEgressPolicyCacheTTL,
 		awakeEnvs:            newBoundedAwakeCache(defaultAwakeCapacity, defaultAwakeTTL),
+		now:                  time.Now,
 	}
 }
 
-// Close releases any pooled router connections held by the server and rejects
-// subsequent guest sessions with Unavailable.
+// Close releases any pooled router connections held by the server, rejects
+// subsequent guest sessions with Unavailable, and drains in-flight detached
+// fork-tag snapshot store writes for up to forkRecordDrainTimeout before
+// canceling them.
 func (s *Server) Close() {
 	s.routerPoolMu.Lock()
 	s.routerClosed = true
@@ -208,6 +301,7 @@ func (s *Server) Close() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	s.forkRecords.close()
 }
 
 func (s *Server) isRouterClosed() bool {
@@ -237,7 +331,7 @@ func (s *Server) isRouterClosed() bool {
 // so the image runs unmodified (see ensureImageTemplate and
 // DeriveImageTemplate). It is created on first use and reused by later
 // creates on the same image (created again when its golden snapshot build
-// failed long enough ago and no actor uses it; see
+// failed long enough ago and no actor or non-golden tag uses it; see
 // recreateFailedImageTemplate), and the response reports it in
 // Environment.template. When rootfs_image is empty the template is used as is.
 //
@@ -245,28 +339,76 @@ func (s *Server) isRouterClosed() bool {
 // the store, with the uid of the actor, its labels, and/or its deadline (the
 // create time of the actor plus time_to_live; decision EM-E). When that write
 // fails, the actor is deleted, with its uid as the precondition, and the create
-// fails. A create with neither labels nor time_to_live writes no object and
-// makes no call to Kubernetes (EM-3).
+// fails. A create with neither labels nor time_to_live writes no environment
+// object (EM-3), and makes no call to Kubernetes when TemplateGCIdle is zero
+// unless Store is set and the derived template's golden snapshot is pending or
+// failed (in which case it coordinates via ate-env-recreate.<atespace>.<name>,
+// AE-5, coalesced per replica).
+//
+// When TemplateGCIdle is positive, a create with rootfs_image, a direct
+// template name, or a template resolved from source_snapshot that is present
+// in TemplateStore's informer checks and refreshes the template's last-use
+// record before CreateActor, waits up to templateRecreateTimeout outside the
+// template lock on a fresh gc=deleting mark or delete_time (for
+// source_snapshot, a template already carrying delete_time is refused at once
+// with FailedPrecondition before this check), refuses a same-uid gc=failed
+// mark at once with FailedPrecondition, and caps the time from the record
+// check to CreateActor at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22,
+// TG-44, TG-45; pending or failed derived templates with Store set also apply
+// the 60 s AE-5 reader fence). An untracked direct template name makes no
+// Kubernetes or GetActorTemplate call when TemplateGCIdle is positive, and
+// still keeps the 10-minute cap from its informer check to CreateActor. With
+// TemplateGCIdle zero and Store set, a direct template name (or template
+// resolved from source_snapshot) matching a derived template whose golden
+// snapshot is pending or failed also coordinates via the AE-5 guard.
 //
 // Errors: InvalidArgument for a missing id, a negative time_to_live, labels
 // outside the limits (more than 32, or a key/value outside length or encoding
 // limits), a rootfs image not pinned by digest, a
-// derived name that is too long or not a valid resource name, or a base that
+// derived name that is too long or not a valid resource name, an atespace that
+// is not a valid resource name (with rootfs_image and TemplateGCIdle
+// positive), or a base that
 // cannot be derived from (no containers, unpinned guest image, or a command
 // that cannot be re-rooted under the guest volume). FailedPrecondition when
 // the base template does not exist in the atespace, when the derived name
 // is already held by a template running a different image, or when
 // time_to_live or labels are set on a server that runs without the store
-// (nothing is created).
+// (nothing is created). ResourceExhausted (with no ate-env-start-failure
+// trailer, nothing created) when DerivedTemplatesPerAtespace is positive,
+// rootfs_image needs a new derived template, and the atespace already holds at
+// least that many derived templates without delete_time.
 // InvalidArgument for an egress_policy that Substrate would refuse (nothing
 // is created). When the egress policy is not written, the code of that
 // write, after the environment was deleted again; Internal when the delete
 // fails too, or when the control plane returned the actor with no uid, and
 // the environment then exists with no policy.
-// Unavailable when the labels or deadline were not written and the environment
-// was deleted again. DeadlineExceeded
-// or Canceled when the request ends while a recreate of its derived template
-// runs. Other control plane failures are mapped by toGRPCError.
+// Unavailable when the derived template still has delete_time set (or, with
+// TemplateGCIdle positive, a fresh gc=deleting mark) or another replica holds
+// the cross-replica recreate guard after templateRecreateTimeout (no actor is
+// created), when acquiring or reading the cross-replica recreate guard fails
+// (including reader-table overflow or CAS contention), when a required template
+// record write fails on a missing, other-uid, marked, or older-than-T/4 record
+// (or a post-conflict re-read fails, the template record is invalid, or the
+// store is unsynced), or when the
+// labels or deadline were not written and the environment was deleted again.
+// With TemplateGCIdle positive, FailedPrecondition also covers a same-uid
+// gc=failed record and a tracked direct template that is gone (and with Store
+// set and TemplateGCIdle zero, a missing derived-name direct template when no
+// cross-replica recreate is active).
+// DeadlineExceeded or Canceled when the request ends while a recreate or
+// delete wait for its derived template runs, and DeadlineExceeded when the
+// 10-minute cap from the template record check to CreateActor (TG-22) or the
+// 60-second cross-replica recreate reader fence (AE-5) expires.
+// Internal when TemplateGCIdle is misconfigured or a template lacks a uid.
+// With source_snapshot (SN-2), InvalidArgument when combined with template or
+// rootfs_image or when source_snapshot or atespace is not a DNS label;
+// NotFound when the snapshot does not exist, is a golden tag, or has a scope
+// other than TAG_SCOPE_ATESPACE; FailedPrecondition when the snapshot is
+// pending or deleting, or when no ActorTemplate in atespace matches its
+// template UID or the matching template has delete_time set; Unavailable when
+// SnapshotStore is set and has not synced, holds an unreadable record for the
+// snapshot, or holds a deleting record while the tag has no UID.
+// Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -277,6 +419,21 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	if err := validateLabels("labels", req.GetLabels()); err != nil {
 		return nil, err
+	}
+	sourceSnap := req.GetSourceSnapshot()
+	if sourceSnap != "" {
+		if req.GetTemplate() != nil {
+			return nil, status.Error(codes.InvalidArgument, "source_snapshot and template are exclusive")
+		}
+		if req.GetRootfsImage() != "" {
+			return nil, status.Error(codes.InvalidArgument, "source_snapshot and rootfs_image are exclusive")
+		}
+		if err := validateSnapshotDNSLabel("source_snapshot", sourceSnap); err != nil {
+			return nil, err
+		}
+		if _, err := resolveSnapshotAtespace(req.GetAtespace()); err != nil {
+			return nil, err
+		}
 	}
 	if ttl > 0 && s.Store == nil {
 		// Never accept and drop: the caller would wait for a delete that
@@ -295,7 +452,9 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	templateName, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
-	setSpanTemplateAttributes(ctx, atespace, templateName)
+	if sourceSnap == "" {
+		setSpanTemplateAttributes(ctx, atespace, templateName)
+	}
 	if s.Metrics != nil {
 		defer func() {
 			if retErr != nil {
@@ -306,13 +465,45 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		}()
 	}
 
+	var (
+		checkedAt      time.Time
+		readerDeadline time.Time
+	)
 	if image := req.GetRootfsImage(); image != "" {
-		name, _, release, err := s.ensureImageTemplate(ctx, atespace, templateName, image)
+		name, _, release, checked, readerDL, err := s.ensureImageTemplate(ctx, atespace, templateName, image, true)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 		templateName = name
+		checkedAt = checked
+		readerDeadline = readerDL
+	} else {
+		var snapUID string
+		if sourceSnap != "" {
+			snapTag, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
+			if err != nil {
+				return nil, err
+			}
+			snapUID = snapTag.GetMetadata().GetUid()
+			templateName = tmpl.GetMetadata().GetName()
+			setSpanTemplateAttributes(ctx, atespace, templateName)
+		}
+		release, checked, readerDL, err := s.useDirectTemplate(ctx, atespace, templateName, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		if sourceSnap != "" {
+			// Re-check the informer after useDirectTemplate in case the
+			// snapshot was marked deleting (or recreated and marked deleting)
+			// while waiting on a template lock or GC mark.
+			if err := s.recheckSnapshotNotDeleting(ctx, atespace, sourceSnap, snapUID); err != nil {
+				return nil, err
+			}
+		}
+		checkedAt = checked
+		readerDeadline = readerDL
 	}
 
 	opts := ate.CreateOptions{
@@ -320,10 +511,11 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		Template:       templateName,
 		Atespace:       atespace,
 		WorkerSelector: req.GetWorkerSelector(),
+		SourceTag:      sourceSnap,
 	}
-	actor, err := s.client.Create(ctx, opts)
+	actor, err := s.createActorWithCap(ctx, opts, checkedAt, readerDeadline)
 	if err != nil {
-		return nil, toGRPCError(err)
+		return nil, err
 	}
 	setSpanActorAttributes(ctx, actor)
 	if s.ReactiveWake && s.awakeEnvs != nil {
@@ -394,7 +586,7 @@ func templateDefaults(tmpl *ateenvv1alpha.Template, atespace string) (name, spac
 func (s *Server) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImageStatusRequest) (*ateenvv1alpha.ImageStatus, error) {
 	base, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanTemplateAttributes(ctx, atespace, base)
-	name, err := ImageTemplateName(base, req.GetRootfsImage())
+	name, err := ate.ImageTemplateName(base, req.GetRootfsImage())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -414,12 +606,16 @@ func (s *Server) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImage
 
 // EnsureImageTemplate creates the template derived for a rootfs image when
 // it is missing, which starts its golden snapshot bake, and reports it. It
-// takes the same path a create does, so a template whose bake failed is
-// recreated under the same rules, but no actor is created.
+// takes the same path a create does, so it waits for a template with
+// delete_time set, recreates a template whose bake failed, enforces
+// DerivedTemplatesPerAtespace on a missing template (ResourceExhausted with no
+// ate-env-start-failure trailer when at or above the limit), and (when
+// TemplateGCIdle is positive) checks and refreshes the template record under
+// the same rules, without creating an actor.
 func (s *Server) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
 	base, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanTemplateAttributes(ctx, atespace, base)
-	name, tmpl, release, err := s.ensureImageTemplate(ctx, atespace, base, req.GetRootfsImage())
+	name, tmpl, release, _, _, err := s.ensureImageTemplate(ctx, atespace, base, req.GetRootfsImage(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -461,65 +657,438 @@ func imageStatus(image, atespace, name string, tmpl *ateapipb.ActorTemplate) *at
 
 // ensureImageTemplate returns the name of the ActorTemplate that runs image
 // on top of base, creating it from base on first use. The derived template
-// lives in the environment's atespace, next to base. The caller must call
+// lives in the environment's atespace, next to base. It never returns a
+// template with delete_time set (TG-8): it drops the lock, waits up to
+// templateRecreateTimeout for the template to disappear or be replaced, and
+// returns Unavailable naming the template if it stays. When TemplateGCIdle is
+// positive, it also checks the template record before and after taking the
+// read lock, obeys gc=deleting and gc=failed marks, refreshes last_used once
+// the template settles, and returns checkedAt (bounding the record check by
+// templateUseCap when capCreate is true). For a newly created template,
+// CreateActorTemplate runs before the record write because the record stores
+// the template's uid; a failed record write leaves that shared template in
+// place and returns Unavailable so no actor is created. The caller must call
 // release once its actor is created: until then, this process does not
 // delete the template (see recreateFailedImageTemplate).
-func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image string) (name string, tmpl *ateapipb.ActorTemplate, release func(), err error) {
-	name, err = ImageTemplateName(base, image)
+func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image string, capCreate bool) (name string, tmpl *ateapipb.ActorTemplate, release func(), checkedAt time.Time, readerDeadline time.Time, err error) {
+	name, err = ate.ImageTemplateName(base, image)
 	if err != nil {
-		return "", nil, nil, status.Error(codes.InvalidArgument, err.Error())
+		return "", nil, nil, time.Time{}, time.Time{}, status.Error(codes.InvalidArgument, err.Error())
 	}
 	// The derived template is the RPC's template from here on, also when a
 	// step below fails on it (FS-16): CreateEnvironment, EnsureImageTemplate
 	// and WarmImage stamp the base before the call, and GetImageStatus stamps
 	// the derived name at the same point.
 	setSpanTemplateAttributes(ctx, atespace, name)
+	gcCfg, gcOn, err := s.templateGCConfig()
+	if err != nil {
+		return "", nil, nil, time.Time{}, time.Time{}, err
+	}
+	var gcPtr *templateGCConfig
+	if gcOn || s.Store != nil {
+		if err := validateGuardAtespace(atespace); err != nil {
+			return "", nil, nil, time.Time{}, time.Time{}, err
+		}
+	}
+	if gcOn {
+		if !gcCfg.store.HasSynced() {
+			return "", nil, nil, time.Time{}, time.Time{}, errTemplateStoreUnsynced()
+		}
+		gcPtr = &gcCfg
+	}
 	lock := s.imageTemplates.get(atespace, name)
-	if err := lock.rlock(ctx); err != nil {
-		return "", nil, nil, err
+	var (
+		deleteDeadline time.Time
+		lockWaitStart  time.Time
+		recreated      bool
+		replace        bool
+		forceAPIRead   bool
+		activeDeleting bool
+		seen           templateMarkSnapshot
+		rechecks       int
+	)
+	// Anchor a later delete wait to when this call first blocked on lock.mu,
+	// so a caller queued behind a 30 s recreate does not wait a second 30 s.
+	waitOrigin := func() time.Time {
+		if !lockWaitStart.IsZero() {
+			return lockWaitStart
+		}
+		return time.Now()
 	}
-	tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image)
-	if err != nil {
-		lock.mu.RUnlock()
-		return "", nil, nil, err
+	var rLocked, wLocked bool
+	unlockR := func() {
+		if rLocked {
+			rLocked = false
+			lock.mu.RUnlock()
+		}
 	}
-	if !lock.recreateDue(tmpl, image, time.Now()) {
-		return name, tmpl, lock.mu.RUnlock, nil
+	unlockW := func() {
+		if wLocked {
+			wLocked = false
+			lock.mu.Unlock()
+		}
 	}
-	lock.mu.RUnlock()
+	defer func() {
+		unlockR()
+		unlockW()
+	}()
+	for {
+		if gcOn && !forceAPIRead {
+			pre, err := s.preLockTemplateCheck(ctx, gcCfg, atespace, name, image, false, activeDeleting, deleteDeadline, waitOrigin)
+			if err != nil {
+				return "", nil, nil, time.Time{}, time.Time{}, err
+			}
+			seen = pre.seen
+			deleteDeadline = pre.deadline
+			activeDeleting = pre.activeDeleting
+			if pre.forceAPIRead {
+				forceAPIRead = true
+			}
+			if pre.waited {
+				continue
+			}
+		}
+		if !lock.mu.TryRLock() {
+			if lockWaitStart.IsZero() {
+				lockWaitStart = time.Now()
+			}
+			lockCtx, cancelLock := ctx, func() {}
+			if activeDeleting {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return "", nil, nil, time.Time{}, time.Time{}, cerr
+				}
+				if !time.Now().Before(deleteDeadline) {
+					if cerr := callerContextErr(ctx); cerr != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, cerr
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
+				}
+				lockCtx, cancelLock = context.WithDeadline(ctx, deleteDeadline)
+			}
+			if gcOn {
+				recheck, err := lock.lockCheckingMark(lockCtx, lock.mu.TryRLock, gcCfg, atespace, name, seen)
+				cancelLock()
+				if err != nil {
+					if activeDeleting {
+						if cerr := callerContextErr(ctx); cerr != nil {
+							return "", nil, nil, time.Time{}, time.Time{}, cerr
+						}
+						return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
+				if recheck {
+					forceAPIRead = false
+					continue
+				}
+			} else {
+				err := lock.rlock(lockCtx)
+				cancelLock()
+				if err != nil {
+					if activeDeleting {
+						if cerr := callerContextErr(ctx); cerr != nil {
+							return "", nil, nil, time.Time{}, time.Time{}, cerr
+						}
+						return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
+			}
+		}
+		rLocked = true
+		var preRec templateRecordSnapshot
+		if gcOn {
+			preRec = snapshotRecord(gcCfg, atespace, name)
+		}
+		if activeDeleting {
+			var found bool
+			tmpl, found, err = s.getTemplateBeforeDeadline(ctx, atespace, name, image, deleteDeadline)
+			if err != nil {
+				unlockR()
+				return "", nil, nil, time.Time{}, time.Time{}, err
+			}
+			activeDeleting = false
+			if !found {
+				tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image, replace)
+			}
+		} else {
+			tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image, replace)
+		}
+		if err != nil {
+			unlockR()
+			return "", nil, nil, time.Time{}, time.Time{}, err
+		}
+		if recreated || !lock.recreateDue(tmpl, image, time.Now()) {
+			if templateDeleting(tmpl) {
+				unlockR()
+				deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+				if gcOn {
+					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
+					seen, err = s.waitForTemplateDeletingGC(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), forceAPIRead, seen, deleteDeadline)
+					if err != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, err
+					}
+					forceAPIRead = true
+				} else if err := s.waitForTemplateDelete(ctx, atespace, name, deleteDeadline); err != nil {
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
+				continue
+			}
+			var (
+				relGuard func()
+				readerDL time.Time
+			)
+			// Cross-replica AE-5 guard: when an actor will be created on a
+			// derived template whose golden snapshot is failed or still pending
+			// and the environment store is configured, register as an active
+			// reader before recording template use so Kubernetes outages refuse
+			// the create without counting ate_env_api_template_last_use_write_failed_total
+			// and another replica cannot delete and recreate the template under
+			// this actor.
+			if capCreate && s.Store != nil && templateCanFailGolden(tmpl) {
+				tmplUID := tmpl.GetMetadata().GetUid()
+				if gcOn && tmplUID != "" && informerMarksFailed(gcCfg, atespace, name, tmplUID) {
+					unlockR()
+					return "", nil, nil, time.Time{}, time.Time{}, errTemplateGCFailed(atespace, name)
+				}
+				rg, rDL, wait, rerr := s.acquireCrossReplicaReaderUnwind(ctx, lock, atespace, name, tmplUID, unlockR)
+				if rerr != nil {
+					unlockR()
+					if rg != nil {
+						rg()
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, rerr
+				}
+				if wait {
+					unlockR()
+					if rg != nil {
+						rg()
+					}
+					deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+					if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, tmplUID); werr != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, werr
+					}
+					if gcOn {
+						forceAPIRead = true
+					}
+					continue
+				}
+				relGuard = rg
+				readerDL = rDL
+			}
+			var checkedAt time.Time
+			if gcOn {
+				res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate, readerDL)
+				if err != nil {
+					unlockR()
+					if relGuard != nil {
+						relGuard()
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
+				if res.recheck {
+					unlockR()
+					if relGuard != nil {
+						relGuard()
+					}
+					rechecks++
+					if rechecks > maxTemplateUseRechecks {
+						return "", nil, nil, time.Time{}, time.Time{}, status.Errorf(codes.Unavailable, "derived template %q changed repeatedly; try again", name)
+					}
+					forceAPIRead = true
+					continue
+				}
+				if res.wait {
+					unlockR()
+					if relGuard != nil {
+						relGuard()
+					}
+					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
+					deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
+					if err != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, err
+					}
+					forceAPIRead = true
+					continue
+				}
+				checkedAt = res.checkedAt
+			}
+			rLocked = false
+			release := lock.mu.RUnlock
+			if relGuard != nil {
+				release = func() {
+					lock.mu.RUnlock()
+					relGuard()
+				}
+			}
+			return name, tmpl, release, checkedAt, readerDL, nil
+		}
+		seenDeleting := templateDeleting(tmpl)
+		if seenDeleting {
+			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+		}
+		unlockR()
 
-	lock.mu.Lock()
-	err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image)
-	lock.mu.Unlock()
-	if err != nil {
-		return "", nil, nil, err
+		var gcState *recreateGC
+		if gcOn {
+			acq, err := s.acquireRecreateLockGC(ctx, gcCfg, lock, atespace, name, tmpl, forceAPIRead, seenDeleting, deleteDeadline, lockWaitStart)
+			seen = acq.seen
+			deleteDeadline = acq.deadline
+			lockWaitStart = acq.lockWaitStart
+			forceAPIRead = acq.forceAPIRead
+			if err != nil {
+				return "", nil, nil, time.Time{}, time.Time{}, err
+			}
+			if acq.skipRecreate {
+				recreated = true
+				continue
+			}
+			if !acq.locked {
+				continue
+			}
+			gcState = &recreateGC{cfg: gcCfg, expectedUID: tmpl.GetMetadata().GetUid(), seen: acq.seen}
+		} else if !lock.mu.TryLock() {
+			if lockWaitStart.IsZero() {
+				lockWaitStart = time.Now()
+			}
+			if seenDeleting {
+				wres, err := s.waitForTemplate(ctx, lock, atespace, name, deleteDeadline, nil, templateWaitOpts{})
+				if err != nil {
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
+				if !wres.locked {
+					continue
+				}
+			} else {
+				lock.mu.Lock()
+			}
+		}
+		wLocked = true
+		var (
+			recreateDeadline time.Time
+			wait             recreateWait
+			waitUID          string
+			relWriter        func()
+		)
+		recreateDeadline, wait, waitUID, relWriter, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting, gcState)
+		unlockW()
+		if relWriter != nil {
+			relWriter()
+		}
+		if errors.Is(err, errCrossReplicaRecreateBusy) {
+			deleteDeadline = templateWaitDeadline(recreateDeadline, waitOrigin())
+			if !recreateDeadline.IsZero() {
+				activeDeleting = true
+			}
+			if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, waitUID); werr != nil {
+				return "", nil, nil, time.Time{}, time.Time{}, werr
+			}
+			if gcOn {
+				forceAPIRead = true
+			}
+			continue
+		}
+		if errors.Is(err, errRecreateWaitMark) {
+			deleteDeadline = templateWaitDeadline(recreateDeadline, waitOrigin())
+			wres, werr := s.waitForTemplate(ctx, nil, atespace, name, deleteDeadline, gcPtr, templateWaitOpts{
+				initialUID:  waitUID,
+				initialSeen: gcState.seen,
+			})
+			if werr != nil {
+				return "", nil, nil, time.Time{}, time.Time{}, werr
+			}
+			seen = wres.seen
+			forceAPIRead = true
+			continue
+		}
+		if err != nil {
+			return "", nil, nil, time.Time{}, time.Time{}, err
+		}
+		recreated = true
+		if !recreateDeadline.IsZero() {
+			deleteDeadline = recreateDeadline
+		}
+		if gcOn {
+			seen = gcState.seen
+			if !deleteDeadline.IsZero() {
+				forceAPIRead = true
+			}
+		}
+		if wait != recreateNoWait {
+			if wait == recreateWaitReplace {
+				replace = true
+			}
+			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+			wres, err := s.waitForTemplate(ctx, nil, atespace, name, deleteDeadline, gcPtr, templateWaitOpts{
+				initialUID:       waitUID,
+				initialDeleting:  true,
+				initialSeen:      seen,
+				checkRecordFirst: gcOn,
+			})
+			if err != nil {
+				return "", nil, nil, time.Time{}, time.Time{}, err
+			}
+			if gcOn {
+				seen = wres.seen
+				forceAPIRead = true
+			}
+		}
 	}
-	if err := lock.rlock(ctx); err != nil {
-		return "", nil, nil, err
-	}
-	if tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image); err != nil {
-		lock.mu.RUnlock()
-		return "", nil, nil, err
-	}
-	return name, tmpl, lock.mu.RUnlock, nil
 }
 
 // getOrCreateImageTemplate returns the derived template name, creating it
 // from base when it does not exist. A template that runs the same digest
 // under another repository path is reused: the digest pins the bytes, and
-// datasets list one image under many paths.
-func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, name, image string) (*ateapipb.ActorTemplate, error) {
+// datasets list one image under many paths. When replace is true (continuing a
+// failed-template recreate after recreateWaitReplace invalidated the quota
+// cache), the create branch skips the quota check (TG-5) while still tracking
+// the new template in templateCountCache. The returned template may have
+// delete_time set; callers must check templateDeleting before using it.
+func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, name, image string, replace bool) (*ateapipb.ActorTemplate, error) {
 	existing, err := s.client.GetActorTemplate(ctx, atespace, name)
 	switch {
 	case err == nil:
-		if got := firstContainerImage(existing); !sameImageDigest(got, image) {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"actor template %q exists but runs %q, not %q; delete it or use another base template", name, got, image)
+		if err := checkImageTemplateDigest(existing, name, image); err != nil {
+			return nil, err
 		}
 		return existing, nil
 	case !errors.Is(err, ate.ErrNotFound):
 		return nil, toGRPCError(err)
 	}
+	quota := quotaEnforce
+	if replace {
+		quota = quotaReplaceTracked
+	}
+	return s.createImageTemplate(ctx, atespace, base, name, image, quota)
+}
+
+func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) error {
+	if got := firstContainerImage(tmpl); !sameImageDigest(got, image) {
+		return status.Errorf(codes.FailedPrecondition,
+			"actor template %q exists but runs %q, not %q; delete it or use another base template", name, got, image)
+	}
+	return nil
+}
+
+// createImageTemplate derives and creates name from base, returning the
+// existing winner (after a digest check) on AlreadyExists. quota controls
+// whether the derived-template quota is checked and whether this call brackets
+// CreateActorTemplate with beginCreate/finishCreate (see templateQuotaMode).
+// The returned template may have delete_time set; callers must check
+// templateDeleting before using it.
+//
+// When TemplateGCIdle is positive, reading base counts as a use of base:
+// useDirectTemplate obeys its gc marks and delete_time, refreshes its
+// last_used, and holds its read lock until CreateActorTemplate returns, which
+// must start within templateUseCap of the record check. A derivation that
+// succeeds thus keeps a tracked derived base for another idle period, also
+// across replicas (TG-27).
+func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, quota templateQuotaMode) (*ateapipb.ActorTemplate, error) {
+	releaseBase, baseCheckedAt, _, err := s.useDirectTemplate(ctx, atespace, base, false)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBase()
 	baseTmpl, err := s.client.GetActorTemplate(ctx, atespace, base)
 	if err != nil {
 		if errors.Is(err, ate.ErrNotFound) {
@@ -532,23 +1101,48 @@ func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, n
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	created, err := s.client.CreateActorTemplate(ctx, derived)
+	derived.Metadata.Atespace = atespace
+	if quota == quotaEnforce {
+		existing, err := s.checkDerivedTemplateQuota(ctx, atespace, name, image)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			return existing, nil
+		}
+	}
+	track := quota != quotaReplaceBracketed && s.DerivedTemplatesPerAtespace > 0
+	createCtx := ctx
+	var capDeadline time.Time
+	if !baseCheckedAt.IsZero() {
+		capDeadline = baseCheckedAt.Add(templateUseCap)
+		if err := checkTemplateUseCap(ctx, base, capDeadline); err != nil {
+			return nil, err
+		}
+		var cancel context.CancelFunc
+		createCtx, cancel = context.WithDeadline(ctx, capDeadline)
+		defer cancel()
+	}
+	created, err := s.createDerivedTemplate(createCtx, atespace, name, derived, track)
 	if err == nil {
 		return created, nil
 	}
 	if !errors.Is(err, ate.ErrAlreadyExists) {
+		if !capDeadline.IsZero() {
+			return nil, mapTemplateUseCapErr(ctx, createCtx.Err(), capDeadline, base, err)
+		}
 		return nil, toGRPCError(err)
 	}
 	// A concurrent create won the race. It may have built the template for
 	// another digest that shares the first 12 hex digits (the derived name
 	// keeps only those), so check the image as for a template that already
 	// existed.
-	if existing, err = s.client.GetActorTemplate(ctx, atespace, name); err != nil {
+	existing, err := s.client.GetActorTemplate(ctx, atespace, name)
+	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	if got := firstContainerImage(existing); !sameImageDigest(got, image) {
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"actor template %q exists but runs %q, not %q; delete it or use another base template", name, got, image)
+	if err := checkImageTemplateDigest(existing, name, image); err != nil {
+		return nil, err
 	}
 	return existing, nil
 }
@@ -564,11 +1158,11 @@ func firstContainerImage(t *ateapipb.ActorTemplate) string {
 // image, whatever their repository paths. An unpinned reference matches
 // nothing.
 func sameImageDigest(a, b string) bool {
-	da, err := ImageDigest(a)
+	da, err := ate.ImageDigest(a)
 	if err != nil {
 		return false
 	}
-	db, err := ImageDigest(b)
+	db, err := ate.ImageDigest(b)
 	if err != nil {
 		return false
 	}
@@ -952,6 +1546,38 @@ func (s *Server) ResizeProcess(ctx context.Context, req *ateenvv1alpha.ResizePro
 	return resp, err
 }
 
+const maxMidStreamEmptyReopens = 3
+
+func saturatingAddInt64(base, delta int64) int64 {
+	if base < 0 {
+		base = 0
+	}
+	if delta <= 0 {
+		return base
+	}
+	if delta > math.MaxInt64-base {
+		return math.MaxInt64
+	}
+	return base + delta
+}
+
+// isResumableGuestStreamErr reports whether a guest-leg StreamProcessOutput
+// error is resumable per RS-C while the caller context is live.
+func isResumableGuestStreamErr(ctx context.Context, err error, trailer metadata.MD) bool {
+	if callerContextErr(ctx) != nil {
+		return false
+	}
+	if len(trailer.Get(StartFailureKey)) > 0 {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Aborted, codes.Canceled, codes.Unknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // StreamProcessOutput streams stdout, stderr and the exit message from a process.
 func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) error {
 	ctx := stream.Context()
@@ -984,7 +1610,21 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 	if err != nil {
 		return err
 	}
+	// The headers tell the client that the wake and the guest open are done,
+	// so its output window can start for a command that prints nothing (RS-37).
+	if err := stream.SendHeader(metadata.MD{}); err != nil {
+		return err
+	}
 	first := true
+	var (
+		forwardedAny    bool
+		forwardedExit   bool
+		forwardedStdout int64
+		forwardedStderr int64
+		emptyReopens    int
+		reopenForwarded bool
+		inReopen        bool
+	)
 	for {
 		msg, err := clientStream.Recv()
 		if s.evictOnGuestUnavailable(ctx, targetActor, err) && first && fastPath {
@@ -1007,14 +1647,89 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 			continue
 		}
 		first = false
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
 		if err != nil {
-			return err
+			isEOF := errors.Is(err, io.EOF)
+			if !s.StreamOutputResume || !forwardedAny || forwardedExit {
+				if isEOF {
+					return nil
+				}
+				return err
+			}
+			if isEOF && !req.GetFollow() {
+				return nil
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if !isEOF && !isResumableGuestStreamErr(ctx, err, clientStream.Trailer()) {
+				return err
+			}
+			if inReopen && !reopenForwarded {
+				emptyReopens++
+				if emptyReopens >= maxMidStreamEmptyReopens {
+					if isEOF {
+						return nil
+					}
+					return err
+				}
+			}
+			if berr := waitWithContext(ctx, assignWorkerRetryDelay(emptyReopens)); berr != nil {
+				return berr
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if s.ReactiveWake && s.awakeEnvs != nil {
+				s.awakeEnvs.Remove(targetActor)
+			}
+			closeFn()
+			closeFn = noopClose
+			conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
+			if werr != nil {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
+				}
+				return werr
+			}
+			conn, outCtx, closeFn, fastPath = conn2, outCtx2, closeFn2, fastPath2
+			reopenReq := proto.Clone(req).(*ateenvv1alpha.StreamProcessOutputRequest)
+			reopenReq.StdoutOffset = saturatingAddInt64(req.GetStdoutOffset(), forwardedStdout)
+			reopenReq.StderrOffset = saturatingAddInt64(req.GetStderrOffset(), forwardedStderr)
+			clientStream, err = ateenvv1alpha.NewProcessServiceClient(conn).StreamProcessOutput(outCtx, reopenReq)
+			if err != nil {
+				s.evictOnGuestUnavailable(ctx, targetActor, err)
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
+				}
+				return err
+			}
+			inReopen = true
+			reopenForwarded = false
+			continue
 		}
 		if err := stream.Send(msg); err != nil {
 			return err
+		}
+		forwardedAny = true
+		hasProgress := false
+		switch out := msg.GetOutput().(type) {
+		case *ateenvv1alpha.ProcessOutput_Stdout:
+			if len(out.Stdout) > 0 {
+				forwardedStdout = saturatingAddInt64(forwardedStdout, int64(len(out.Stdout)))
+				hasProgress = true
+			}
+		case *ateenvv1alpha.ProcessOutput_Stderr:
+			if len(out.Stderr) > 0 {
+				forwardedStderr = saturatingAddInt64(forwardedStderr, int64(len(out.Stderr)))
+				hasProgress = true
+			}
+		case *ateenvv1alpha.ProcessOutput_Exit:
+			forwardedExit = true
+			hasProgress = true
+		}
+		if inReopen && hasProgress {
+			reopenForwarded = true
+			emptyReopens = 0
 		}
 	}
 }

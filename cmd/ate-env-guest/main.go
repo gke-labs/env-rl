@@ -35,9 +35,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/agent-substrate/env/guest"
-	"github.com/agent-substrate/env/internal/sidecarenv"
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/guest"
+	"github.com/gke-labs/env-rl/internal/sidecarenv"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 )

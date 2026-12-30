@@ -266,7 +266,17 @@ Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-i
 retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
 replaying. If the control plane is slow or hangs, that state check can add up to
 `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
-`Unavailable` proceeds to wake or returns `Unavailable`.
+`Unavailable` proceeds to wake or returns `Unavailable`. For raw `StreamProcessOutput` callers or
+older SDKs that do not implement client-side resume, opt-in `-stream-output-resume` (or
+`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `ate-env manifest` does not render this flag)
+reopens broken guest output streams mid-stream after the first forwarded message from
+`request_offset + forwarded_bytes` with jittered backoff (up to 3 consecutive reopens that forward
+no non-empty output or `exit`). Leave it off when using resuming SDKs or `Process.Attach`: each
+reopen can wait up to `--wake-budget`, skips caller authentication and atespace authorization,
+multiplies retry budgets with resuming SDKs, absorbs cuts so `ate_env.output_resumes` (`RS-31`,
+`RS-32`) does not count them, and hides mid-stream cuts from `Process.Attach` (so `Attach` skips
+dropping its cut `WriteProcessInput` stream per `AT-38`, skips resending `ResizeProcess` per
+`AT-9`, and affects `AT-34`).
 
 Two start failures also end the wait at once, because waiting cannot fix them, and mark the call's
 trailing metadata with `ate-env-start-failure`, so a client can retry the work on a fresh
@@ -521,8 +531,9 @@ The result is the same with the golden snapshot enabled and disabled. With `root
 
 - `ate-env get` does not show that the environment booted again: the status and the actor uid are
   the same.
-- `ate-env fork` suspends its source, so the source boots again too, and each copy starts with the
-  files of the root filesystem and no process.
+- `ate-env fork <id>` (and `ate-env snapshot create`) suspends its source, so the source boots again
+  too, and each copy starts with the files of the root filesystem and no process.
+  `ate-env fork --from-snapshot` reads the saved snapshot without suspending a source environment.
 - The liveness check of the clients reads the boot as a lost sandbox. `ate-env-guest` picks a new
   guest boot ID each time it starts, and `Env.is_alive()` (Python) and `Env.IsAlive` (Go) answer
   false when the guest boot ID differs from the first one that the `Env` object recorded (`AE-29` in
@@ -543,6 +554,122 @@ it is created. One that exists keeps its own: to change it, delete the base and 
 templates (`<base>-<12 hex digits>`), then register the base again. Substrate's third fidelity,
 `volumes`, is refused: the template has no durable volume, and a suspend of such an environment
 fails and leaves it `crashed`.
+
+To cap derived templates in each atespace, pass `--derived-templates-per-atespace=N` to
+`ate-env-api` (or `ate-env manifest --api-derived-templates-per-atespace=N`). The default `0` sets
+no limit and renders no flag; negative values fail at startup or manifest rendering. With a
+positive `N`, `CreateEnvironment`, `EnsureImageTemplate`, and `WarmImage` refuse to create a new
+derived template when the atespace already holds `N` or more derived templates without
+`delete_time`. The refusal returns `ResourceExhausted` with no `ate-env-start-failure` trailer,
+logs the refusal, and increments `ate_env_api_template_quota_refused_total{atespace}`. Existing
+templates and failed-template recreates still succeed, and lowering `N` deletes nothing. Each
+replica caches the `ListActorTemplates` count for 10 s per atespace and raises it for each new
+derived template it creates, so the cap is soft across concurrent creates and replicas. The
+existing atespace `editor` role already permits `ListActorTemplates` on that atespace. To reclaim
+unused templates, enable `--template-gc-idle` (below) or delete them with
+`kubectl-ate delete actor-template`. In the Python fleet, `SubstrateBackendDriver` stops on the
+first unmarked `RESOURCE_EXHAUSTED` create failure, keeps the server message, and raises
+`SandboxStartError` with `retryable=False` (and stops starting queued creates in that `warm_pool`
+call).
+
+To delete unused derived templates automatically, pass `--template-gc-idle=D` (default `0`, off; at
+least `1h`) with `--environment-store=configmaps`, or render the manifest with
+`ate-env manifest --environment-metadata --api-template-gc-idle=D`. Each replica sweeps at startup
+and then every 5 minutes with ±10% jitter (4 min 30 s to 5 min 30 s), deleting derived templates
+(with their golden actors and golden tags) whose effective last use is older than `D` when no
+non-golden actor in the template's atespace (in any state), no non-golden tag in any atespace, and
+no same-atespace template named `<name>-<12 lowercase hex>` references them.
+`--template-gc-failed-idle=F` (`--api-template-gc-failed-idle`, default `1h`, at least `20m`) sets
+the threshold for templates whose golden snapshot failed or is still baking (also requiring
+`create_time` older than `F`; templates with `GOLDEN_SNAPSHOT_MODE_DISABLED` use `D`).
+`--template-gc-dry-run` (`--api-template-gc-dry-run`, default `false`) logs and counts each
+would-be delete with `dry_run="true"`, clears its marks, and deletes no template and no record.
+When `--template-gc-idle=0`, `ate-env-api` ignores `--template-gc-failed-idle` and
+`--template-gc-dry-run` so you can flip the sweep off during a rollout; `ate-env manifest` refuses
+`--api-template-gc-failed-idle` or `--api-template-gc-dry-run` when `--api-template-gc-idle` is
+unset or `0`. A sweep delete does not flush the 10 s `--derived-templates-per-atespace` cache, so
+the quota count drops once that cache expires.
+
+- **Permissions:** The Kubernetes Role from `--environment-metadata` stays unchanged (`list`,
+  `watch`, `create`, `update`, and `delete` on ConfigMaps). The `ate-env-api` Substrate token needs
+  global `ListActorTemplates` and `ListTags` permissions (global `viewer`, via
+  `ate-env manifest access-policy --global`, which also grants `viewer` across every atespace) and
+  `DeleteActorTemplate` in each swept atespace (atespace `editor`, via
+  `ate-env manifest access-policy`). `ListActors` per atespace is covered by either role. The sweep
+  visits every atespace returned by global `ListActorTemplates`, so an atespace without `editor`
+  still gets `ate-env-tmpl.*` records and logs repeated `PermissionDenied` errors on delete.
+  Without a required permission, the sweep fails closed and increments
+  `ate_env_api_template_gc_sweep_failed_total{step="permission"}`.
+- **Rollout and dry run:** Turning the sweep on (or back on after more than 15 minutes without a
+  heartbeat) sets `enabled_since` in the `ate-env-template-gc` ConfigMap, giving every template a
+  full idle period before deletion. Turning the sweep off stops deletes and leaves the records in
+  place. Run with `--template-gc-dry-run` for at least one idle period first. Run the same sweep
+  flags on all replicas, and enable the sweep after the rollout completes, because a replica without
+  the flags does not write `last_used`. When lowering `D` or `F`, turn the sweep off or enable
+  `--template-gc-dry-run` for the duration of the rollout (and keep dry-run on for at least the old
+  write interval `G` to avoid rebaking templates whose write an old replica skipped).
+- **Choosing `D`:** Deleting a golden snapshot forces a fresh bake on the next use. Set `D` longer
+  than the longest gap between two uses of one image in a run and longer than the gap between a
+  prewarm (`bench prewarm`, the pre-flight warmer, `ate-env`, Harbor) and its run.
+- **Clock sync:** Keep node clocks synchronized within 30 s across replicas (for example via NTP).
+  This requirement applies whenever `--environment-store=configmaps` is enabled (even with
+  `--template-gc-idle=0`), because cross-replica `AE-5` recreate guards use a 90 s lease with a 60 s
+  local deadline and a 30 s skew margin. The server does not detect clock skew above 30 s.
+- **Rolling upgrades (`AE-5`):** During a rolling upgrade from an `ate-env-api` version predating
+  `AE-5` cross-replica guards, older replicas do not read or write `ate-env-recreate.*`; full
+  cross-replica protection takes effect once all replicas run the guard.
+- **Kubernetes API rate limit:** Template store reads/writes and `AE-5` cross-replica recreate
+  guards (even with `--template-gc-idle=0` whenever `--environment-store=configmaps` is enabled,
+  coalesced per replica per pending/failed derived template) share `--environment-store-qps`
+  (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals and
+  snapshot metadata records (`ate-snap.<atespace>.<id>`).
+  With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
+  replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
+  at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
+  writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Each 30 s
+  snapshot sweep also sends one single-name `List` read and one `Update` per expired active
+  snapshot, plus one single-name `List` read per unborrowed, stale, or refused due
+  snapshot (plus one `Delete` or `Update`; borrowed due snapshots send no Kubernetes read), and
+  `DeleteSnapshot(force=true)` sends one `List` read (plus one `Delete` when a matching record
+  exists). Size `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC,
+  `AE-5` guard, and snapshot read and write load.
+- **Direct Substrate callers:** `bench`'s direct mode and other clients that create actors outside
+  `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each
+  template's own atespace, so a direct Substrate actor in another atespace referencing the template
+  is not seen. Do not enable the sweep on a cluster where direct callers use swept atespaces.
+- **Refused deletes (`gc=failed`):** After 5 counted `FailedPrecondition` or 60 s
+  `DeleteActorTemplate` timeout failures (counting failures less than 15 s apart once on the clock of
+  the replica that records each failure, so with replica clocks up to 30 s apart two close failures
+  can count twice and failures up to 45 s apart can count once), the sweep
+  marks the record `gc=failed`, stops retrying, logs once, and increments
+  `ate_env_api_template_gc_delete_failed_total{atespace}`. Uses of that template return
+  `FailedPrecondition` until you remove the template (`kubectl-ate delete actor-template`) or its
+  record (`kubectl -n <namespace> delete configmap ate-env-tmpl.<atespace>.<template>`).
+
+With `--environment-store=configmaps` (`ate-env manifest --environment-metadata`), `ate-env-api`
+also advertises `snapshot_policy` and enables snapshot labels, snapshot deadlines (TTL), deferred
+snapshot deletion, and automatic cleanup of ephemeral `fork-*` tags using
+`ate-snap.<atespace>.<id>` ConfigMaps labeled `ate-env.dev/snapshot-atespace`,
+`ate-env.dev/snapshot-state` (`active`, `deleting`, or `failed`), and (when a deadline is set)
+`ate-env.dev/snapshot-deadline` (`true` or `failed`), with no change to the Kubernetes
+Role. `DeleteSnapshot(force=false)`, expired snapshot deadlines, and completed `ForkEnvironment`
+calls from `id` without `snapshot_id` mark the tag `deleting`, and each replica's 30 s sweep deletes
+the tag after a 60 s grace window (`DefaultSnapshotDeleteGrace`) once zero actors in the atespace
+borrow it. Pre-upgrade or store-off `fork-*` tags without a ConfigMap stay untouched; list them with
+`ListSnapshots(include_internal=true)` and remove them with `DeleteSnapshot`. After 5 counted
+refusals (at least 15 s apart), the sweep labels the record `ate-env.dev/snapshot-state=failed` (and
+`ate-env.dev/snapshot-deadline=failed` when `expire_time` is set), logs once, and increments
+`ate_env_api_snapshot_delete_failed_total{atespace}`. Find stuck records with
+`kubectl -n <namespace> get configmaps -l ate-env.dev/snapshot-state=failed`, then retry with
+`DeleteSnapshot` (once the tag is deletable) or delete the ConfigMap.
+
+To cap non-golden snapshots in each atespace, pass `-max-snapshots-per-atespace=N` to `ate-env-api`
+(or `ate-env manifest --max-snapshots-per-atespace=N`). The default `0` sets no limit, and the flag
+works with or without `--environment-metadata`. It counts all non-golden tags (user, `fork-*`,
+pending, deleting, and non-`TAG_SCOPE_ATESPACE`) via `ListTags` before suspending or tagging and
+returns `ResourceExhausted` at or above `N`. `ForkEnvironment` with `source_snapshot` is not
+blocked. The cap is soft across concurrent requests and replicas, and with the store off uncollected
+`fork-*` tags count until deleted manually.
 
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is
@@ -740,11 +867,14 @@ and admits only the flows that the other flags turn on:
   `--port-proxy-host-suffix`) reaches the pod from outside the cluster and needs the default.
   Kubelet probes and `kubectl port-forward` come from the node, which policies do not filter.
 - Egress: TCP 443 to `ate-api-server` and the router's named ports `https` and `connect-tls` in
-  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata`, each
-  `--network-policy-kube-api` address (required) adds the Kubernetes API endpoints. With
-  `--enable-tracing`, the port of `--otlp-endpoint` opens to any destination, so the endpoint must
-  name a port, and an endpoint on 443 opens 443 everywhere. A policy matches the pod port after
-  Service DNAT, so the collector's Service port must equal its pod port.
+  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata` or a
+  cluster-issuer provider in `--api-oidc-config-file`, each `--network-policy-kube-api` address
+  (required) adds the Kubernetes API endpoints. With an external provider in
+  `--api-oidc-config-file`, each `--network-policy-oidc-issuer` address (required) adds the OIDC
+  issuer and `jwks_uri` endpoints. With `--enable-tracing`, the port of `--otlp-endpoint` opens to
+  any destination, so the endpoint must name a port, and an endpoint on 443 opens 443 everywhere. A
+  policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod
+  port.
 
 ```bash
 # The Kubernetes API endpoints: 443 on GKE, 6443 on Kind.
@@ -765,10 +895,10 @@ serve. The policy takes effect only where the network plugin enforces NetworkPol
 Dataplane V2, Calico, or kindnet in Kind v0.24 and later); elsewhere the API server accepts it and
 it blocks nothing. The command prints a note to stderr that says so. A mesh sidecar or a server flag
 that points `-ateapi` or `-atenet` elsewhere needs egress that this policy does not name: add a
-second policy, since policies are additive. A change of the Kubernetes API endpoints (a control plane
-IP change) breaks the environment store until you render the policy again. Deleting the policy
-restores all traffic, and `kubectl apply` of a manifest without `--network-policy` leaves it in
-place:
+second policy, since policies are additive. A change of the Kubernetes API endpoints (a control
+plane IP change) breaks the environment store and cluster-issuer OIDC discovery and key refresh
+until you render the policy again. Deleting the policy restores all traffic, and `kubectl apply` of
+a manifest without `--network-policy` leaves it in place:
 
 ```bash
 kubectl -n ate-env delete networkpolicy ate-env-api
@@ -835,7 +965,9 @@ Limits:
 - One default applies to every atespace. A request's `egress_policy` replaces it for one
   environment. The default is not a maximum: a caller can set a policy that allows more hosts, or
   one with no rules, which denies all egress.
-- `WarmImage` probes do not get the default. A `ForkEnvironment` copy gets the rules of its source.
+- `WarmImage` probes do not get the default. A `ForkEnvironment` copy from `id` gets the rules of
+  its source. A `ForkEnvironment` copy from `source_snapshot` gets the default when it has rules, or
+  no policy otherwise.
 - The code in an environment can send data to each host the default allows. Name the hosts tasks
   install from, and avoid `*`. See [docs/security/threat-model.md](./security/threat-model.md).
 
@@ -999,8 +1131,13 @@ audience that only `ate-env-api` accepts: each workload that can mint a token wi
 
 Limits:
 
-- `--api-oidc-config-file` fails with `--network-policy`, because the NetworkPolicy of section 7 has
-  no egress to the issuers, and every OIDC token would fail.
+- With `--network-policy`, `--api-oidc-config-file` requires `--network-policy-kube-api` for
+  cluster-issuer providers (those using `/var/run/secrets/ate-env-oidc/token`) and
+  `--network-policy-oidc-issuer` for external providers (including GKE's public
+  `container.googleapis.com` issuer, which omits `discoveryTokenFile`; mixed configs require both),
+  and fails with no output otherwise. Standard Kubernetes `NetworkPolicy` cannot select by DNS name,
+  so external issuer and `jwks_uri` IP changes break initial OIDC discovery and key refresh until
+  the policy is rendered again.
 - `ate-env manifest` mounts only the cleaned discovery paths under `/var/run/secrets/ate-env-oidc`
   above (not the `/run/secrets/ate-env-oidc` symlink alias). A provider that names another
   `certificateAuthorityFile` or `discoveryTokenFile` needs that file mounted by hand, and its

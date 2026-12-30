@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
@@ -122,8 +122,11 @@ func (e *Env) SetTimeToLive(ctx context.Context, ttl time.Duration) (*ateenvv1al
 // and the environment's worker selector. The call goes on the environment's
 // connection and each copy gets its own; see Client.Fork.
 func (e *Env) Fork(ctx context.Context, count int32) ([]*Env, error) {
-	return e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
-
+	res, err := e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
+	if err != nil {
+		return nil, err
+	}
+	return res.Environments, nil
 }
 
 // SetEgressPolicy replaces the environment's egress policy; see
@@ -240,10 +243,11 @@ func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, e
 		endSpan(span, err)
 	}()
 	start := &ateenvv1alpha.StartProcessRequest{
-		Command: []string{"sh", "-c", req.Command},
-		Cwd:     req.Cwd,
-		Env:     req.Env,
-		Stdin:   req.Stdin != nil,
+		Command:          []string{"sh", "-c", req.Command},
+		Cwd:              req.Cwd,
+		Env:              req.Env,
+		Stdin:            req.Stdin != nil,
+		WaitForOutputEof: req.WaitForOutputEOF,
 	}
 	if req.Timeout > 0 {
 		start.Timeout = durationpb.New(req.Timeout)
@@ -317,15 +321,16 @@ func runStreamed(ctx context.Context, proc *Process, stdin []byte, began time.Ti
 	if err := writeStdin(ctx, proc, stdin); err != nil {
 		return nil, nil, err
 	}
-	var out followedOutput
+	var stdout, stderr bytes.Buffer
+	out := followedOutput{stdout: &stdout, stderr: &stderr}
 	err := proc.followOutput(ctx, true, 0, &out)
 	*resumes = out.resumes
 	if err != nil {
 		return nil, nil, err
 	}
 	return &ShellResponse{
-		Stdout:   out.stdout.String(),
-		Stderr:   out.stderr.String(),
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
 		ExitCode: int(out.exit.GetExitCode()),
 		Duration: out.exited.Sub(began),
 	}, out.exit.TimedOut, nil
@@ -418,7 +423,8 @@ func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began 
 // message's when it carries one), nil when the guest does not report it,
 // and counts the reopens after a failure in resumes.
 func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *bool, resumes *int) (*ShellResponse, *bool, error) {
-	var out followedOutput
+	var stdout, stderr bytes.Buffer
+	out := followedOutput{stdout: &stdout, stderr: &stderr}
 	err := proc.followOutput(ctx, false, 0, &out)
 	*resumes = out.resumes
 	if err != nil {
@@ -430,7 +436,7 @@ func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *b
 			timedOut = out.exit.TimedOut
 		}
 	}
-	return &ShellResponse{Stdout: out.stdout.String(), Stderr: out.stderr.String(), ExitCode: exitCode}, timedOut, nil
+	return &ShellResponse{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, timedOut, nil
 }
 
 // ReadFile streams the contents of the file at path inside the environment using FileSystemService.

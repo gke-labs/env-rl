@@ -117,6 +117,150 @@
     }
   },
   {
+    "name": "fork_environment/source_snapshot",
+    "operation": "fork_environment",
+    "inputs": {
+      "source_snapshot": "snap-1",
+      "atespace": "t-space"
+    },
+    "expected_span": "fork_environment",
+    "expected_attributes": {
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "operation": "create_snapshot",
+    "inputs": {
+      "id": "snap-1",
+      "source_environment_id": "traced",
+      "atespace": "t-space"
+    },
+    "expected_span": "create_snapshot",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "create_snapshot/default_atespace",
+    "operation": "create_snapshot",
+    "inputs": {
+      "id": "snap-1",
+      "source_environment_id": "traced"
+    },
+    "expected_span": "create_snapshot",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.create_snapshot defaults atespace to ate-env; Go omits ate.atespace when the request names none, as for list_environments (docs/plans/telemetry/decisions.md, 2026-11-12)"
+    }
+  },
+  {
+    "operation": "get_snapshot",
+    "inputs": {
+      "id": "snap-1",
+      "atespace": "t-space"
+    },
+    "expected_span": "get_snapshot",
+    "expected_attributes": {
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "get_snapshot/default_atespace",
+    "operation": "get_snapshot",
+    "inputs": {
+      "id": "snap-1"
+    },
+    "expected_span": "get_snapshot",
+    "expected_attributes": {},
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.get_snapshot defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for get, suspend and delete (docs/plans/telemetry/decisions.md, 2026-11-12)"
+    }
+  },
+  {
+    "operation": "list_snapshots",
+    "inputs": {
+      "atespace": "t-space"
+    },
+    "expected_span": "list_snapshots",
+    "expected_attributes": {
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "list_snapshots/default_atespace",
+    "operation": "list_snapshots",
+    "inputs": {},
+    "expected_span": "list_snapshots",
+    "expected_attributes": {},
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.list_snapshots defaults atespace to ate-env; Go omits ate.atespace when the request names none, as for list_environments (docs/plans/telemetry/decisions.md, 2026-11-12)"
+    }
+  },
+  {
+    "operation": "delete_snapshot",
+    "inputs": {
+      "id": "snap-1",
+      "atespace": "t-space"
+    },
+    "expected_span": "delete_snapshot",
+    "expected_attributes": {
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "delete_snapshot/default_atespace",
+    "operation": "delete_snapshot",
+    "inputs": {
+      "id": "snap-1"
+    },
+    "expected_span": "delete_snapshot",
+    "expected_attributes": {},
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.delete_snapshot defaults atespace to ate-env; Go omits ate.atespace when the request names none, as for list_environments (docs/plans/telemetry/decisions.md, 2026-11-12)"
+    }
+  },
+  {
+    "operation": "set_snapshot_time_to_live",
+    "inputs": {
+      "id": "snap-1",
+      "atespace": "t-space"
+    },
+    "expected_span": "set_snapshot_time_to_live",
+    "expected_attributes": {
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "set_snapshot_time_to_live/default_atespace",
+    "operation": "set_snapshot_time_to_live",
+    "inputs": {
+      "id": "snap-1"
+    },
+    "expected_span": "set_snapshot_time_to_live",
+    "expected_attributes": {},
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.set_snapshot_time_to_live defaults atespace to ate-env; Go omits ate.atespace when the request names none, as for list_environments (docs/plans/telemetry/decisions.md, 2026-11-12)"
+    }
+  },
+  {
     "operation": "delete_environment",
     "inputs": {
       "id": "traced",
@@ -379,6 +523,37 @@
       "ate.template.name": "layered",
       "ate.template.atespace": "t-space",
       "ate_env.rootfs_image": "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "operation": "mint_port_capability",
+    "inputs": {
+      "id": "traced",
+      "atespace": "t-space",
+      "port": 8000
+    },
+    "expected_span": "mint_port_capability",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "mint_port_capability/default_atespace",
+    "operation": "mint_port_capability",
+    "inputs": {
+      "id": "traced",
+      "port": 8000
+    },
+    "expected_span": "mint_port_capability",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.mint_port_capability defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for set_time_to_live"
     }
   },
   {

@@ -24,11 +24,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/synctestrapid"
-	"github.com/agent-substrate/env/internal/telemetry"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/synctestrapid"
+	"github.com/gke-labs/env-rl/internal/telemetry"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -280,8 +280,9 @@ type wf15ServerStream[Res any] struct {
 	ctx context.Context
 }
 
-func (s *wf15ServerStream[Res]) Context() context.Context { return s.ctx }
-func (s *wf15ServerStream[Res]) Send(*Res) error          { return nil }
+func (s *wf15ServerStream[Res]) Context() context.Context     { return s.ctx }
+func (s *wf15ServerStream[Res]) Send(*Res) error              { return nil }
+func (s *wf15ServerStream[Res]) SendHeader(metadata.MD) error { return nil }
 
 type wf15ClientStreamingServer[Req, Res any] struct {
 	grpc.ServerStream

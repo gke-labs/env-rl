@@ -32,11 +32,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/hostcheck"
-	"github.com/agent-substrate/env/internal/portproxy"
-	"github.com/agent-substrate/env/internal/routertls"
-	"github.com/agent-substrate/env/internal/sidecarenv"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/hostcheck"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/sidecarenv"
 	"github.com/spf13/cobra"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
@@ -265,9 +266,11 @@ type manifestConfig struct {
 	// mounts (CA-17). Empty renders none. oidcDiscovery is set when a
 	// provider reads its discovery token from oidcDiscoveryTokenFile: the
 	// manifest then mounts that token and the cluster's CA, and binds the
-	// issuer discovery ClusterRole.
+	// issuer discovery ClusterRole. oidcExternal is set when a provider does
+	// not use oidcDiscoveryTokenFile.
 	oidcConfig    []byte
 	oidcDiscovery bool
+	oidcExternal  bool
 	// portProxyHostSuffix is the domain of the port proxy's hostname form
 	// (ate-env-api's -port-proxy-host-suffix); empty leaves the form off.
 	portProxyHostSuffix string
@@ -287,6 +290,23 @@ type manifestConfig struct {
 	// only when positive. The server has no environment variable for it, and
 	// 0 is its default (wait the whole wake budget), so 0 needs no flag.
 	wakeNoCapacityGrace time.Duration
+	// derivedTemplatesPerAtespace is ate-env-api's
+	// --derived-templates-per-atespace, rendered only when positive (TG-7).
+	// The server has no environment variable for it, and 0 is its default (no
+	// limit), so 0 needs no flag.
+	derivedTemplatesPerAtespace int
+	// maxSnapshotsPerAtespace is ate-env-api's -max-snapshots-per-atespace,
+	// rendered only when positive (SN-11). Works with or without
+	// environmentMetadata; 0 is the server default (no limit).
+	maxSnapshotsPerAtespace int
+	// templateGCIdle, templateGCFailedIdle, and templateGCDryRun are
+	// ate-env-api's --template-gc-idle, --template-gc-failed-idle, and
+	// --template-gc-dry-run flags, rendered only when templateGCIdle is
+	// positive (TG-38).
+	templateGCIdle          time.Duration
+	templateGCFailedIdle    time.Duration
+	templateGCFailedIdleSet bool
+	templateGCDryRun        bool
 	// environmentMetadata turns on ate-env-api's store for the labels and
 	// the deadline of an environment: the server flag, a Role and a
 	// RoleBinding on ConfigMaps in the namespace, and the Kubernetes API
@@ -332,13 +352,17 @@ type manifestConfig struct {
 	// networkPolicy adds the NetworkPolicy of ate-env-api
 	// (docs/plans/manifest-hardening). networkPolicyIngressNamespaces
 	// narrows its API port to those namespaces. networkPolicyKubeAPIValues
-	// are the --network-policy-kube-api values, parsed into
-	// networkPolicyKubeAPI, and otlpPort is the port of otlpEndpoint, both
+	// and networkPolicyOIDCIssuerValues are the --network-policy-kube-api
+	// and --network-policy-oidc-issuer values, parsed into
+	// networkPolicyKubeAPI and networkPolicyOIDCIssuer by
+	// validateNetworkPolicyPeers, and otlpPort is the port of otlpEndpoint,
 	// set by validateNetworkPolicy.
 	networkPolicy                  bool
 	networkPolicyIngressNamespaces []string
 	networkPolicyKubeAPIValues     []string
-	networkPolicyKubeAPI           []kubeAPIPeer
+	networkPolicyKubeAPI           []ipBlockPeer
+	networkPolicyOIDCIssuerValues  []string
+	networkPolicyOIDCIssuer        []ipBlockPeer
 	otlpPort                       int32
 }
 
@@ -346,24 +370,25 @@ type manifestConfig struct {
 // resolution the fleet site's metrics need (FS-6).
 const podMonitoringInterval = "5s"
 
-// nodeSelectorFlag collects repeatable or comma-separated key=value pairs
-// while keeping empty segments so a trailing --node-selector="" or comma fails
-// validation instead of disappearing into pflag's CSV parser.
-type nodeSelectorFlag []string
+// commaStringsFlag collects repeatable or comma-separated strings while
+// keeping empty segments and newlines intact so a trailing --flag="",
+// trailing comma, or newline-separated value fails validation instead of
+// disappearing into pflag's CSV parser.
+type commaStringsFlag []string
 
-func (f *nodeSelectorFlag) String() string {
+func (f *commaStringsFlag) String() string {
 	if len(*f) == 0 {
 		return ""
 	}
 	return "[" + strings.Join(*f, ",") + "]"
 }
 
-func (f *nodeSelectorFlag) Set(val string) error {
+func (f *commaStringsFlag) Set(val string) error {
 	*f = append(*f, strings.Split(val, ",")...)
 	return nil
 }
 
-func (f *nodeSelectorFlag) Type() string { return "strings" }
+func (f *commaStringsFlag) Type() string { return "strings" }
 
 // resolveWorkerPools fills default names and validates the WorkerPool fields
 // shared by `ate-env manifest` and `ate-env manifest workerpool`.
@@ -564,6 +589,31 @@ func (c *manifestConfig) validateTelemetry() error {
 	return nil
 }
 
+// validateTemplateGC checks the template GC flags of the API deployment
+// (TG-38).
+func (c *manifestConfig) validateTemplateGC(changed func(string) bool) error {
+	c.templateGCFailedIdleSet = changed("api-template-gc-failed-idle")
+	if c.templateGCIdle == 0 {
+		if c.templateGCFailedIdleSet {
+			return errors.New("--api-template-gc-failed-idle needs --api-template-gc-idle")
+		}
+		if c.templateGCDryRun {
+			return errors.New("--api-template-gc-dry-run needs --api-template-gc-idle")
+		}
+		return nil
+	}
+	if c.templateGCIdle < apiservice.MinTemplateGCIdle {
+		return fmt.Errorf("--api-template-gc-idle %s: want 0 or at least %s", c.templateGCIdle, apiservice.MinTemplateGCIdle)
+	}
+	if !c.environmentMetadata {
+		return errors.New("--api-template-gc-idle needs --environment-metadata")
+	}
+	if c.templateGCFailedIdle < apiservice.MinTemplateGCFailedIdle {
+		return fmt.Errorf("--api-template-gc-failed-idle %s: want at least %s when --api-template-gc-idle is set", c.templateGCFailedIdle, apiservice.MinTemplateGCFailedIdle)
+	}
+	return nil
+}
+
 // templateConfig holds configuration for generating a Substrate ActorTemplate manifest.
 type templateConfig struct {
 	template string
@@ -721,7 +771,7 @@ func parseLayer(v string) (runtimeLayer, error) {
 	if l.name == apiservice.GuestVolumeName {
 		return runtimeLayer{}, fmt.Errorf("--layer %q: the name %q is reserved for the guest", v, apiservice.GuestVolumeName)
 	}
-	if _, err := apiservice.ImageDigest(l.image); err != nil {
+	if _, err := ate.ImageDigest(l.image); err != nil {
 		return runtimeLayer{}, fmt.Errorf("--layer %q: %w", l.name, err)
 	}
 	if !strings.HasPrefix(l.mountPath, "/") || l.mountPath == apiservice.GuestMountPath {
@@ -870,10 +920,10 @@ binaries default it to the ate-env-guest image published with the release
 (see docs/release.md), or build and push your own with make images`)
 	}
 	if c.rootfsImage != "" {
-		if _, err := apiservice.ImageDigest(c.rootfsImage); err != nil {
+		if _, err := ate.ImageDigest(c.rootfsImage); err != nil {
 			return fmt.Errorf("--rootfs-image: %w", err)
 		}
-		if _, err := apiservice.ImageDigest(c.guestImage); err != nil {
+		if _, err := ate.ImageDigest(c.guestImage); err != nil {
 			return fmt.Errorf("--guest-image must be digest-pinned to be mounted as an image volume: %w", err)
 		}
 	}
@@ -896,7 +946,7 @@ binaries default it to the ate-env-guest image published with the release
 
 func newManifestCommand() *cobra.Command {
 	mCfg := manifestConfig{}
-	var nodeSelector nodeSelectorFlag
+	var nodeSelector commaStringsFlag
 	var defaultEgressPolicyFile string
 	var apiAuthzPolicyFile string
 	var apiOIDCConfigFile string
@@ -964,6 +1014,15 @@ ate-env manifest workerpool`,
 			if mCfg.wakeNoCapacityGrace < 0 {
 				return fmt.Errorf("--wake-no-capacity-grace %s: want 0 or more", mCfg.wakeNoCapacityGrace)
 			}
+			if mCfg.derivedTemplatesPerAtespace < 0 {
+				return fmt.Errorf("--api-derived-templates-per-atespace %d: want 0 or more", mCfg.derivedTemplatesPerAtespace)
+			}
+			if mCfg.maxSnapshotsPerAtespace < 0 {
+				return fmt.Errorf("--max-snapshots-per-atespace %d: want 0 or more", mCfg.maxSnapshotsPerAtespace)
+			}
+			if err := mCfg.validateTemplateGC(cmd.Flags().Changed); err != nil {
+				return err
+			}
 			if _, err := hostcheck.New(mCfg.allowedHosts); err != nil {
 				return fmt.Errorf("--api-allowed-hosts: %w", err)
 			}
@@ -1003,6 +1062,9 @@ ate-env manifest workerpool`,
 					return err
 				}
 			}
+			if err := mCfg.validateNetworkPolicyPeers(cmd.Flags().Changed); err != nil {
+				return err
+			}
 			if err := writeManifests(cmd.OutOrStdout(), buildManifests(mCfg)); err != nil {
 				return err
 			}
@@ -1039,15 +1101,20 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
 	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Omit it (the default) to leave mTLS off")
-	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
+	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth. With --network-policy, cluster-issuer providers need --network-policy-kube-api and external providers need --network-policy-oidc-issuer. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
 	cmd.Flags().StringVar(&mCfg.portCapabilitySecret, "api-port-capability-secret", "", "Kubernetes Secret in --namespace whose key '"+portCapabilitySecretKey+"' holds the keys that sign and verify v2 port capabilities. The manifest mounts that key read-only as a directory without subPath, so a rotation of the Secret reaches the pod, and passes -port-capability-key-file. Create the Secret with 'ate-env manifest port-capability-secret' before the deploy: the pod does not start without it. Refuses --insecure-no-auth. Omit it (the default) to deploy without v2 port capabilities")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().IntVar(&mCfg.routerPoolSize, "router-pool-size", 0, "render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0")
 	cmd.Flags().BoolVar(&mCfg.reactiveWake, "reactive-wake", false, "render ate-env-api's -reactive-wake: skip the wake probe before most guest calls to an environment that ate-env-api has cached as awake. After a suspend outside that ate-env-api replica, the first SignalProcess, or StartProcess to an older guest (except pre-guest AssignWorker prerequisite errors, which wake and retry), returns Unavailable. Unset leaves the choice to the server: ATE_ENV_REACTIVE_WAKE when set, else false. Limits: docs/security/threat-model.md")
 	cmd.Flags().DurationVar(&mCfg.wakeNoCapacityGrace, "wake-no-capacity-grace", 0, "render ate-env-api's -wake-no-capacity-grace: fail a guest call with ResourceExhausted (trailer ate-env-start-failure: no-capacity) once the router has said for this long that no worker has room for the environment, instead of waiting the whole wake budget. Set it on a pool where a full pool is a normal state, for example one actor per worker, and keep it shorter than the wake budget. Unset or 0 renders nothing, which leaves the server's default: keep waiting")
+	cmd.Flags().IntVar(&mCfg.derivedTemplatesPerAtespace, "api-derived-templates-per-atespace", 0, "render ate-env-api's --derived-templates-per-atespace: soft limit on derived ActorTemplates (without delete_time) per atespace before CreateEnvironment, EnsureImageTemplate or WarmImage refuses to create a new one with ResourceExhausted (no ate-env-start-failure trailer). Unset or 0 renders nothing, which leaves the server's default: no limit. Limits: docs/security/threat-model.md")
+	cmd.Flags().IntVar(&mCfg.maxSnapshotsPerAtespace, "max-snapshots-per-atespace", 0, "render ate-env-api's -max-snapshots-per-atespace: soft limit on non-golden Substrate tags per atespace before CreateSnapshot or a tag-creating ForkEnvironment refuses with ResourceExhausted (ForkEnvironment with source_snapshot is not blocked). Works with or without --environment-metadata. Unset or 0 renders nothing, which leaves the server's default: no limit. Limits: docs/security/threat-model.md")
+	cmd.Flags().DurationVar(&mCfg.templateGCIdle, "api-template-gc-idle", 0, "render ate-env-api's --template-gc-idle: delete unused derived ActorTemplates whose effective last use is older than this duration (at least 1h). Needs --environment-metadata and adds no Kubernetes Role verb. The Substrate token needs global ListActorTemplates and ListTags permissions (global viewer) and DeleteActorTemplate in each swept atespace (atespace editor). Unset or 0 renders nothing, which leaves the sweep off. Limits: docs/security/threat-model.md")
+	cmd.Flags().DurationVar(&mCfg.templateGCFailedIdle, "api-template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "render ate-env-api's --template-gc-failed-idle: idle threshold for failed and stuck derived ActorTemplates (at least 20m). Needs --api-template-gc-idle. Unset leaves the server's default, 1h")
+	cmd.Flags().BoolVar(&mCfg.templateGCDryRun, "api-template-gc-dry-run", false, "render ate-env-api's --template-gc-dry-run: log and count each derived ActorTemplate the sweep would delete, clear its marks, and delete no template and no record. Needs --api-template-gc-idle")
 	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
-	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
+	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep environment and snapshot labels, deadlines, and snapshot deletion records, which Substrate has no field for, in ConfigMaps in its namespace (--environment-store=configmaps; also turns on snapshot_policy, deferred DeleteSnapshot, and automatic cleanup of ephemeral fork-* tags). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
 	cmd.Flags().StringVar(&mCfg.portProxyHostSuffix, "port-proxy-host-suffix", "", "domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)")
 	cmd.Flags().StringSliceVar(&mCfg.allowedHosts, "api-allowed-hosts", nil, "extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed")
@@ -1061,9 +1128,10 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.otlpInsecure, "otlp-insecure", false, "set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext")
 	cmd.Flags().Int32Var(&mCfg.metricsPort, "metrics-port", 0, "port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as \"metrics\" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check")
 	cmd.Flags().BoolVar(&mCfg.podMonitoring, "pod-monitoring", false, "add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every "+podMonitoringInterval+"; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice")
-	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
-	cmd.Flags().StringSliceVar(&mCfg.networkPolicyIngressNamespaces, "network-policy-ingress-namespaces", nil, "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
-	cmd.Flags().StringSliceVar(&mCfg.networkPolicyKubeAPIValues, "network-policy-kube-api", nil, "with --network-policy and --environment-metadata, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
+	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata or a cluster-issuer OIDC provider, external OIDC issuers (--network-policy-oidc-issuer) with an external provider in --api-oidc-config-file, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
+	cmd.Flags().Var((*commaStringsFlag)(&mCfg.networkPolicyIngressNamespaces), "network-policy-ingress-namespaces", "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
+	cmd.Flags().Var((*commaStringsFlag)(&mCfg.networkPolicyKubeAPIValues), "network-policy-kube-api", "with --network-policy and --environment-metadata or a cluster-issuer provider in --api-oidc-config-file, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
+	cmd.Flags().Var((*commaStringsFlag)(&mCfg.networkPolicyOIDCIssuerValues), "network-policy-oidc-issuer", "with --network-policy and an external provider in --api-oidc-config-file, required: an address of each OIDC issuer and jwks_uri endpoint as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 203.0.113.10:443 (comma-separated or repeated). Render the policy again when the endpoints change")
 
 	cmd.AddCommand(newManifestTemplateCommand())
 	cmd.AddCommand(newManifestWorkerPoolCommand())
@@ -1078,7 +1146,7 @@ ate-env manifest workerpool`,
 
 func newManifestWorkerPoolCommand() *cobra.Command {
 	cfg := manifestConfig{}
-	var nodeSelector nodeSelectorFlag
+	var nodeSelector commaStringsFlag
 
 	cmd := &cobra.Command{
 		Use:   "workerpool",
@@ -1609,9 +1677,6 @@ func (c *manifestConfig) checkAPIAuthn(clientCASet, oidcSet bool) error {
 	if clientCASet && c.apiTLS == apiTLSOff {
 		return errors.New("--api-client-ca needs --api-tls=podcert or --api-tls=secret: ate-env-api refuses -tls-client-ca-file without -tls-cert-file at start")
 	}
-	if oidcSet && c.networkPolicy {
-		return errors.New("--api-oidc-config-file cannot be set with --network-policy: the NetworkPolicy has no egress to the issuers, which ate-env-api fetches discovery documents and keys from, so every OIDC token would fail")
-	}
 	return nil
 }
 
@@ -1640,6 +1705,7 @@ func (c *manifestConfig) readOIDCConfig(filePath string) error {
 		return path.Clean(s)
 	}
 	c.oidcDiscovery = false
+	c.oidcExternal = false
 	for _, p := range cfg.ProviderFiles() {
 		tok, ca := cleanPath(p.DiscoveryTokenFile), cleanPath(p.CertificateAuthorityFile)
 		if tok == oidcDiscoveryTokenFile && ca == oidcDiscoveryCAFile {
@@ -1651,6 +1717,7 @@ func (c *manifestConfig) readOIDCConfig(filePath string) error {
 				return fmt.Errorf("--api-oidc-config-file %s: provider %q names %s; a provider that uses %s must set discoveryTokenFile %s and certificateAuthorityFile %s", filePath, p.Name, f, oidcDiscoveryDir, oidcDiscoveryTokenFile, oidcDiscoveryCAFile)
 			}
 		}
+		c.oidcExternal = true
 	}
 	c.oidcConfig = data
 	return nil
@@ -2284,6 +2351,24 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	}
 	if cfg.wakeNoCapacityGrace > 0 {
 		args = append(args, "-wake-no-capacity-grace="+cfg.wakeNoCapacityGrace.String())
+	}
+	if cfg.derivedTemplatesPerAtespace > 0 {
+		// Double dash matches TG-7; Go's flag package accepts both forms.
+		args = append(args, fmt.Sprintf("--derived-templates-per-atespace=%d", cfg.derivedTemplatesPerAtespace))
+	}
+	if cfg.maxSnapshotsPerAtespace > 0 {
+		args = append(args, fmt.Sprintf("-max-snapshots-per-atespace=%d", cfg.maxSnapshotsPerAtespace))
+	}
+	if cfg.templateGCIdle > 0 {
+		// Double dash matches TG-38 and the Flags table in template-gc.md;
+		// Go's flag package accepts both forms.
+		args = append(args, "--template-gc-idle="+cfg.templateGCIdle.String())
+		if cfg.templateGCFailedIdleSet {
+			args = append(args, "--template-gc-failed-idle="+cfg.templateGCFailedIdle.String())
+		}
+		if cfg.templateGCDryRun {
+			args = append(args, "--template-gc-dry-run")
+		}
 	}
 	ports := []corev1.ContainerPort{{ContainerPort: cfg.apiPort}}
 	var podAnnotations map[string]string

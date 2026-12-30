@@ -7,6 +7,316 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
+  `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
+  `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
+  (`SH-1` to `SH-12`, Ref #308). `ReadFile` now emits one trailing empty-chunk message carrying the
+  lowercase 64-character hex SHA-256 of all bytes read (including 0-byte files; omitted on error).
+  `WriteFile` always returns `WriteFileResponse.sha256` over the bytes streamed in that RPC,
+  validates `seek_offset < 0` and malformed `expected_sha256` before creating directories, stages
+  verified `seek_offset == 0` writes through `os.Root` into a `0600` sibling `.sha256-*` temporary
+  file with `f.Chmod` and atomic rename on match (preserving an existing regular file's permission
+  bits (`0777`), replacing `0444` files in writable directories, FIFOs, and symlinks rather than
+  following them, rejecting the sandbox root and existing directories with `INVALID_ARGUMENT`,
+  applying umask to new files, and removing the temporary file on `DATA_LOSS` mismatch, cancel, or
+  error), and checks `expected_sha256` in place without rollback when `seek_offset > 0`.
+- `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
+  `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
+  through `BackendDriver`, track `shared=False` snapshots for teardown, and merge
+  `FLEET_RUN_ID_LABEL` and `FLEET_OWNER_LABEL` when `FleetConfig.label_environments=True` (omitting
+  `FleetConfig.labels`, and omitting run labels when `shared=True` or `label_environments=False`).
+  `SandboxFleet` and `AsyncSandboxFleet` add `acquire(..., source_snapshot=...)` (plus
+  `acquire_batch(..., source_snapshot=...)`), `fork` and `fork_with_snapshot` (returning
+  `FleetForkResult`, recording the `fork` phase on `Observer`, reserving `max_running_per_pool`
+  slots atomically, and leaving `snapshot_id` caller-managed and copies without labels or TTL),
+  paginated `list_snapshots`, `delete_snapshot`, and `ensure_task_snapshot` (backed by
+  `FleetConfig.task_setup_snapshot` and `task_setup_snapshot_ttl_s`). Cold snapshot-seeded and
+  forked handles delete on `recycle`, while handles claimed from a snapshot-keyed warm pool return
+  to that pool. `teardown()` deletes run-owned snapshots with `force=False` after reaping
+  environments and warm pools, and `TeardownReport` gains `snapshot_delete_failures` (an unaliased
+  `dict`, included in `clean`). `LookaheadWarmer` and `set_pool_replicas`, `unwarm_image`,
+  `pool_size`, `acquired_count`, and `wait_pools_ready` support `SnapshotPoolKey` (`warm_image` and
+  `warm_images` reject it with `ValidationError`, and `LookaheadWarmer` async methods await
+  `AsyncSandboxFleet` on the caller's loop). Adds `reap_snapshots_by_label` and
+  `reap_snapshots_by_label_async` (requiring `snapshot_policy`), non-abstract `BackendDriver`
+  defaults, and `MockBackendDriver` snapshot and fork support.
+- `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
+  `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
+  `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without
+  `exit` when `follow=true`) after at least one forwarded message waits a jittered backoff, evicts
+  any `-reactive-wake` cache entry (`WF-12`), and reopens the guest stream through `guestSession`
+  with a wake from `request_offset + forwarded_bytes` (saturating at `MaxInt64`), stopping after 3
+  consecutive reopens that forward no non-empty output or `exit`, never reopening after `exit` or
+  on `follow=false` EOF, and ending with `Canceled` or `DeadlineExceeded` and zero further guest
+  calls when the caller context ends.
+- `ate-env`: `ate-env manifest` now supports `--api-oidc-config-file` together with
+  `--network-policy` (`CA-17`, `MH-6`, `MH-10`, `MH-17`, #377, #387). Cluster-issuer OIDC providers
+  (`discoveryTokenFile: /var/run/secrets/ate-env-oidc/token`) reuse `--network-policy-kube-api`
+  without requiring `--environment-metadata`, and external OIDC providers require explicit `ipBlock`
+  peers via `--network-policy-oidc-issuer` (`IP:port`, `CIDR:port`, `[IPv6]:port`, or
+  `[IPv6 CIDR]:port`, deduplicated across both flags; mixed configs require both flags, and unused
+  or missing peer flags fail with no output). The `CA-21` Kind e2e phase now exercises OIDC with
+  `--network-policy` and `--network-policy-kube-api` enabled.
+- `ate-env-api`, `ate-env`, `clients/go`, `clients/python`: added snapshot labels, snapshot time to
+  live, `SetSnapshotTimeToLive`, the `snapshot_policy` feature flag, and the
+  `-max-snapshots-per-atespace` soft quota (`SN-9`, `SN-10`, `SN-11`, `SN-17`, Ref #13). Under
+  `--environment-store=configmaps`, `GetServerInfo` lists `snapshot_policy`,
+  `CreateSnapshot` accepts `time_to_live` and immutable `labels` (same `EM-4` limits as
+  `CreateEnvironment`), `ListSnapshots` accepts `label_selector` (paging matching snapshot IDs from
+  the informer in ascending order with zero Kubernetes API calls), `ForkEnvironment` accepts
+  `snapshot_time_to_live` with `id` and `snapshot_id` (rejected even when zero with
+  `source_snapshot` or an empty `snapshot_id`), and `SetSnapshotTimeToLive` sets or clears a
+  snapshot's deadline (refusing golden, non-`TAG_SCOPE_ATESPACE`, and deleting or failed snapshots
+  with `FailedPrecondition`). `internal/snapstore` stores `labels` and `expire_time` in
+  `ate-snap.<atespace>.<id>` with `ate-env.dev/snapshot-deadline` (`true` or `failed`, omitted when
+  unset) using only `envstore.Verbs`. `SweepSnapshots` re-reads expired active records from the API
+  server (`EM-F`) and transitions them into borrower-safe deferred deletion, capped at half the
+  remaining sweep deadline when due-deleting records exist, and marks both
+  `ate-env.dev/snapshot-state=failed` and `ate-env.dev/snapshot-deadline=failed` after 5 counted
+  refusals. `-max-snapshots-per-atespace` (default 0, unlimited; rendered by
+  `ate-env manifest --max-snapshots-per-atespace`) works with or without the store and caps
+  non-golden tags per atespace before suspending or tagging (`ResourceExhausted`;
+  `ForkEnvironment` with `source_snapshot` is not blocked). The Go SDK adds
+  `Client.SetSnapshotTimeToLive`, the Python low-level SDK adds
+  `Client.set_snapshot_time_to_live` and the new keyword arguments on `Client` and `Env`, and the
+  CLI adds `ate-env snapshot create --ttl`/`--label`, `ate-env snapshot list --label-selector`,
+  `ate-env snapshot ttl <id> <duration>`, and `ate-env fork --snapshot-ttl`.
+- `ate-env-api`: added `internal/snapstore`, borrower-safe deferred snapshot deletion, and
+  automatic garbage collection of ephemeral `fork-*` tags under `--environment-store=configmaps`
+  (`SN-7`, `SN-8`, `SN-16`, Ref #13). Snapshot records live in `ate-snap.<atespace>.<id>`
+  ConfigMaps labeled `ate-env.dev/snapshot-atespace` and `ate-env.dev/snapshot-state` (`active`,
+  `deleting`, or `failed`), isolated from `envstore` and `TemplateStore`, using only
+  `envstore.Verbs` (no `get` or `patch`, no RBAC change) and sharing the existing
+  `--environment-store-qps` and `--environment-store-burst` client. With the store on,
+  `DeleteSnapshot(force=false)` always marks the snapshot `SNAPSHOT_STATUS_DELETING` (even with
+  zero borrowers) so replicas reject new `source_snapshot` clones with `FailedPrecondition`, and
+  `ForkEnvironment` from `id` without `snapshot_id` records its `fork-*` tag as
+  `SNAPSHOT_STATUS_DELETING` (rejecting new `source_snapshot` clones with `FailedPrecondition`)
+  once the last coalesced holder finishes and at least one caller succeeded. That write runs in a
+  bounded pool of up to 64 detached goroutines (10 s timeout each); `ForkEnvironment` waits at most
+  1 s (stopping at least 1 s before the caller's deadline) and logs a warning while keeping copies
+  if the write fails or is dropped (unrecorded `fork-*` tags stay untouched). Each replica's 30 s
+  sweep runs `SweepSnapshots` (after `DefaultSnapshotDeleteGrace`, 60 s, rotating atespaces and
+  shuffling candidates with per-atespace and prepare-phase sub-deadlines, reading `GetTag` before
+  scanning `ListActors` once per atespace, re-reading the ConfigMap for unborrowed candidates, and
+  calling `DeleteTag` with `DeleteOptions.uid` and `DeleteOptions.version` once zero actors borrow
+  the tag) and
+  `snapstore.Store.SweepOrphans` (after `envstore.OrphanGrace`, 1 min). Permanent refusals
+  (`FailedPrecondition`, golden, or non-`TAG_SCOPE_ATESPACE`) stop after 5 counted tries at least
+  15 s apart, mark `ate-env.dev/snapshot-state=failed`, log once, and increment the new
+  `ate_env_api_snapshot_delete_failed_total{atespace}` counter; a repeat
+  `DeleteSnapshot(force=false)` keeps an earlier `deleting_since` when `deleting` and resets a
+  `failed` record with a fresh `deleting_since`. `DeleteSnapshot(force=true)` deletes the tag
+  directly and removes any matching-UID ConfigMap afterward (returning `OK` if removal fails).
+- `swebench-loader`: added `-snapshot-after-setup` (and `Snapshotter` on `EnvBackend`) for the step
+  loop on `-backend substrate -access ate-env-api`. The first fresh rollout of each instance, image,
+  trajectory, and rendered `Trajectory.Setup` digest runs `Setup`, calls `CreateSnapshot` (bounded
+  by `-create-timeout`), and wakes into `Steps`. Later fresh rollouts create from that snapshot via
+  `CreateEnvironment.source_snapshot` (skipping `Setup`, preserving `atespace` and `-placement`
+  worker selectors) without holding `-width`, `-create-width`, or `-wake-width` slots while waiting.
+  Teardown deletes created and cut-off snapshots with `force=false` after every environment delete
+  finishes, unless `-keep` is set. Adds `snapshot_create` and `snapshot_delete` events,
+  `PhaseSnapshotWake` (`phase=snapshot_wake` on leader post-snapshot `wake` events),
+  `snapshot_resume` in `event.schema.json`, `snapshot_after_setup` in `LoaderLabelKeys` and
+  `run_fleet_bench.py`'s `LOADER_LABEL_KEYS`, seeded/unseeded create counts in text and Markdown
+  reports, and fault classification for snapshot events (`SL-37` to `SL-40`, Ref #13).
+- `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template recreates
+  (`AE-5`) now coordinate across replicas via a guard ConfigMap
+  (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only
+  `envstore.Verbs` (no new RBAC and no extra AE-5 guard Kubernetes calls on templates with a stable
+  ready or disabled golden snapshot without an error message). Replicas coalesce in-flight readers
+  per replica into one refcounted, renewed reader entry across `rootfs_image` creates, direct-name
+  `CreateEnvironment` (tracked names when `--template-gc-idle` is on; derived names when off), and
+  `WarmImage` on derived templates whose golden snapshot is pending or failed, share the recreate
+  write lock (90 s TTL with a 60 s best-effort client-side deadline, 30-60 s for coalesced readers,
+  for 30 s inter-replica clock-skew tolerance; reader-table overflow at 256 entries, CAS contention
+  after 16 attempts, or Kubernetes outages return `Unavailable`; reader deadline expiry returns
+  `DeadlineExceeded`), and share the 10-minute `failedRepos` backoff (capped at 64 entries per
+  template; effective 9m30s minimum under ±30 s skew, swept after 10m30s), and `Server.Sweep`
+  deletes expired guard ConfigMaps. Substrate has no server-side fencing token on `CreateActor` or
+  `DeleteActorTemplate`, `ForkEnvironment` takes no direct `AE-5` reader lease (`SN-5` protects
+  retained non-golden tags, while concurrent tag deletion still has the documented gap), and
+  mixed-version rolling upgrades lack cross-replica protection until all replicas run the guard
+  (Ref #26, #373).
+- `ate-env`: added `ate-env snapshot` (`create <id> --from <env-id>`, `get <id>`, `list`, and
+  `delete <id>`), `ate-env create <id> --from-snapshot <snapshot>`, and `ate-env fork` flags
+  `--from-snapshot`, `--snapshot-id`, and `--json` over the Go client's stateless snapshot methods
+  (`SN-18`, #13, #69). `snapshot` joins the reserved environment IDs that `ate-env create` rejects,
+  and all four `snapshot` subcommands reject an explicit empty `--atespace` before dialing.
+  `snapshot create` and `snapshot get` print snapshot fields as text or protobuf JSON (`--json`).
+  `snapshot list` supports `--include-internal`, `--page-size`, `--page-token`, and `--json`. It
+  follows `next_page_token` across every page by default (1000 tags per page, including empty
+  filtered pages), and reads one page when `--page-size` or `--page-token` is set. `snapshot delete`
+  accepts `--force` to skip the borrower check (golden tags and tags outside `TAG_SCOPE_ATESPACE`
+  stay refused). `ate-env create --from-snapshot` rejects `--template`, `--template-atespace`,
+  `--rootfs-image`, and an empty value before dialing, and `ate-env create` now checks
+  `--worker-selector` before dialing. `ate-env fork` rejects conflicting or empty `<id>`,
+  `--from-snapshot`, and `--snapshot-id` arguments, or a missing source, before dialing, keeps
+  printing one copy ID per line by default, and prints `ids` and `source_tag` with `--json`.
+- `benchmarking`, `clients/python`: add process-lifetime per-family mergeable `DDSketch` latency
+  digests (`alpha=0.01`, approximate quantiles within 1% relative error, bin count bounded per
+  latency range, zero extra Prometheus series) in `ate_env_rl.telemetry.metrics` (`DDSketch`,
+  `write_metrics_summary`, `merge_metrics_summaries`, re-exported from `ate_env_rl.telemetry`).
+  Setting `ENV_BENCH_METRICS_SUMMARY_PATH` exports `metrics-summary*.json` from `Observer.run` in
+  `ENV_BENCH_MODE=measure` and from `benchmarking/swebench/run_fleet_bench.py`. `bench report` and
+  `bench run` merge either a single `metrics-summary.json` or worker files (`metrics-summary-*.json`
+  and `metrics_summaries/*.json`), reject mixed merged+worker files, duplicate `worker_id`,
+  mismatched `run_id`, and mismatched sketch parameters, skip partial sketches, and upgrade
+  matching latency families from bucket-interpolated `source: prom` quantiles to
+  `source: client_sketch` when the summary count covers at least the `prom` count (`AC-28`, #363).
+- `clients/python`: added opt-in `FleetConfig.max_running_per_pool` (`int` or per-pool `dict[str, int]`,
+  default `None`; unsorted comma-separated `k=v` keys are canonicalized) and `running_per_pool()`
+  (capped, non-zero pools by canonical selector, or `{}` when disabled) on `SandboxFleet` and
+  `AsyncSandboxFleet` so fleets can conservatively cap in-flight acquires and checked-out handles
+  per placement pool (including not-yet-woken checked-out handles, while excluding unclaimed
+  warm-pool replicas, recycled handles, and released handles; external processes are not tracked).
+  `release()`, `recycle()`, `teardown()` (for pre-reap handed-out handles, preserving still-in-flight
+  acquire reservations), acquire/setup failures, partial batch failures, and cancellations free
+  slots cleanly, and waits that exceed `timeout_s` / `acquire_timeout_s` fail fast without calling
+  `backend.acquire`, raising a retryable `no-capacity` `SandboxStartError` chained to `TimeoutError`
+  (`FL-115` to `FL-119`, Ref #295). Also hardened sync `acquire([...])`, `acquire_batch`, and
+  `to_thread` cancellation/error rollback across both fleets.
+- `integrations/e2b`: implemented `Sandbox.get_host(port)` and `AsyncSandbox.get_host(port)`
+  (synchronous instance methods matching `e2b.Sandbox.get_host` and `e2b.AsyncSandbox.get_host`)
+  using `SUBSTRATE_ENV_E2B_HOST_SUFFIX` to format the port proxy's hostname form
+  (`<port>-<id>.<suffix>` for the default atespace and `<port>-<id>.<atespace>.<suffix>` for named
+  atespaces, matching `PP-4` to `PP-12` including port 80 refusal, ASCII-only validation before
+  lowercasing, and 63/253 byte DNS bounds). Documented the file-scoped capability signature design
+  for `download_url` and `upload_url` in `docs/plans/e2b-runtime-support/README.md`, while keeping
+  both methods refused until server-side file-scoped capabilities land (`E2B-24`, `E2B-33`, #76).
+- `ate-env-api`, `clients/go`, `clients/python`: added stateless named snapshot RPCs
+  (`CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`),
+  `CreateEnvironmentRequest.source_snapshot`, `ForkEnvironmentRequest.source_snapshot`, and
+  `ForkEnvironmentRequest.snapshot_id`, advertised as `GetServerInfo` feature `snapshots` (`SN-1` to
+  `SN-6`, `SN-12` to `SN-15`, #13, #69). Snapshot RPCs expose `TAG_SCOPE_ATESPACE` tags only,
+  register in `authzRules` with `requestAtespace`, hide Substrate golden tags and tags with any
+  scope other than `TAG_SCOPE_ATESPACE` from reads and refuse to delete them (even with
+  `force=true`), hide internal `fork-*` tags from `ListSnapshots` unless `include_internal` is
+  true, refuse `source_snapshot` when its resolved template has `delete_time` set, and check
+  borrowers synchronously on `DeleteSnapshot(force=false)` when `--environment-store=configmaps` is
+  off before calling `DeleteTag` with
+  `DeleteOptions.uid` and `DeleteOptions.version` (`force=true` skips the borrower scan).
+  `ForkEnvironment` with `source_snapshot` applies `--default-egress-policy-file` when it has rules
+  (or denies all egress otherwise), and `ForkEnvironment` with `snapshot_id` skips `AE-45`
+  coalescing. Failed-template recovery now keeps a derived template when any non-golden tag
+  references its UID (listing tags before and after `ListActors` via `ListAllTags`, falling back to
+  `ListTags(atespace)` on `PermissionDenied`). The Go client adds `ForkResult`,
+  `Client.ForkWithSnapshot`, `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and `DeleteSnapshot`
+  while keeping `Client.Fork` returning `[]*Env`. The Python client adds `SnapshotStatus`,
+  `SnapshotOrigin`, `SnapshotInfo`, `SnapshotPage`, `ForkResult`, `Client.create_snapshot`,
+  `get_snapshot`, `list_snapshots`, `delete_snapshot`, `fork_with_snapshot`, `Env.snapshot`, and
+  `Env.fork_with_snapshot`, and extends `Client.create`, `Client.fork`, and `Env.fork` while
+  keeping `Client.fork` returning `list[Env]`.
+- `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
+  (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
+  `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait
+  until stdout and stderr reach EOF before reporting exit on non-PTY processes instead of stopping
+  after `--output-exit-grace` (250 ms default). The wait is bounded by the command's effective
+  timeout, floored at `OutputExitGrace` after leader exit, and unbounded when both timeouts are
+  zero. Added `reason="timeout"` to `ate_env_guest_process_output_detached_total`, switched
+  `pruneExpired` retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored
+  `os.ErrClosed` in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once
+  the leader is reaped (`WF-26`, `WF-28`, #301).
+- `ate-env-api --template-gc-idle=D` (default `0`, off; at least `1h`, requires
+  `--environment-store=configmaps`) adds the opt-in derived-template garbage collection sweep, with
+  `--template-gc-failed-idle=F` (default `1h`, at least `20m`) for failed and stuck-baking
+  templates and `--template-gc-dry-run` (default `false`) to log and count would-be deletes without
+  deleting any template or record. `ate-env manifest` adds `--api-template-gc-idle` (requires
+  `--environment-metadata`), `--api-template-gc-failed-idle`, and `--api-template-gc-dry-run`,
+  rendering `--template-gc-*` flags with no change to the Kubernetes Role (`envstore.Verbs`). The
+  sweep runs at startup and every 5 minutes with ±10% jitter, marks candidates in batches of at most
+  25 with 30 s `gc_time` renewal, keeps templates referenced by any non-golden actor in their
+  atespace, any non-golden tag in any atespace, or a same-atespace template named
+  `<name>-<12 lowercase hex>` in a template list taken after each batch is marked, fails closed on
+  list errors, updates `gc_time` before calling `DeleteActorTemplate` with a `uid` precondition and
+  60 s timeout, resumes interrupted
+  `delete_time` deletes, and marks `gc=failed` after 5 counted `FailedPrecondition` or 60 s timeout
+  failures (deduplicated within 15 s via `delete_failure_time` on each replica's clock, so clock skew
+  between replicas can count two close failures twice). A derivation from a tracked derived base
+  checks and refreshes the base's record like any other use, so the sweep never deletes a base
+  under a successful derivation. Registers
+  `ate_env_api_template_gc_deleted_total{atespace,reason,dry_run}`,
+  `ate_env_api_template_gc_delete_failed_total{atespace}`, and
+  `ate_env_api_template_gc_sweep_failed_total{step}`. Requires global `ListActorTemplates` and
+  `ListTags` (global `viewer`) and `DeleteActorTemplate` (atespace `editor`) on the Substrate token
+  (docs/plans/ate-env-api/template-gc.md, `TG-16`, `TG-19`, `TG-21`, `TG-23` to `TG-38`, `TG-40` to
+  `TG-43`, #44).
+- `integrations/harbor`: `AteEnvEnvironment.attach()` now runs
+  `ate-env <id> attach --api <url> --atespace <atespace>` as a child process inheriting stdin,
+  stdout, and stderr, waits for it, and returns for any exit code so Harbor's `finally` still runs
+  `stop(delete=True)`. Previously it always raised `RuntimeError` naming `ate-env <id> shell`. It
+  passes `--cwd` using the same default precedence as `exec()` (task `workdir`, else Dockerfile
+  `WORKDIR`, else `workdir` kwarg), and with `tool_paths` passes `-- /bin/sh -c` with the
+  `tool_paths` prefix before the CLI's default shell script. The shell runs as the guest user
+  without switching to `default_user`. When the provider holds a token, the child gets a copy of
+  `os.environ` with `SUBSTRATE_ENV_AUTH_TOKEN` set and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` removed.
+  Without a token, the child gets an unchanged copy of `os.environ`, and no argument carries the
+  token. It ignores `SIGINT` and `SIGHUP` while the child runs, restores the previous handlers on
+  return or error, and on cancellation sends `SIGTERM` (then `SIGKILL` after 10 s or on a second
+  cancellation) and waits. It raises `RuntimeError` before `start` or after `stop`, and
+  `NotImplementedError` naming `https://github.com/gke-labs/env-rl/releases` when `ate-env` is
+  absent from `PATH`. Users need an `ate-env` CLI from a release after `v0.3.0` that includes
+  `ate-env <id> attach` (or built from source). `docs/security/threat-model.md` records the
+  child-environment token handoff under "Harbor integration" (interactive-attach plan, `AT-29` to
+  `AT-32`, `AT-42`, and Harbor plan, `HB-5`).
+- `ate-env-api --derived-templates-per-atespace=N` (default `0`, no limit) adds an opt-in soft
+  quota on derived `ActorTemplate`s without `delete_time` per atespace, and
+  `ate-env manifest --api-derived-templates-per-atespace=N` renders
+  `--derived-templates-per-atespace=N` when positive (both reject negative values). When an
+  atespace holds `N` or more counted templates, `CreateEnvironment`, `EnsureImageTemplate`, and
+  `WarmImage` refuse to create a new derived template with `ResourceExhausted` (no
+  `ate-env-start-failure` trailer), log the refusal, and increment
+  `ate_env_api_template_quota_refused_total{atespace}`. Existing templates and failed-template
+  recreates (`AE-5`) still succeed, and `CheckImagePull`'s ephemeral `pull-probe-<16 hex>`
+  templates stay outside the quota. Each replica caches the paginated `ListActorTemplates` count
+  for 10 s per atespace, coalesces concurrent cache misses per atespace, and raises the count for
+  each new derived template it creates, so concurrent creates and other replicas can pass the limit
+  within one window. The refusal message names `--template-gc-idle`, which ships in a later PR of
+  the template GC plan (docs/plans/ate-env-api/template-gc.md, `TG-1` to `TG-7`, #44).
+- `ate-env-api`: register the unlabeled Prometheus counter
+  `ate_env_api_template_last_use_write_failed_total` (stays 0 while template GC is off), alongside
+  internal template GC record storage (`envstore.TemplateStore`), epoch handling, adoption, orphan
+  record sweeping (`Server.SweepTemplateRecords`), write-on-use, create-side `gc=deleting` and
+  `gc=failed` mark handling, tracked direct-name checks, and the 10-minute record-check-to-create
+  cap behind `Server.TemplateGCIdle`, `Server.TemplateGCFailedIdle`, and `Server.TemplateStore`.
+  `cmd/ate-env-api` is unchanged; the `--template-gc-idle` CLI and manifest flags and the deleting
+  sweep land in a follow-up PR (#44, `TG-9` to `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and
+  `TG-21` partial).
+
+- `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
+  coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
+  source and egress-policy reads, and fan out copy creation in parallel instead of failing with
+  `Aborted` on Substrate's per-actor lease, preserving per-caller deadlines, per-call
+  all-or-nothing undo, shared tag refcounting, and a per-source waiter cap
+  (`Server.MaxForkWaitersPerSource` Go field, default 64, returning `ResourceExhausted` when full)
+  (#69).
+- `ate-env <id> attach [flags] [-- command...]` opens an interactive PTY session in an environment
+  over `Process.Attach`. It requires a terminal on stdin (pointing scripts to `shell -i`) and a
+  server whose `GetServerInfo` lists `pty`. Without `--`, it runs `bash` when available and falls
+  back to `sh`. After `--`, it passes the argument list directly without shell joining. It reads
+  the initial and `SIGWINCH` window sizes from stdin, copies only `TERM` (`xterm-256color` when
+  unset or empty), and accepts `--timeout` (0 leaves the guest default, 1h) and `--cwd` alongside
+  the per-environment `--api`, `--atespace`, auth, and TLS flags. It puts stdin in raw mode after
+  `StartProcess` succeeds, restores the terminal on exit, error, or signal, exits with the
+  process's exit code (reporting `timed_out` with `--timeout` on stderr), and on `SIGINT`,
+  `SIGTERM`, or `SIGHUP` restores the terminal, sends `SIGNAL_HUP` (waiting at most 5s), and exits
+  with 128 plus the signal number. On `Attach` failure it prints the process ID and error on stderr
+  and exits 1, noting on a spent resume budget that the process can keep running until its timeout.
+  `docs/security/threat-model.md` gains an "Interactive attach" section, and `golang.org/x/term`
+  and `golang.org/x/sys` become direct dependencies in `go.mod` at their existing versions
+  (interactive-attach plan, `AT-15` to `AT-28`, `AT-36`, `AT-37`, `AT-41`).
+- `clients/go`: `Process.Attach`, `AttachOptions`, and `TerminalSize` drive an interactive process
+  session until exit. `Attach` follows output from offset 0 with the same resume loop, 4-minute
+  window, and 11-attempt budget as `Run`, splits stderr for processes without a TTY (a nil `Stdout`
+  or `Stderr` discards that stream while advancing its offset), and stops without reopening on a
+  write error. It opens `WriteProcessInput` lazily, rotates it with `CloseAndRecv` after the window,
+  drops any open input stream on a resumable output failure, sends input at most once, and sends
+  `close` at `io.EOF` (retrying a close-only message on resumable failures and disconnect drops
+  within the 11-attempt budget, without resending data). It clamps `Resize` dimensions to 65535,
+  cancels any in-flight `ResizeProcess` on a resumable output failure or reconnect, and resends the
+  latest size after an output stream reopened following a resumable failure delivers its response
+  headers or first message. It opens a Go-only `attach` span with `ate_env.output_resumes` when
+  above zero (interactive-attach plan, `AT-1` to `AT-14`, `AT-35`, `AT-38` to `AT-40`).
 - `ate-env manifest --api-port-capability-secret <name>` mounts key `keys.yaml` of that Secret into
   `ate-env-api` as a directory, so a key rotation reaches the pod, and passes
   `-port-capability-key-file`. It fails with `--insecure-no-auth`, and the pod starts once the
@@ -19,6 +329,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   call. With `-port-capability-key-file`, `GetServerInfo` lists `port_capability_mint`. The Go
   `Client.MintPortCapability` and Python `Client.mint_port_capability` call it (caller-auth plan
   part 3, `CA-60` to `CA-62`, `CA-67`, `CA-68`, `CA-72`, `CA-77`, `CA-78`).
+- Python `Env.mint_port_capability(port, ttl=None)` mints a port capability for the handle's
+  environment. The Go and Python mint calls record a `mint_port_capability` span with the
+  environment id and, when set, the atespace, and no capability.
+  `proto/testdata/client-parity/mint_port_capability.json` drives both clients (caller-auth plan
+  part 3, `CA-73`).
 - `ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that Secret into
   `ate-env-api` as a directory, so an update reaches the pod, and passes `-auth-tokens-file`. It
   fails with `--insecure-no-auth` (docs/plans/caller-auth/authentication.md, CA-50).
@@ -289,8 +604,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `/var/run/secrets/ate-env-oidc/token` also gets a projected ServiceAccount token,
   `kube-root-ca.crt`, and a ClusterRoleBinding of `system:service-account-issuer-discovery`. Both
   flags need `--api-authz-policy-file` and refuse `--insecure-no-auth`. `--api-client-ca` needs
-  `--api-tls` podcert or secret, and `--api-oidc-config-file` refuses `--network-policy`
-  (docs/plans/caller-auth/authentication.md, CA-17, CA-34).
+  `--api-tls` podcert or secret, and `--api-oidc-config-file` with `--network-policy` requires
+  `--network-policy-kube-api` for cluster issuers and `--network-policy-oidc-issuer` for external
+  issuers (docs/plans/caller-auth/authentication.md, CA-17, CA-34, #387).
 - `clients/python`: opt-in `FleetConfig.label_environments` and `owner`, `SandboxFleet` and
   `AsyncSandboxFleet` `run_id` and `owner` properties, `reap_by_label`, `reap_orphans`, and
   `verify_by_label` (sync and async) with `ReapReport`, and `timeout` on `Client.server_info`,
@@ -414,10 +730,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `--network-policy-ingress-namespaces` from the non-worker pods of those namespaces;
   `--metrics-port` from any source; egress to `ate-api-server` on 443, the router's `https` and
   `connect-tls` ports, DNS on port 53, the Kubernetes API addresses of `--network-policy-kube-api`
-  (required with `--environment-metadata`), and the `--otlp-endpoint` port with `--enable-tracing`.
-  It fails with `--api-router-tls=false` and with an `--otlp-endpoint` that names no port or that
-  the trace exporter would ignore. Off by default, and effective only where the network plugin
-  enforces NetworkPolicy (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
+  (required with `--environment-metadata` or a cluster-issuer OIDC provider), external OIDC issuer
+  addresses of `--network-policy-oidc-issuer` (required with an external OIDC provider, #387), and
+  the `--otlp-endpoint` port with `--enable-tracing`. It fails with `--api-router-tls=false` and
+  with an `--otlp-endpoint` that names no port or that the trace exporter would ignore. Off by
+  default, and effective only where the network plugin enforces NetworkPolicy
+  (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
 - Python fleet: `LookaheadWarmer(fleet, egress_policy=P)` sizes only the image pools of `P` and
   counts only the acquires of those pools. With `egress_policy=None` or omitted it sizes and counts
   the pools of `FleetConfig.egress_policy` when the fleet has one, or of tasks without a policy
@@ -626,6 +944,117 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
+  repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
+  plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.
+  Importers update their import paths and drop the
+  `replace github.com/agent-substrate/env => github.com/gke-labs/env-rl` line:
+  `git grep -l 'github.com/agent-substrate/env' -- '*.go' | xargs sed -i 's#github.com/agent-substrate/env#github.com/gke-labs/env-rl#g'`,
+  then `go mod edit -dropreplace github.com/agent-substrate/env && go mod tidy`. A `.ko.yaml`
+  `baseImageOverrides` key for `ate-env-guest` takes the new path too. Move every importer in one
+  binary at once. If one binary links both paths (for example, a dependency still imports
+  `github.com/agent-substrate/env`), both copies register `ateenv/v1alpha/env.proto` and
+  `guest.proto`, and Go protobuf panics at startup with `proto: file ... is already registered`.
+  `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` avoids the panic for the time of the move. The wire
+  protocol does not change (the proto package stays `ateenv.v1alpha`). Clients and servers of the
+  two paths work together, and the Python SDK, the images and the manifests do not change.
+- `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
+  extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
+  logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)
+  and parameterized `examples/Qwen-common/job-fully-async.yaml.tmpl` and
+  `examples/Qwen-common/task_config.yaml.tmpl`, removing the duplicated manifests and task configs
+  while preserving each recipe's distinct defaults, profiles, `JOB_SUFFIX` isolation, validated pins,
+  and self-contained README (Fixes #15).
+- `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
+  `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
+  matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
+  `ate-env manifest --api-tls=off` must pass an explicit plaintext `endpoint` (for example
+  `ate-env-api.ate-env.svc:7777`) and leave `SUBSTRATE_ENV_TLS_*` unset (`UA-19`, Ref #376).
+- `clients/python`: `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`) now
+  stops retrying `CreateEnvironment` on any unmarked `RpcError` with code `RESOURCE_EXHAUSTED`
+  (including `--derived-templates-per-atespace` quota refusals) and raises `SandboxStartError` with
+  `retryable=False`, keeping the server message and `__cause__` and recording one `wire_claim` error
+  sample on `acquire`. Previously `acquire` made 4 attempts and raised a retryable
+  `SandboxStartError`, and `warm_pool` logged and skipped each replica. `warm_pool` now stops
+  starting queued creates in that call, prefers a non-retryable `SandboxStartError` over any
+  concurrent retryable one in the same call, owns and pools any already-created sibling actors once
+  `suspend()` succeeds (in the background for `wait=False`, or deletes them on a failed
+  `suspend()`, teardown, or drain), and raises `SandboxStartError` with `retryable=False`. Under
+  `naive`, `sliding` (default), and `pipelined`, a `warm_pool` refusal tears down and raises out of
+  `SandboxFleet.run()` before `acquire` (discarding earlier windows' results) without counting in
+  `fault_classification`. On a `gc=failed` `FailedPreconditionError` (`TG-45`, matching DNS-1123
+  `<name>` and `<atespace>` and positive ASCII `<N>`), `acquire` and `warm_pool` now keep the server
+  message (naming the template and `ate-env-tmpl.<atespace>.<name>` record) instead of prefixing
+  `"ActorTemplate '...' invalid or does not exist"`, raise `SandboxStartError` with
+  `retryable=False`, and stop queued warm creates in that call (checked before the store/feature
+  check so template or atespace names containing `labels` stay non-retryable). Both classify as
+  `(tier1_before_episode, other)` under `AC-26`. Start failures carrying `ate-env-start-failure`,
+  store/feature refusals, and missing-template and `TG-44` direct-name-gone errors stay unchanged.
+  `acquire` retries `UNAVAILABLE` across up to 4 attempts (up to four 30 s server waits, about 2
+  minutes, within `timeout_s`, default 180 s) whatever its message (an `UNAVAILABLE` whose message
+  contains `already exists` no longer counts as a created actor) and records 4 failures as
+  `(tier1_before_episode, transport_error)` against `infra_fault_rate`, while `warm_pool` logs and
+  skips after one attempt per replica. `clients/python/README.md` and `docs/deployment.md` document
+  this behavior (docs/plans/ate-env-api/template-gc.md PR 7, `FL-111` to `FL-114`, #44).
+- `ate_env_openhands.AteEnvWorkspace` mints the port capability of the event WebSocket with
+  `MintPortCapability` when `GetServerInfo` lists `port_capability_mint`, for each bearer token
+  source (static, named or OIDC token) and for `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer
+  source, at construction, in `renew_ws_capability()` and in `resume()`. Thus OIDC and mTLS callers
+  can open a `RemoteConversation`. `ws_capability_ttl` is then rounded up to whole seconds, and a
+  value of 59 seconds or less raises the server's `InvalidArgumentError`. A mint error is raised without a
+  fallback. On a server without the feature the workspace computes a `v1` capability from the
+  bearer token as before (caller-auth plan part 3, `CA-74`).
+- `ate-env-api`: `StreamProcessOutput` sends its response headers once the wake and the guest stream
+  open succeed, before the first output message. The 4-minute window of Go `Run` and `Process.Wait`
+  and Python `shell()` and `wait()` then covers a command that prints nothing, so under the router's
+  default five-minute route timeout such a command no longer fails after 11 route timeouts. A call
+  that fails before the guest stream opens sends no headers (RS-37).
+- `ate-env-api` (breaking: upgrading from v0.3.0 or v0.2.1): on a `-listen` address that is not
+  loopback, the server exits before it listens without `-tls-cert-file` unless `-insecure-plaintext`
+  is set, and without an authenticator (`-auth-token-file`, `-auth-tokens-file`,
+  `-tls-client-ca-file` or `-oidc-config-file`) unless `-insecure-no-auth` is set. The errors name
+  the flags. They replace the start warnings of v0.3.0. A loopback address needs neither flag. A
+  Deployment from the v0.3.0 `ate-env manifest` already passes the flags it needs. A hand-written
+  deployment that v0.3.0 started with a warning now exits: add `-tls-cert-file` and `-tls-key-file`
+  or `-insecure-plaintext`, and an authenticator or `-insecure-no-auth`. A Deployment from the
+  v0.2.1 `ate-env manifest` has no TLS flag, and the v0.2.1 binary does not know the two flags.
+  Thus, in the same edit that changes only its image, add `-insecure-plaintext` to the `ate-env-api`
+  container's `args`, and also `-insecure-no-auth` if it was deployed with `--insecure-no-auth`.
+  `bench`'s rendered SUT manifest passes both unless `sut.extra_args` sets TLS, an authenticator or
+  the opt-in flag, so a benchmark of an `api_image` older than v0.3.0, which does not know them,
+  exits at start. A fresh `ate-env manifest` renders the flags it needs
+  (docs/plans/caller-auth/authentication.md, `CA-3`, `CA-4`, #44).
+- `ate-env-guest` reports the exit of a process when the process itself has ended, and no longer
+  waits for a child that still holds its stdout or stderr (`server &` with no redirection). Before,
+  `StreamProcessOutput` and `shell` returned only when that child ended or the timeout killed it,
+  and the process kept its concurrency slot until then. Now the guest waits for the output for at
+  most 250 ms after the exit, which covers a short-lived child such as the reader of
+  `exec > >(tee log) 2>&1`. It drops what a child writes to that stdout or stderr later: redirect
+  the output of a background service to a file. Once the exit is reported, the timeout of the
+  command is stopped and `SignalProcess` returns `FailedPrecondition`, so neither kills such a
+  child: run a command that kills it. A PTY process is unchanged. Output that a child carries for
+  longer than the 250 ms is thus missing from a result with exit code 0: the reader of
+  `exec > >(slow-filter)`, or the child of a command that forks and exits (`setsid` as the command).
+  The guest makes that visible. For each stdout or stderr that is still open when it reports the
+  exit, it logs the process ID, the stream and the reason, and with `--enable-metrics` it counts the
+  stream in the new `ate_env_guest_process_output_detached_total{reason}` (`grace`, or `drain_limit`
+  when the last read stopped at 1 MiB). A stream that a background service holds and never writes to
+  counts too. The new `ate-env-guest` flag `--output-exit-grace` sets the 250 ms on a deployed guest
+  (`guest.Config.ProcessOutputExitGrace`, which sets `TrackerConfig.OutputExitGrace` in
+  `guest/process`); a process keeps its concurrency slot during the wait. Environments get this with
+  a guest image from this release; a golden snapshot keeps the guest it was baked with (`WF-22` to
+  `WF-24`, `WF-26`, `WF-27`, #43).
+- `swebench-loader convert-trace -safe-replay-writes` (also on `run -convert-trace`) keeps a command
+  that only creates archives under `/tmp/` with supported `tar` short options (`-c`, one `-f`, `-C`,
+  and `z`, `j`, `J`, `a`, `Z`, `v`, `h`, `p`, `P`, `S`), such as
+  `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests` or `tar -czf/tmp/r2e_tests.tar.gz /r2e_tests`. Clauses
+  with other options, empty option bundles, duplicate `-f`, pipes, redirections (`<`, `>`), `&`,
+  backslashes, parentheses, braces, `#`, or substitutions are classified as before and are not
+  tracked as archive producers. It removed create-only commands before and kept the `read_file` of
+  the archive, which a fresh sandbox cannot serve. When it removes a hide command that created an
+  archive with a matching `tar` clause, it now removes a later `read_file` of that archive too,
+  until a kept `write_file` or matching `tar` clause writes the archive again. The stderr line and
+  `convert-stats.json` report the count as `removed_dependent_reads` (#315, #337).
 - `ate-env-api` (breaking: upgrading from v0.3.0 or v0.2.1): on a `-listen` address that is not
   loopback, the server exits before it listens without `-tls-cert-file` unless `-insecure-plaintext`
   is set, and without an authenticator (`-auth-token-file`, `-auth-tokens-file`,
@@ -768,10 +1197,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   TLS proxy in front (and `ate-env manifest` prints a stderr note when combined with
   `--api-tls=podcert`). In-cluster Jobs and defaults that dial `ate-env-api.<namespace>.svc:7777` or
   `.svc.cluster.local:7777` in plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
-  `examples/Qwen3.5-*/job-fully-async.yaml`, `examples/verl_swebench` with default
-  `ate-env-api.ate-env.svc.cluster.local:7777`, and `integrations/uni-agent` with default
-  `ate-env-api.ate-env.svc:7777`) need `--api-tls=off` or an explicit `https://` endpoint with the
-  trust bundle until they move to `https://`. The in-cluster Jobs of
+  `examples/Qwen-common/job-fully-async.yaml.tmpl`, and `examples/verl_swebench` with default
+  `ate-env-api.ate-env.svc.cluster.local:7777`) need `--api-tls=off` or an explicit `https://`
+  endpoint with the trust bundle until they move to `https://`. `integrations/uni-agent` defaults to
+  `https://` (see the entry above), and the in-cluster Jobs of
   `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` dial `https://` by default
   (see their entry below). The Kind e2e job and `hack/ci/test_smoke.py` run over TLS
   (docs/plans/caller-auth, CA-22, CA-43, CA-19).
@@ -1103,7 +1532,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   labels or more: `com` is refused. Use a domain that serves nothing else: the ports of all
   environments are one site for a browser's cookies, and `ate-env-api` does not start when the
   domain covers `localhost`, a name of its Service or a name in `--allowed-hosts`, or when the port
-  proxy is off (`--atenet-connect` empty). `ate_env_e2b.Sandbox.get_host` does not use the form yet.
+  proxy is off (`--atenet-connect` empty).
 - Python client: `teardown(verify=True)` on both fleets returns a `TeardownReport`: the environments
   that the reap targeted (the ones the fleet created, warm-pool ones included) and that still exist,
   with counts per status. It reads them with `ListEnvironments`, or with `GetEnvironment` per id on
@@ -1675,12 +2104,51 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
-- swebench-loader `-park-each` with a working-set flag (`-schedule`, `-tasks-per-step`,
+- `swebench-loader` `-park-each` with a working-set flag (`-schedule`, `-tasks-per-step`,
   `-group-size`, `-step-pause` or `-prefetch`): each sandbox is released when its replay ends, so at
   most `-width` are awake at once. The run ignored `-park-each` and kept each finished sandbox awake
   until the step barrier: `-width 1` with a three-task step had three awake. The last step deletes
   each sandbox instead of parking it (unless `-keep`), and the run records no `park` event, as in
   the step loop (#339, issue #314).
+- `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
+  fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
+  callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first
+  `exec` / `exec_async`, so the server-side boot/wake wait is captured in
+  `ate_env_client_ttfi_seconds` (and trace-derived `ttfi`) instead of inflating the first
+  command's `exec` latency. Probe time is subtracted from the command's timeout budget, and probe
+  failures or timeouts are reported through the standard `exec` error telemetry path; production
+  (`off`) mode is unchanged (#18).
+- `ate-env-api`: `CreateEnvironment` (with `rootfs_image`), `EnsureImageTemplate`, and `WarmImage`
+  (checked once at entry before its probe rounds) no longer use a derived template found with
+  `delete_time` set in Substrate. They release the per-template lock and wait up to 30 s (within the
+  request deadline) for the template to disappear or be replaced, then create or reuse a live
+  template. If no poll observes it gone or replaced before the 30 s deadline (no new poll is
+  scheduled once 200 ms or less remains, and no read starts at or after the deadline), the call
+  returns `Unavailable` naming the template and creates no actor. Recreating a failed derived
+  template now keeps the old template for cold boots only when `delete_time` is unset. Once
+  `delete_time` is observed on a failed template, recreate bounds its write-lock wait, delete
+  retries, and reads before `NotFound` by the remaining 30 s budget and retries transient delete
+  errors and `Aborted` within it, and a later call resumes a stuck delete after the 10-minute
+  backoff when no environment uses it. For a non-failed template or a persistently refused delete,
+  run `kubectl-ate delete actor-template` to finish it. With both `--template-gc-idle=0` and
+  `--environment-store` off, a `CreateEnvironment` that names a template directly without
+  `rootfs_image` still reads no template (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`,
+  `AE-5`, issue #44).
+- `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
+  the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
+  reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
+  container without an init. The guest now reads the members from `/proc` (and `/proc/<pid>/task`
+  when a thread-group leader is dead, so a process with a live worker thread still counts as alive),
+  skips processes outside the target group whose `/proc/<pid>/stat` it cannot read because of
+  permissions (for example another user's process under `hidepid=1`), and counts a group of zombies
+  as exited. Unreadable members of the target group still fail alive. Each restart of a sidecar and
+  the shutdown took 5 s more there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320,
+  #336).
+- `guest/filesystem`: confined file reads and writes reject symlinks that resolve outside the
+  configured workspace root with `PermissionDenied`. `os.Root` also rejects absolute symlinks even
+  when they point inside the root, and relative symlinks that leave and re-enter it. Processes
+  without `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`, including root in default Substrate actors,
+  need read permission on traversed directories.
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no
@@ -1780,8 +2248,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   once, a derived template whose golden snapshot failed when the request names the same digest from
   another repository (compared without tag or digest). The derived name keeps only the digest, so a
   create that named a reachable registry used to wait out the 10-minute backoff on a template that
-  failed on an unreachable one. Within one replica, each failing repository triggers an immediate
-  rebake at most once per 10-minute backoff, and a template that environments use is still kept.
+  failed on an unreachable one. Each failing repository triggers an immediate rebake at most once
+  per 10-minute backoff (shared across replicas when `--environment-store=configmaps` is enabled, or
+  per replica otherwise), and a template that environments use is still kept.
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`, `reap_orphans`, and
   `verify_by_label` helpers (sync and async) now unwrap `ate_env_rl.config.SecretStr` bearer tokens
   (such as `FleetConfig.auth_token`) instead of sending `Bearer **********`, and

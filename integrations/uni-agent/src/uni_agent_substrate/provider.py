@@ -26,7 +26,7 @@ that persists ``cd`` and exported variables across commands without tmux, which
 uni-agent would otherwise try to install inside an environment that has no egress.
 
 Config (``sandbox_kwargs`` in the task config, all optional):
-  endpoint         ate-env-api address (default ``ate-env-api.ate-env.svc:7777``)
+  endpoint         ate-env-api address (default ``https://ate-env-api.ate-env.svc:7777``)
   atespace         atespace of the environments (default ``ate-env``)
   template         base ActorTemplate name (default: the server default template)
   image_digests    JSON file mapping tag refs to digest-pinned refs (default
@@ -82,7 +82,7 @@ from uni_agent.sandbox.registry import register_sandbox
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
+DEFAULT_ENDPOINT = "https://ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 _ALIVE = {
@@ -175,7 +175,7 @@ _MISSING_FILE_NOT_FOUND_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found\Z')
 # Guest ReadFile and WriteFile filesystem INTERNAL formats from guest/filesystem/service.go.
 _GUEST_FS_INTERNAL_RE = re.compile(
     r'^failed to (?:open file|read file|create parent directories for|'
-    r'create file|seek in file|write to file|close file) '
+    r'create file|seek in file|write to file|close file|stat file|chmod file|rename file) '
     r'"(?:[^"\\]|\\.)*": '
 )
 # Guest Tracker.Start command-start failure formats from guest/process/tracker.go and service.go.
@@ -187,7 +187,9 @@ _GUEST_FS_PERMISSION_DENIED_RE = re.compile(
     r'"(?:[^"\\]|\\.)*"\Z|permission denied (?:reading|opening) "(?:[^"\\]|\\.)*")'
 )
 _GUEST_FS_INVALID_ARG_RE = re.compile(
-    r"^(?:file path cannot be empty|seek_offset cannot be negative|no file data received)\Z"
+    r"^(?:file path cannot be empty|seek_offset cannot be negative|no file data received|"
+    r"expected_sha256 must be 64 lowercase hexadecimal characters|"
+    r"cannot overwrite sandbox root directory|target path is a directory)\Z"
 )
 _CREATE_RETRYABLE_CODE_NAMES = frozenset(
     {"NOT_FOUND", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED"}

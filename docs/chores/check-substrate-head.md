@@ -83,7 +83,9 @@ Automated E2E coverage breakdown:
 - [`clients/go/e2e_test.go`](../../clients/go/e2e_test.go) (`TestE2EFullStack`): exercises the Go `Client` across the same five full-stack client cases (missing environment lookup, lifecycle with file/process/signal/suspend/delete, rootfs image validation, derived template reuse, port-proxy HTTP/WebSocket capability routing, and wake-on-request), and `TestEG17E2EEgressPolicyDNS`, `TestEG18E2ESetEgressPolicyLive`, `TestEG29E2EDefaultEgressPolicyDNS` and `TestEG47E2EWaitThenCheckDNS` (DNS under an egress policy, after a change of it, under the server's default, and after a change with `WaitForEnforcement`).
 - [`integrations/nemo-gym/tests/test_e2e.py`](../../integrations/nemo-gym/tests/test_e2e.py): exercises NeMo Gym provider live end-to-end lifecycle.
 - [`cmd/benchmarking/swebench-loader`](../../cmd/benchmarking/swebench-loader): runs live smoke evaluation and report generation against an in-sandbox command task.
-- [`integrations/harbor/tests/test_e2e.py`](../../integrations/harbor/tests/test_e2e.py): runs Harbor provider oracle trial live test against ate-env-api.
+- [`integrations/harbor/tests/test_e2e.py`](../../integrations/harbor/tests/test_e2e.py): runs
+  Harbor provider oracle trial live tests against ate-env-api (the echo task and the `HB-47`
+  allowlist-to-no-network task).
 
 Areas not covered by standard CI that should be manually verified:
 - Multi-node and `AsyncSandboxFleet` scale runs: `SandboxFleet` warm-pool lifecycle runs in `e2e-kind`, but high-concurrency multi-node stress tests and `AsyncSandboxFleet` require manual cluster verification.

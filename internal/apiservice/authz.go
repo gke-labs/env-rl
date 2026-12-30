@@ -30,9 +30,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/portproxy"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -536,6 +536,11 @@ var authzRules = map[string]authzRule{
 	ateenvv1alpha.EnvironmentService_DeleteEnvironment_FullMethodName:          requestAtespace[*ateenvv1alpha.DeleteEnvironmentRequest](),
 	ateenvv1alpha.EnvironmentService_SetEnvironmentTimeToLive_FullMethodName:   requestAtespace[*ateenvv1alpha.SetEnvironmentTimeToLiveRequest](),
 	ateenvv1alpha.EnvironmentService_ForkEnvironment_FullMethodName:            requestAtespace[*ateenvv1alpha.ForkEnvironmentRequest](),
+	ateenvv1alpha.EnvironmentService_CreateSnapshot_FullMethodName:             requestAtespace[*ateenvv1alpha.CreateSnapshotRequest](),
+	ateenvv1alpha.EnvironmentService_GetSnapshot_FullMethodName:                requestAtespace[*ateenvv1alpha.GetSnapshotRequest](),
+	ateenvv1alpha.EnvironmentService_ListSnapshots_FullMethodName:              requestAtespace[*ateenvv1alpha.ListSnapshotsRequest](),
+	ateenvv1alpha.EnvironmentService_DeleteSnapshot_FullMethodName:             requestAtespace[*ateenvv1alpha.DeleteSnapshotRequest](),
+	ateenvv1alpha.EnvironmentService_SetSnapshotTimeToLive_FullMethodName:      requestAtespace[*ateenvv1alpha.SetSnapshotTimeToLiveRequest](),
 	ateenvv1alpha.EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName: requestAtespace[*ateenvv1alpha.SetEnvironmentEgressPolicyRequest](),
 	ateenvv1alpha.EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName: requestAtespace[*ateenvv1alpha.GetEnvironmentEgressPolicyRequest](),
 	ateenvv1alpha.EnvironmentService_CheckEnvironmentEgress_FullMethodName:     requestAtespace[*ateenvv1alpha.CheckEnvironmentEgressRequest](),

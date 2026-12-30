@@ -1,9 +1,10 @@
 # Plan: manifest hardening
 
-Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. The criteria are rows `MH-1` to
-`MH-16` of [acceptance-criteria.md](./acceptance-criteria.md). Decisions `D1` to `D9` are proposals
-until the review. The review settled `D2`, `D6`, `D7` and the metrics ingress (resolved questions).
-Issue: #44 (threat model gap 7).
+Status: implemented. Written against `main` at `27f4031` and Substrate `v1.0.0`. The criteria are
+rows `MH-1` to `MH-17` of [acceptance-criteria.md](./acceptance-criteria.md); all rows are met
+(#130, #154, #166, #370, #387). Decisions `D1` to `D9` were written as proposals; the review settled
+`D2`, `D6`, `D7` and the metrics ingress (resolved questions). Issues: #44 (threat model gap 7),
+#377.
 
 ## Goal
 

@@ -35,6 +35,8 @@ Quickstart:
 # Layer 1: Core Client & Env
 # Layer 2: High-Level Fleet Management & Abstractions
 # Layer 3: Benchmark & RL Task Adapters
+from . import config as _config_mod
+from . import types as _types_mod
 from .adapters import BenchmarkAdapter, EvalResult, SweBenchAdapter
 from .async_fleet import AsyncSandboxFleet
 from .client import (
@@ -90,6 +92,8 @@ from .reap import (
     reap_by_label_async,
     reap_orphans,
     reap_orphans_async,
+    reap_snapshots_by_label,
+    reap_snapshots_by_label_async,
     verify_by_label,
     verify_by_label_async,
 )
@@ -123,7 +127,9 @@ from .types import (
     EnvironmentSpec,
     EnvironmentStatus,
     ExecResult,
+    FleetForkResult,
     FleetPlan,
+    ForkResult,
     GoldenSnapshotState,
     GuestProbe,
     HttpRule,
@@ -149,6 +155,11 @@ from .types import (
     ServerInfo,
     ShellResult,
     Signal,
+    SnapshotInfo,
+    SnapshotOrigin,
+    SnapshotPage,
+    SnapshotPoolKey,
+    SnapshotStatus,
     SuspendMode,
     Task,
     TeardownReport,
@@ -157,6 +168,12 @@ from .types import (
     WarmImageCoverage,
     WarmProbe,
 )
+
+# Bind SandboxHandle after handle loads so typing.get_type_hints resolves
+# FleetConfig and FleetForkResult without localns (FL-82, FL-110).
+_config_mod.SandboxHandle = SandboxHandle  # type: ignore[attr-defined]
+_types_mod.SandboxHandle = SandboxHandle  # type: ignore[attr-defined]
+del _config_mod, _types_mod
 
 __all__ = [
     # Low-level API
@@ -184,6 +201,8 @@ __all__ = [
     "reap_by_label_async",
     "reap_orphans",
     "reap_orphans_async",
+    "reap_snapshots_by_label",
+    "reap_snapshots_by_label_async",
     "verify_by_label",
     "verify_by_label_async",
     # Task sources
@@ -235,6 +254,13 @@ __all__ = [
     "EnvironmentInfo",
     "EnvironmentPage",
     "EnvironmentStatus",
+    "FleetForkResult",
+    "ForkResult",
+    "SnapshotInfo",
+    "SnapshotOrigin",
+    "SnapshotPage",
+    "SnapshotPoolKey",
+    "SnapshotStatus",
     "GuestProbe",
     "ProbeResult",
     "PullCheckStatus",

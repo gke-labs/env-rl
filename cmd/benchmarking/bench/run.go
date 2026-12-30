@@ -31,12 +31,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/job"
-	"github.com/agent-substrate/env/internal/benchmarking/measure"
-	"github.com/agent-substrate/env/internal/benchmarking/overlay"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/sut"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/job"
+	"github.com/gke-labs/env-rl/internal/benchmarking/measure"
+	"github.com/gke-labs/env-rl/internal/benchmarking/overlay"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/sut"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
@@ -318,10 +318,19 @@ func executeScenarioRunWithSampler(
 		return nil, err
 	}
 	measPath := filepath.Join(outDir, "measurements.json")
+	var existingMeasRunID string
 	if raw, rerr := os.ReadFile(measPath); rerr == nil {
 		existing, derr := schema.DecodeJSONStrict[schema.Measurements](bytes.NewReader(raw))
 		if derr != nil {
 			return nil, fmt.Errorf("existing %s does not decode as measurements (move it aside to start over): %w", measPath, derr)
+		}
+		existingMeasRunID = existing.RunID
+		if existingMeasRunID != "" && runID != "" && existingMeasRunID != runID {
+			if preSummary, perr := swebench.LoadClientMetricsSummaries(outDir); perr != nil {
+				return nil, fmt.Errorf("loading client metrics summary: %w", perr)
+			} else if preSummary != nil {
+				return nil, fmt.Errorf("existing %s has run_id %q, which does not match run_id %q", measPath, existingMeasRunID, runID)
+			}
 		}
 		if existing.RunID == "" {
 			existing.RunID = runID
@@ -330,8 +339,15 @@ func executeScenarioRunWithSampler(
 			meas = &existing
 		}
 	}
-	if err := measure.WriteMeasurements(measPath, meas); err != nil {
-		return nil, err
+	// When an existing measurements.json carries a different run_id, defer
+	// writing measurements.json until after the job finishes and we confirm no
+	// client metrics summary was produced, so a post-job mismatch leaves the
+	// original file untouched on disk.
+	deferMeasWrite := existingMeasRunID != "" && runID != "" && existingMeasRunID != runID
+	if !deferMeasWrite {
+		if err := measure.WriteMeasurements(measPath, meas); err != nil {
+			return nil, err
+		}
 	}
 
 	// 3. Run ScenarioRunner across all jobs (writing schedule.json and events.jsonl),
@@ -365,8 +381,10 @@ func executeScenarioRunWithSampler(
 	snapFiles, _ := filepath.Glob(filepath.Join(outDir, measure.SnapshotsDirName, "*.json"))
 	if rollUpSnapshotsIntoMeasurements(outDir, meas) || len(snapFiles) > 0 {
 		meas.PromMetrics = buildPromSeriesFromSnapshotsOrSummary(outDir, meas)
-		if err := measure.WriteMeasurements(measPath, meas); err != nil {
-			return nil, err
+		if !deferMeasWrite {
+			if err := measure.WriteMeasurements(measPath, meas); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// The runner wrote the execution schedule. Replace it with the base
@@ -465,6 +483,36 @@ func executeScenarioRunWithSampler(
 		return nil, err
 	}
 	rep.AttachClusterTelemetry(&sysDesc, meas)
+	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(outDir); cerr != nil {
+		return nil, fmt.Errorf("loading client metrics summary: %w", cerr)
+	} else if clientSummary != nil {
+		if existingMeasRunID != "" && runID != "" && existingMeasRunID != runID {
+			return nil, fmt.Errorf("applying client metrics summary: existing %s has run_id %q, which does not match run_id %q", measPath, existingMeasRunID, runID)
+		}
+		if runID != "" {
+			if rep.RunID != "" && rep.RunID != runID {
+				return nil, fmt.Errorf("applying client metrics summary: report run_id %q does not match run_id %q", rep.RunID, runID)
+			}
+			if clientSummary.RunID != "" && clientSummary.RunID != runID {
+				return nil, fmt.Errorf("applying client metrics summary: client summary run_id %q does not match run_id %q", clientSummary.RunID, runID)
+			}
+		}
+		if meas != nil && meas.RunID != "" {
+			if rep.RunID != "" && rep.RunID != meas.RunID {
+				return nil, fmt.Errorf("applying client metrics summary: report run_id %q does not match measurements run_id %q", rep.RunID, meas.RunID)
+			}
+			if clientSummary.RunID != "" && clientSummary.RunID != meas.RunID {
+				return nil, fmt.Errorf("applying client metrics summary: client summary run_id %q does not match measurements run_id %q", clientSummary.RunID, meas.RunID)
+			}
+		}
+		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
+			return nil, fmt.Errorf("applying client metrics summary: %w", aerr)
+		}
+	} else if deferMeasWrite {
+		if err := measure.WriteMeasurements(measPath, meas); err != nil {
+			return nil, err
+		}
+	}
 	swebench.Validate(rep, swebench.ValidateOptions{
 		Footing:        runFooting,
 		Schedule:       sched,
