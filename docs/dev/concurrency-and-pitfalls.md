@@ -264,36 +264,36 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `internal/apiservice/snapshotpolicy.go`, `internal/apiservice/snapshotsweep.go`,
   `internal/apiservice/fork.go`)**: Under `--environment-store=configmaps`,
   `DeleteSnapshot(force=false)` writes a `deleting` tombstone in `ate-snap.<atespace>.<id>` (labeled
-  `ate-env.dev/snapshot-atespace`, never `ate-env.dev/atespace` or `ate-env.dev/template-atespace`)
-  without calling `ListActors` or `DeleteTag` synchronously. Coalesced `ForkEnvironment` callers
-  (`forkPrep`, `AE-45`) write the ephemeral `fork-*` record only when the last `copyHolders`
-  reference drops to zero (in `release` or `waitForForkPrep`'s cancel branch) and at least one
-  caller succeeded, in a bounded pool of up to 64 detached goroutines (`forkRecordPool`, each capped
-  at `storeWriteTimeout`, drained for up to 2 s in `Server.Close`). `ForkEnvironment` waits at most
-  1 s (stopping at least 1 s before the caller's deadline, or at once on cancellation) before
-  returning the copies while the write continues. Writing earlier would let the sweeper delete a
-  shared tag under a slow sibling after an early caller deletes its copy. `SweepSnapshots` first
-  shuffles expired active records (`ate-env.dev/snapshot-deadline=true`) per atespace, rotates
-  atespaces across ticks, and interleaves them across atespaces. It re-reads each from the API
-  server (`EM-F`, 5 s cap) and updates it to `deleting` with `deleting_since` set to the later of
-  `now` and the wall clock (10 s cap, ignoring `ErrObjectChanged`), using at most half the remaining
-  deadline when due-deleting records also exist so an expiry backlog cannot starve deletes, and
-  stopping dispatch with one summary error plus a sweep timeout when the client rate limiter refuses
-  to wait within the deadline. `SetSnapshotTimeToLive` pins the tag UID from its first read across
-  retries, reads from the API server for any decision that writes nothing (`EM-10`), and refuses
-  readable deleting or failed records so it never revives a readable tombstone (an unreadable
-  ConfigMap is kept on clear and replaced with an active record on a positive TTL, matching
-  `SetEnvironmentTimeToLive` and `EM-14`). When `-max-snapshots-per-atespace` is positive,
-  `runForkPrep` runs `checkSnapshotQuota` before `SuspendLocal` so coalesced ephemeral forks share
-  one `ListTags` check and one tag. `SweepSnapshots` then rotates atespaces and shuffles candidates
-  across ticks, splits a deadline across remaining atespaces (2 s floor) with a half-share prepare
-  sub-deadline and per-RPC timeouts (5 s for `GetTag` and `Read`, 10 s for `DeleteTag`), and calls
-  `GetTag` before calling `ListActors` at most once per atespace, skipping tags with empty UID or
-  non-positive version because `DeleteOptions.version` of 0 skips Substrate's version guard. It
-  re-reads the ConfigMap from the API server (`EM-F`) only for unborrowed candidates before
-  `DeleteTag`, and before deleting a stale record or counting a refusal, so borrowed tags send no
-  Kubernetes reads. Reversing `GetTag` and `ListActors` would let a `PENDING` tag finalize and be
-  cloned without failing `DeleteTag` with `Aborted`.
+  `ate-env.dev/snapshot-atespace`, never `ate-env.dev/atespace`, `ate-env.dev/template-atespace`, or
+  `ate-env.dev/recreate-guard`) without calling `ListActors` or `DeleteTag` synchronously. Coalesced
+  `ForkEnvironment` callers (`forkPrep`, `AE-45`) write the ephemeral `fork-*` record only when the
+  last `copyHolders` reference drops to zero (in `release` or `waitForForkPrep`'s cancel branch) and
+  at least one caller succeeded, in a bounded pool of up to 64 detached goroutines
+  (`forkRecordPool`, each capped at `storeWriteTimeout`, drained for up to 2 s in `Server.Close`).
+  `ForkEnvironment` waits at most 1 s (stopping at least 1 s before the caller's deadline, or at
+  once on cancellation) before returning the copies while the write continues. Writing earlier would
+  let the sweeper delete a shared tag under a slow sibling after an early caller deletes its copy.
+  `SweepSnapshots` first shuffles expired active records (`ate-env.dev/snapshot-deadline=true`) per
+  atespace, rotates atespaces across ticks, and interleaves them across atespaces. It re-reads each
+  from the API server (`EM-F`, 5 s cap) and updates it to `deleting` with `deleting_since` set to
+  the later of `now` and the wall clock (10 s cap, ignoring `ErrObjectChanged`), using at most half
+  the remaining deadline when due-deleting records also exist so an expiry backlog cannot starve
+  deletes, and stopping dispatch with one summary error plus a sweep timeout when the client rate
+  limiter refuses to wait within the deadline. `SetSnapshotTimeToLive` pins the tag UID from its
+  first read across retries, reads from the API server for any decision that writes nothing
+  (`EM-10`), and refuses readable deleting or failed records so it never revives a readable
+  tombstone (an unreadable ConfigMap is kept on clear and replaced with an active record on a
+  positive TTL, matching `SetEnvironmentTimeToLive` and `EM-14`). When `-max-snapshots-per-atespace`
+  is positive, `runForkPrep` runs `checkSnapshotQuota` before `SuspendLocal` so coalesced ephemeral
+  forks share one `ListTags` check and one tag. `SweepSnapshots` then rotates atespaces and shuffles
+  candidates across ticks, splits a deadline across remaining atespaces (2 s floor) with a
+  half-share prepare sub-deadline and per-RPC timeouts (5 s for `GetTag` and `Read`, 10 s for
+  `DeleteTag`), and calls `GetTag` before calling `ListActors` at most once per atespace, skipping
+  tags with empty UID or non-positive version because `DeleteOptions.version` of 0 skips Substrate's
+  version guard. It re-reads the ConfigMap from the API server (`EM-F`) only for unborrowed
+  candidates before `DeleteTag`, and before deleting a stale record or counting a refusal, so
+  borrowed tags send no Kubernetes reads. Reversing `GetTag` and `ListActors` would let a `PENDING`
+  tag finalize and be cloned without failing `DeleteTag` with `Aborted`.
 
 ## Client connection pooling and event loops
 

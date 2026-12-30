@@ -23,13 +23,13 @@
 // whose tag is gone or carries another UID is an orphan, and SweepOrphans
 // deletes it after the grace period.
 //
-// LabelAtespace is distinct from envstore.LabelAtespace and
-// envstore.LabelTemplateAtespace, so envstore informers and orphan sweeps
-// never observe snapshot ConfigMaps (SN-8). Store uses only the verbs in
-// envstore.Verbs (list, watch, create, update, delete): reads come from a
-// SharedIndexInformer and never call the Kubernetes API, and single-object
-// API-server reads (Read, and the lookup after a refused Put) list by
-// metadata.name.
+// LabelAtespace is distinct from envstore.LabelAtespace,
+// envstore.LabelTemplateAtespace, and envstore.LabelRecreateGuard, so envstore
+// informers and sweeps never observe snapshot ConfigMaps (SN-8). Store uses
+// only the verbs in envstore.Verbs (list, watch, create, update, delete):
+// reads come from a SharedIndexInformer and never call the Kubernetes API, and
+// single-object API-server reads (Read, and the lookup after a refused Put)
+// list by metadata.name.
 package snapstore
 
 import (
@@ -58,7 +58,8 @@ import (
 const (
 	// LabelAtespace is on each snapshot ConfigMap, holding the atespace of its
 	// snapshot. The informer selects objects with this label and excludes
-	// envstore.LabelAtespace and envstore.LabelTemplateAtespace (SN-8).
+	// envstore.LabelAtespace, envstore.LabelRecreateGuard, and
+	// envstore.LabelTemplateAtespace (SN-8).
 	LabelAtespace = envstore.LabelSnapshotAtespace
 	// LabelState is on each snapshot ConfigMap: StateActive, StateDeleting, or
 	// StateFailed once the sweep stops retrying deletion. `kubectl get
@@ -93,13 +94,14 @@ const (
 	objectPrefix         = "ate-snap."
 	envObjectPrefix      = "ate-env."
 	templateObjectPrefix = "ate-env-tmpl."
+	recreateObjectPrefix = "ate-env-recreate."
 	indexAtespace        = "atespace"
 	indexState           = "state"
 
 	// snapshotSelector is the canonical label selector of the snapshot
-	// informer. It excludes environment and template records, even when they
-	// also carry LabelAtespace (SN-8).
-	snapshotSelector = "!" + envstore.LabelAtespace + "," + LabelAtespace + ",!" + envstore.LabelTemplateAtespace
+	// informer. It excludes environment records, recreate guards, and template
+	// records, even when they also carry LabelAtespace (SN-8, AE-5).
+	snapshotSelector = "!" + envstore.LabelAtespace + ",!" + envstore.LabelRecreateGuard + "," + LabelAtespace + ",!" + envstore.LabelTemplateAtespace
 
 	dataUID                = "uid"
 	dataTemplateName       = "template_name"
@@ -244,13 +246,17 @@ func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 func snapshotLabel(cm *corev1.ConfigMap) (string, bool) {
 	if cm.Name == envstore.TemplateEpochName ||
 		strings.HasPrefix(cm.Name, envObjectPrefix) ||
-		strings.HasPrefix(cm.Name, templateObjectPrefix) {
+		strings.HasPrefix(cm.Name, templateObjectPrefix) ||
+		strings.HasPrefix(cm.Name, recreateObjectPrefix) {
 		return "", false
 	}
 	if _, env := cm.Labels[envstore.LabelAtespace]; env {
 		return "", false
 	}
 	if _, tmpl := cm.Labels[envstore.LabelTemplateAtespace]; tmpl {
+		return "", false
+	}
+	if _, guard := cm.Labels[envstore.LabelRecreateGuard]; guard {
 		return "", false
 	}
 	space, ok := cm.Labels[LabelAtespace]
@@ -295,7 +301,7 @@ func (s *Store) HasSynced() bool {
 
 // ObjectName returns the ConfigMap name for a snapshot record. Both atespace
 // and id are DNS-1123 labels, so the name is at most 136 bytes and never
-// collides with ate-env.* or ate-env-tmpl.* objects.
+// collides with ate-env.*, ate-env-tmpl.*, or ate-env-recreate.* objects.
 func ObjectName(atespace, id string) string {
 	return objectPrefix + atespace + "." + id
 }
@@ -726,10 +732,10 @@ type TagUIDs func(ctx context.Context, atespace string) (map[string]string, erro
 // An object carrying LabelAtespace (including an empty value) that cannot be
 // decoded is also deleted and reported after grace, matching
 // envstore.Store.SweepOrphans. Objects carrying envstore labels or named
-// ate-env.*, ate-env-tmpl.*, or ate-env-template-gc are skipped. Objects with
-// no creation timestamp are left untouched. Objects whose live tag entry has
-// an empty UID, or that lack a ConfigMap UID or resource version, are left
-// untouched and reported.
+// ate-env.*, ate-env-tmpl.*, ate-env-recreate.*, or ate-env-template-gc are
+// skipped. Objects with no creation timestamp are left untouched. Objects
+// whose live tag entry has an empty UID, or that lack a ConfigMap UID or
+// resource version, are left untouched and reported.
 func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Duration, now time.Time) (int, error) {
 	if !s.informer.HasSynced() {
 		return 0, fmt.Errorf("snapstore: informer in namespace %q has not synced", s.namespace)

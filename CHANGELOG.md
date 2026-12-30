@@ -7,6 +7,39 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
+  `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
+  `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
+  (`SH-1` to `SH-12`, Ref #308). `ReadFile` now emits one trailing empty-chunk message carrying the
+  lowercase 64-character hex SHA-256 of all bytes read (including 0-byte files; omitted on error).
+  `WriteFile` always returns `WriteFileResponse.sha256` over the bytes streamed in that RPC,
+  validates `seek_offset < 0` and malformed `expected_sha256` before creating directories, stages
+  verified `seek_offset == 0` writes through `os.Root` into a `0600` sibling `.sha256-*` temporary
+  file with `f.Chmod` and atomic rename on match (preserving an existing regular file's permission
+  bits (`0777`), replacing `0444` files in writable directories, FIFOs, and symlinks rather than
+  following them, rejecting the sandbox root and existing directories with `INVALID_ARGUMENT`,
+  applying umask to new files, and removing the temporary file on `DATA_LOSS` mismatch, cancel, or
+  error), and checks `expected_sha256` in place without rollback when `seek_offset > 0`.
+- `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
+  `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
+  through `BackendDriver`, track `shared=False` snapshots for teardown, and merge
+  `FLEET_RUN_ID_LABEL` and `FLEET_OWNER_LABEL` when `FleetConfig.label_environments=True` (omitting
+  `FleetConfig.labels`, and omitting run labels when `shared=True` or `label_environments=False`).
+  `SandboxFleet` and `AsyncSandboxFleet` add `acquire(..., source_snapshot=...)` (plus
+  `acquire_batch(..., source_snapshot=...)`), `fork` and `fork_with_snapshot` (returning
+  `FleetForkResult`, recording the `fork` phase on `Observer`, reserving `max_running_per_pool`
+  slots atomically, and leaving `snapshot_id` caller-managed and copies without labels or TTL),
+  paginated `list_snapshots`, `delete_snapshot`, and `ensure_task_snapshot` (backed by
+  `FleetConfig.task_setup_snapshot` and `task_setup_snapshot_ttl_s`). Cold snapshot-seeded and
+  forked handles delete on `recycle`, while handles claimed from a snapshot-keyed warm pool return
+  to that pool. `teardown()` deletes run-owned snapshots with `force=False` after reaping
+  environments and warm pools, and `TeardownReport` gains `snapshot_delete_failures` (an unaliased
+  `dict`, included in `clean`). `LookaheadWarmer` and `set_pool_replicas`, `unwarm_image`,
+  `pool_size`, `acquired_count`, and `wait_pools_ready` support `SnapshotPoolKey` (`warm_image` and
+  `warm_images` reject it with `ValidationError`, and `LookaheadWarmer` async methods await
+  `AsyncSandboxFleet` on the caller's loop). Adds `reap_snapshots_by_label` and
+  `reap_snapshots_by_label_async` (requiring `snapshot_policy`), non-abstract `BackendDriver`
+  defaults, and `MockBackendDriver` snapshot and fork support.
 - `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
   `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
   `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without
@@ -911,6 +944,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
+  extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
+  logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)
+  and parameterized `examples/Qwen-common/job-fully-async.yaml.tmpl` and
+  `examples/Qwen-common/task_config.yaml.tmpl`, removing the duplicated manifests and task configs
+  while preserving each recipe's distinct defaults, profiles, `JOB_SUFFIX` isolation, validated pins,
+  and self-contained README (Fixes #15).
 - `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
   `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
   matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
@@ -1143,7 +1183,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   TLS proxy in front (and `ate-env manifest` prints a stderr note when combined with
   `--api-tls=podcert`). In-cluster Jobs and defaults that dial `ate-env-api.<namespace>.svc:7777` or
   `.svc.cluster.local:7777` in plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
-  `examples/Qwen3.5-*/job-fully-async.yaml`, and `examples/verl_swebench` with default
+  `examples/Qwen-common/job-fully-async.yaml.tmpl`, and `examples/verl_swebench` with default
   `ate-env-api.ate-env.svc.cluster.local:7777`) need `--api-tls=off` or an explicit `https://`
   endpoint with the trust bundle until they move to `https://`. `integrations/uni-agent` defaults to
   `https://` (see the entry above), and the in-cluster Jobs of
@@ -2084,6 +2124,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   as exited. Unreadable members of the target group still fail alive. Each restart of a sidecar and
   the shutdown took 5 s more there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320,
   #336).
+- `guest/filesystem`: confined file reads and writes reject symlinks that resolve outside the
+  configured workspace root with `PermissionDenied`. `os.Root` also rejects absolute symlinks even
+  when they point inside the root, and relative symlinks that leave and re-enter it. Processes
+  without `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`, including root in default Substrate actors,
+  need read permission on traversed directories.
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no

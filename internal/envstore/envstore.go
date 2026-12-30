@@ -63,8 +63,9 @@ const (
 	LabelAtespace = "ate-env.dev/atespace"
 	// LabelSnapshotAtespace is on each snapshot record ConfigMap managed by
 	// internal/snapstore, holding the atespace of its snapshot. Store and
-	// TemplateStore exclude it from their informers and orphan sweeps so
-	// neither reads or deletes a snapshot record (SN-8).
+	// TemplateStore exclude it from their informers and orphan sweeps,
+	// SweepRecreateGuards excludes and skips it, and recreate-guard decoding
+	// rejects it, so neither store reads or deletes a snapshot record (SN-8).
 	LabelSnapshotAtespace = "ate-env.dev/snapshot-atespace"
 	// LabelDeadline is on an object that holds a deadline: DeadlineSet, or
 	// DeadlineFailed once the sweep stopped trying to delete the environment

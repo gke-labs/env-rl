@@ -161,6 +161,20 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.template_uids: dict[str, set[str]] = {}
         self.snapshot_deadlines: list[float | None] = []
         self.snapshot_list_page_sizes: list[int] = []
+        self.snapshot_list_timeouts: list[float | None] = []
+        self.snapshot_list_override_pages: list[env_pb2.ListSnapshotsResponse] | None = None
+        self.snapshot_list_fail: tuple[grpc.StatusCode, str] | None = None
+        self.snapshot_list_delay_s = 0.0
+        self.snapshot_deleted_call_ids: list[str] = []
+        self.snapshot_delete_forces: list[bool] = []
+        self.snapshot_delete_timeouts: list[float | None] = []
+        self.snapshot_delete_fail_codes: dict[str, tuple[grpc.StatusCode, str]] = {}
+        self.snapshot_delete_delay_s = 0.0
+        self._active_snapshot_deletes = 0
+        self.max_concurrent_snapshot_deletes = 0
+        self.delete_order: list[tuple[str, str]] = []
+        self.recorded_create_requests: list[env_pb2.CreateEnvironmentRequest] = []
+        self.fork_fail: tuple[grpc.StatusCode, str] | None = None
         self.last_create_snapshot_request: env_pb2.CreateSnapshotRequest | None = None
         self.last_list_snapshots_request: env_pb2.ListSnapshotsRequest | None = None
         self.last_delete_snapshot_request: env_pb2.DeleteSnapshotRequest | None = None
@@ -287,6 +301,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         await self._check_auth(context)
         self.call_log.append("create")
         self.last_create_request = request
+        self.recorded_create_requests.append(request)
         rem = context.time_remaining()
         self.create_deadlines.append(rem if rem is not None and rem < 1e9 else None)
         self.create_ids.append(request.id)
@@ -719,6 +734,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def DeleteEnvironment(self, request, context):
         await self._check_auth(context)
         self.deleted_call_ids.append(request.id)
+        self.delete_order.append(("env", request.id))
         self.delete_timeouts.append(context.time_remaining())
         self._active_deletes += 1
         if self._active_deletes > self.max_concurrent_deletes:
@@ -866,6 +882,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # none.
         await self._check_auth(context)
         self.last_fork_request = request
+        if self.fork_fail is not None:
+            await context.abort(*self.fork_fail)
         atespace = request.atespace or "ate-env"
         if not request.id and not request.source_snapshot:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id or source_snapshot is required")
@@ -1042,13 +1060,22 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def ListSnapshots(self, request, context):
         await self._check_auth(context)
         self._record_snapshot_deadline(context)
+        self.snapshot_list_timeouts.append(context.time_remaining())
         self.last_list_snapshots_request = request
+        if self.snapshot_list_delay_s > 0:
+            await asyncio.sleep(self.snapshot_list_delay_s)
+        if self.snapshot_list_fail is not None:
+            await context.abort(*self.snapshot_list_fail)
         if self.snapshot_fail is not None:
             await context.abort(*self.snapshot_fail)
         atespace = request.atespace or "ate-env"
         if not _DNS_1123_LABEL.fullmatch(atespace):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "atespace must be a DNS label")
         self.snapshot_list_page_sizes.append(request.page_size)
+        if self.snapshot_list_override_pages is not None:
+            if self.snapshot_list_override_pages:
+                return self.snapshot_list_override_pages.pop(0)
+            return env_pb2.ListSnapshotsResponse()
         if request.page_size < 0:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, f"page_size {request.page_size} is negative"
@@ -1108,36 +1135,51 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         await self._check_auth(context)
         self._record_snapshot_deadline(context)
         self.last_delete_snapshot_request = request
-        if self.snapshot_fail is not None:
-            await context.abort(*self.snapshot_fail)
-        atespace = request.atespace or "ate-env"
-        if not request.id or not _DNS_1123_LABEL.fullmatch(request.id):
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id must be a DNS label")
-        if not _DNS_1123_LABEL.fullmatch(atespace):
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "atespace must be a DNS label")
-        key = (atespace, request.id)
-        if key in self.golden_snapshots:
-            await context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f'snapshot "{request.id}" is a Substrate golden tag and cannot be deleted',
-            )
-        if key in self.published_snapshots:
-            await context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f'snapshot "{request.id}" has scope TAG_SCOPE_PUBLISHED',
-            )
-        if key not in self.snapshots:
-            await context.abort(grpc.StatusCode.NOT_FOUND, f'snapshot "{request.id}" not found')
-        if not request.force:
-            borrowers = sorted(self.snapshot_borrowers.get(key, ()))
-            if borrowers:
+        self.snapshot_deleted_call_ids.append(request.id)
+        self.snapshot_delete_forces.append(bool(request.force))
+        self.snapshot_delete_timeouts.append(context.time_remaining())
+        self.delete_order.append(("snapshot", request.id))
+        self._active_snapshot_deletes += 1
+        if self._active_snapshot_deletes > self.max_concurrent_snapshot_deletes:
+            self.max_concurrent_snapshot_deletes = self._active_snapshot_deletes
+        try:
+            if self.snapshot_delete_delay_s > 0:
+                await asyncio.sleep(self.snapshot_delete_delay_s)
+            if self.snapshot_fail is not None:
+                await context.abort(*self.snapshot_fail)
+            if request.id in self.snapshot_delete_fail_codes:
+                code, msg = self.snapshot_delete_fail_codes[request.id]
+                await context.abort(code, msg)
+            atespace = request.atespace or "ate-env"
+            if not request.id or not _DNS_1123_LABEL.fullmatch(request.id):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id must be a DNS label")
+            if not _DNS_1123_LABEL.fullmatch(atespace):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "atespace must be a DNS label")
+            key = (atespace, request.id)
+            if key in self.golden_snapshots:
                 await context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
-                    f'snapshot "{request.id}" is still borrowed by {", ".join(borrowers)}',
+                    f'snapshot "{request.id}" is a Substrate golden tag and cannot be deleted',
                 )
-        del self.snapshots[key]
-        self.snapshot_borrowers.pop(key, None)
-        return env_pb2.DeleteSnapshotResponse()
+            if key in self.published_snapshots:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f'snapshot "{request.id}" has scope TAG_SCOPE_PUBLISHED',
+                )
+            if key not in self.snapshots:
+                await context.abort(grpc.StatusCode.NOT_FOUND, f'snapshot "{request.id}" not found')
+            if not request.force:
+                borrowers = sorted(self.snapshot_borrowers.get(key, ()))
+                if borrowers:
+                    await context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f'snapshot "{request.id}" is still borrowed by {", ".join(borrowers)}',
+                    )
+            del self.snapshots[key]
+            self.snapshot_borrowers.pop(key, None)
+            return env_pb2.DeleteSnapshotResponse()
+        finally:
+            self._active_snapshot_deletes -= 1
 
     async def SetSnapshotTimeToLive(self, request, context):
         await self._check_auth(context)
