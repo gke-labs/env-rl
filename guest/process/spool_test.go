@@ -15,6 +15,7 @@
 package process
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,8 +31,12 @@ type wf29Start struct {
 	opts StartOptions
 }
 
-// wf29Kinds are the ways a start can go, all but "ok" failing in Start.
-var wf29Kinds = []string{"ok", "missing-binary", "missing-cwd", "cwd-is-file", "not-executable", "empty"}
+// wf29FailKinds are the ways a start fails in Start, whatever the workspace.
+var wf29FailKinds = []string{"missing-binary", "missing-cwd", "cwd-is-file", "not-executable", "empty"}
+
+// wf29Kinds are the ways a start can go. "ok" and "ok-sleep" start unless
+// the tracker's workspace is missing.
+var wf29Kinds = append([]string{"ok", "ok-sleep"}, wf29FailKinds...)
 
 // wf29Options builds the StartOptions of a kind. fixtures holds a regular,
 // non-executable file outside LogDir.
@@ -42,6 +47,8 @@ func wf29Options(kind, fixtures string, tty, stdin bool) StartOptions {
 	}
 	file := filepath.Join(fixtures, "plain")
 	switch kind {
+	case "ok-sleep":
+		opts.Command = []string{"sleep", "0.05"}
 	case "missing-binary":
 		opts.Command = []string{"wf29-no-such-binary"}
 	case "missing-cwd":
@@ -92,15 +99,31 @@ func wf29FDCount(t interface{ Fatal(...any) }) int {
 	return len(entries)
 }
 
+// wf29WaitFDs waits up to 5s for the test binary to hold at most want file
+// descriptors, and returns how many it holds.
+func wf29WaitFDs(t interface{ Fatal(...any) }, want int) int {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := wf29FDCount(t)
+		if got <= want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestWF29FailedStartLeavesNoSpool checks WF-29: for any sequence of starts,
 // some failing (missing binary, missing or non-directory cwd, non-executable
-// file, empty command, PTY on or off, stdin on or off), LogDir holds exactly
-// {<id>.stdout, <id>.stderr} for the processes Get knows after every call, and
-// a failed call leaves no file. Pruning is off, so Get knows every process
-// that started. Once every process is done and the tracker is closed, the
-// test binary holds no more file descriptors than before.
+// file, empty command, missing workspace, PTY on or off, stdin on or off),
+// LogDir holds exactly {<id>.stdout, <id>.stderr} for the processes Get knows
+// after every call, after every process is done, after Close, and once the
+// spool files are closed. A failed call leaves no file. Pruning is off, so
+// Get knows every process that started. Once every process is done and the
+// tracker is closed, the test binary holds no more file descriptors than
+// before.
 func TestWF29FailedStartLeavesNoSpool(t *testing.T) {
 	fixtures := wf29Fixtures(t)
+	missing := filepath.Join(fixtures, "missing")
 	rapid.Check(t, func(rt *rapid.T) {
 		starts := rapid.SliceOfN(rapid.Custom(func(rt *rapid.T) wf29Start {
 			kind := rapid.SampledFrom(wf29Kinds).Draw(rt, "kind")
@@ -108,6 +131,7 @@ func TestWF29FailedStartLeavesNoSpool(t *testing.T) {
 			stdin := rapid.Bool().Draw(rt, "stdin")
 			return wf29Start{kind: kind, opts: wf29Options(kind, fixtures, tty, stdin)}
 		}), 1, 6).Draw(rt, "starts")
+		workspace := rapid.SampledFrom([]string{"", fixtures, missing}).Draw(rt, "workspace")
 
 		logDir, err := os.MkdirTemp("", "wf29-logs-")
 		if err != nil {
@@ -117,6 +141,7 @@ func TestWF29FailedStartLeavesNoSpool(t *testing.T) {
 
 		fdBefore := wf29FDCount(rt)
 		cfg := DefaultConfig(logDir)
+		cfg.Workspace = workspace
 		cfg.MaxConcurrentProcesses = 0
 		cfg.RetentionPeriod = 0
 		cfg.MaxRetainedProcesses = 0
@@ -129,9 +154,10 @@ func TestWF29FailedStartLeavesNoSpool(t *testing.T) {
 		var want []string
 		for i, s := range starts {
 			state, err := tracker.Start(s.opts)
-			if (s.kind == "ok") != (err == nil) {
+			ok := (s.kind == "ok" || s.kind == "ok-sleep") && workspace != missing
+			if ok != (err == nil) {
 				tracker.Close()
-				rt.Fatalf("start %d (%s, tty=%v, stdin=%v): err = %v", i, s.kind, s.opts.TTY != nil, s.opts.Stdin, err)
+				rt.Fatalf("start %d (%s, tty=%v, stdin=%v, workspace=%q): err = %v", i, s.kind, s.opts.TTY != nil, s.opts.Stdin, workspace, err)
 			}
 			if err == nil {
 				started = append(started, state)
@@ -146,7 +172,7 @@ func TestWF29FailedStartLeavesNoSpool(t *testing.T) {
 			slices.Sort(want)
 			if got := wf29Listing(rt, logDir); !slices.Equal(got, want) {
 				tracker.Close()
-				rt.Fatalf("after start %d (%s, tty=%v, stdin=%v): LogDir = %v, want %v", i, s.kind, s.opts.TTY != nil, s.opts.Stdin, got, want)
+				rt.Fatalf("after start %d (%s, tty=%v, stdin=%v, workspace=%q): LogDir = %v, want %v", i, s.kind, s.opts.TTY != nil, s.opts.Stdin, workspace, got, want)
 			}
 		}
 
@@ -158,39 +184,59 @@ func TestWF29FailedStartLeavesNoSpool(t *testing.T) {
 				rt.Fatalf("process %s not done after 10s", p.ProcessID)
 			}
 		}
+		if got := wf29Listing(rt, logDir); !slices.Equal(got, want) {
+			tracker.Close()
+			rt.Fatalf("after every process is done: LogDir = %v, want %v", got, want)
+		}
 		tracker.Close()
+		if got := wf29Listing(rt, logDir); !slices.Equal(got, want) {
+			rt.Fatalf("after Close: LogDir = %v, want %v", got, want)
+		}
 
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			fdAfter := wf29FDCount(rt)
-			if fdAfter <= fdBefore {
-				break
-			}
-			if time.Now().After(deadline) {
-				rt.Fatalf("open fds = %d after all processes are done, want <= %d before", fdAfter, fdBefore)
-			}
-			time.Sleep(10 * time.Millisecond)
+		if fdAfter := wf29WaitFDs(rt, fdBefore); fdAfter > fdBefore {
+			rt.Fatalf("open fds = %d after all processes are done, want <= %d before", fdAfter, fdBefore)
+		}
+		if got := wf29Listing(rt, logDir); !slices.Equal(got, want) {
+			rt.Fatalf("after the spool files are closed: LogDir = %v, want %v", got, want)
 		}
 	})
 }
 
 // TestWF29FailedStartExamples pins the counterexamples that found WF-29's bug:
-// each failing start, with and without a PTY, leaves LogDir empty.
+// each failing start, with and without a PTY and stdin, and a start in a
+// missing workspace, leaves LogDir empty and no file descriptor open.
 func TestWF29FailedStartExamples(t *testing.T) {
 	fixtures := wf29Fixtures(t)
-	for _, kind := range wf29Kinds[1:] {
+	type example struct {
+		kind, workspace string
+	}
+	var examples []example
+	for _, kind := range wf29FailKinds {
+		examples = append(examples, example{kind: kind})
+	}
+	examples = append(examples, example{kind: "ok", workspace: filepath.Join(fixtures, "missing")})
+	for _, ex := range examples {
 		for _, tty := range []bool{false, true} {
-			logDir := t.TempDir()
-			tracker, err := NewTracker(DefaultConfig(logDir))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tracker.Start(wf29Options(kind, fixtures, tty, false)); err == nil {
-				t.Errorf("%s tty=%v: Start succeeded, want error", kind, tty)
-			}
-			tracker.Close()
-			if got := wf29Listing(t, logDir); len(got) != 0 {
-				t.Errorf("%s tty=%v: LogDir = %v, want empty", kind, tty, got)
+			for _, stdin := range []bool{false, true} {
+				name := fmt.Sprintf("%s workspace=%q tty=%v stdin=%v", ex.kind, ex.workspace, tty, stdin)
+				logDir := t.TempDir()
+				fdBefore := wf29FDCount(t)
+				cfg := DefaultConfig(logDir)
+				cfg.Workspace = ex.workspace
+				tracker, err := NewTracker(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tracker.Start(wf29Options(ex.kind, fixtures, tty, stdin)); err == nil {
+					t.Errorf("%s: Start succeeded, want error", name)
+				}
+				tracker.Close()
+				if got := wf29Listing(t, logDir); len(got) != 0 {
+					t.Errorf("%s: LogDir = %v, want empty", name, got)
+				}
+				if fdAfter := wf29WaitFDs(t, fdBefore); fdAfter > fdBefore {
+					t.Errorf("%s: open fds = %d, want <= %d before", name, fdAfter, fdBefore)
+				}
 			}
 		}
 	}
