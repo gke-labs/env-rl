@@ -247,8 +247,12 @@ The names of the derived templates and of the pools include the run ID. Thus two
 an object, and the reap of one run cannot delete the objects of a different run.
 
 - A driver instance serves one run. It takes the run ID from `AgentSandboxDriver(run_id=...)`, which
-  is optional, or from the first call that carries one. A later call with a different run ID raises
-  before it writes.
+  is optional. Without it, the first `warm_pool`, `acquire` or `configure_labels` binds the driver
+  to its `run_id`. A later one of these calls with a different run ID raises before it writes.
+- `reap` and `verify_teardown` accept each run ID and do not bind the driver. One driver without a
+  run ID can thus reap two runs in sequence (see
+  [Cleanup when the client dies](#cleanup-when-the-client-dies)). A `reap` of a run that is not the
+  run of the driver does not change the first-use records of the driver.
 - Two runs in one namespace with the same image and the same sandbox type get two templates and two
   pools. Each run fills its own pool and resizes only its own pool.
 - `AlreadyExists` thus comes only from the same run: a retry, a second thread, or a second process
@@ -262,8 +266,9 @@ an object, and the reap of one run cannot delete the objects of a different run.
 - `resize_pool`, `unwarm_pool`, `pool_size` and `ensure_template` carry no run ID. They use the run
   ID of the driver. With none, a step that must create an object raises before it writes. This is
   the case of `SandboxFleet.set_pool_replicas` with more than zero replicas on a new image before
-  any other call. `resize_pool` with zero replicas, `unwarm_pool` and `pool_size` find no pool and
-  create nothing.
+  any other call, with `label_environments=False`. With `label_environments=True` the fleet calls
+  `configure_labels` first, which binds the run ID. `resize_pool` with zero replicas, `unwarm_pool`
+  and `pool_size` find no pool and create nothing.
 
 Pools are not shared between runs. A run does not get the warm replicas of an earlier run, and each
 run pays its own pool fill. The alternative is a pool that outlives a run, with a reap that deletes
@@ -327,9 +332,11 @@ with labels on.
 **With `label_environments=True`:**
 
 - `check_labels()` returns. It makes no write.
-- `configure_labels(run_id, owner, labels)` stores the owner and the custom labels. Each claim that
-  the driver creates afterward has `ate-env.dev/owner` and the custom labels in its
-  `metadata.labels`, next to the run label.
+- `configure_labels(run_id, owner, labels)` binds a driver that has no run ID to `run_id`, and
+  stores the owner and the custom labels. `fleet.preflight()` makes this call before any `warm_pool`
+  or `acquire`, thus the driver usually has no run ID at that time. Each claim that the driver
+  creates afterward has `ate-env.dev/owner` and the custom labels in its `metadata.labels`, next to
+  the run label.
 - Each pool and each derived template that the driver creates afterward has `ate-env.dev/owner` too,
   next to the run label. They are per run, and after the claims of a dead client expire they are the
   objects that an administrator must attribute (see
@@ -339,9 +346,10 @@ with labels on.
   label. The driver does not change the labels of an object that exists. A pool thus keeps the owner
   of the process that created it, also when a second process with the same run ID has a different
   owner.
-- `configure_labels` raises before any write for a `run_id` that is not the run ID of the driver,
-  and for a key or a value that is not a valid Kubernetes label. A Kubernetes label value has at
-  most 63 characters. The limit of the fleet is 256 bytes, which is the limit of `ate-env-api`.
+- `configure_labels` raises before any write for a `run_id` that conflicts with the run ID that the
+  driver already has, and for a key or a value that is not a valid Kubernetes label. A call that
+  raises binds and stores nothing. A Kubernetes label value has at most 63 characters. The limit of
+  the fleet is 256 bytes, which is the limit of `ate-env-api`.
 
 **Labels on the pod.** The labels of a claim identify the environment for `reap`, for
 `verify_teardown` and for an administrator. Labels on the pod are an option:
