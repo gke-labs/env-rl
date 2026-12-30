@@ -254,14 +254,13 @@ func (s *snapshotCache) ownedSnapshots() []ownedSnapshot {
 	return slices.Clone(s.owned)
 }
 
-// snapshotOutcomeUnknown reports whether a CreateSnapshot, DeleteSnapshot, or
-// CreateFromSnapshot error leaves it unknown whether the server completed the
-// change. Outright refusals (including AlreadyExists, InvalidArgument,
-// NotFound, FailedPrecondition, PermissionDenied, ResourceExhausted, and
-// Unimplemented) return false so teardown never deletes a snapshot this
-// attempt did not create, a refused CreateFromSnapshot never deletes an
-// environment by name, and DeleteSnapshot preserves a later NotFound.
-func snapshotOutcomeUnknown(err error) bool {
+// rpcOutcomeUnknown reports whether a mutating RPC error leaves it unknown
+// whether the server completed the change. Outright refusals (including
+// AlreadyExists, InvalidArgument, NotFound, FailedPrecondition,
+// PermissionDenied, ResourceExhausted, and Unimplemented) return false,
+// checking isNotFound and status.FromError before context errors so a refusal
+// joined with context.Canceled or context.DeadlineExceeded stays a refusal.
+func rpcOutcomeUnknown(err error) bool {
 	if err == nil || isNotFound(err) ||
 		errors.Is(err, env.ErrInvalidArgument) ||
 		errors.Is(err, env.ErrPermissionDenied) ||
@@ -276,6 +275,15 @@ func snapshotOutcomeUnknown(err error) bool {
 		return false
 	}
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// snapshotOutcomeUnknown reports whether a CreateSnapshot, DeleteSnapshot, or
+// CreateFromSnapshot error leaves it unknown whether the server completed the
+// change. Outright refusals return false so teardown never deletes a snapshot
+// this attempt did not create, a refused CreateFromSnapshot never deletes an
+// environment by name, and DeleteSnapshot preserves a later NotFound.
+func snapshotOutcomeUnknown(err error) bool {
+	return rpcOutcomeUnknown(err)
 }
 
 // forEachStepEnv dispatches a step's environments with at most Width in flight.
