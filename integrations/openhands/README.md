@@ -329,8 +329,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
     pooled `httpx.Client` per health wait (honoring numeric `Retry-After` on `503` responses, capped
     at `1.0` s and remaining deadline).
   - Set `ATE_ENV_ATTACH_TRACE_DIR` to append one `v1` JSONL sidecar record
-    (`record_type="openhands_attach"`, `op="attach"`, `dur_ms`, `ok`, redacted `err`, and
-    `tags["phase_<phase>_ms"]`) per startup to
+    (`record_type="openhands_attach"`, `op="attach"`, `dur_ms`, `ok`, `err` recording only the
+    exception class and failing phase with no free-form exception or response text, and
+    string-valued `tags["phase_<phase>_ms"]` formatted to 3 decimal places) per startup to
     `$ATE_ENV_ATTACH_TRACE_DIR/openhands-attach-<pid>.jsonl` (mode `0o600`, `O_NOFOLLOW`, best-effort
     warning on write failure). `run_id` and `job` are read from `ATE_BENCH_RUN_ID` and
     `ATE_BENCH_JOB_NAME`. Keep `ATE_ENV_ATTACH_TRACE_DIR` outside `ATE_ENV_TRACE_DIR` and

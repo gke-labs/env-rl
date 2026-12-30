@@ -412,12 +412,12 @@ def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str
     candidates.sort(key=len, reverse=True)
     for secret in candidates:
         out = out.replace(secret, "***")
-    raw_bytes = out.encode("utf-8")
+    raw_bytes = out.encode("utf-8", errors="replace")
     if len(raw_bytes) > _ATTACH_TRACE_MAX_ERR_BYTES:
         suffix = "...[truncated]"
         cut = _ATTACH_TRACE_MAX_ERR_BYTES - len(suffix)
-        out = raw_bytes[:cut].decode("utf-8", errors="ignore") + suffix
-    return out
+        return raw_bytes[:cut].decode("utf-8", errors="ignore") + suffix
+    return raw_bytes.decode("utf-8")
 
 
 def _parse_retry_after(resp: httpx.Response) -> float | None:
@@ -1169,11 +1169,17 @@ class AteEnvWorkspace(RemoteWorkspace):
         ok = False
         err_text = ""
         end_ts: str | None = None
+        failed_phase: str | None = None
 
         def _timed(phase: str, fn: Callable[[], Any]) -> Any:
+            nonlocal failed_phase
             t_phase = time.monotonic()
             try:
                 return fn()
+            except BaseException:
+                if failed_phase is None:
+                    failed_phase = phase
+                raise
             finally:
                 timings[phase] = time.monotonic() - t_phase
 
@@ -1219,26 +1225,29 @@ class AteEnvWorkspace(RemoteWorkspace):
         except BaseException as exc:
             timings["total_s"] = time.monotonic() - t_total
             end_ts = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
-            err_text = f"{type(exc).__name__}: {exc}"
+            # Persist only exception class and failing phase (no free-form exception
+            # or response text) so secrets cannot leak to disk even after token rotation
+            # or deletion of api_token_file.
+            err_text = f"{type(exc).__name__} ({failed_phase})" if failed_phase else type(exc).__name__
             if created_or_attached:
                 self.cleanup()
             raise
         finally:
             self._attach_timings = dict(timings)
-            _emit_attach_trace(
-                env_id=self.env_id,
-                atespace=self.atespace,
-                image=self.image,
-                timings=timings,
-                ok=ok,
-                err=err_text,
-                attached=is_attach,
-                skip_ensure_working_dir=self.skip_ensure_working_dir,
-                skip_version_check=self.skip_version_check,
-                ts=end_ts,
-                secrets_to_redact=self._secret_values(),
-                trace_dir=attach_trace_dir,
-            )
+            if attach_trace_dir:
+                _emit_attach_trace(
+                    env_id=self.env_id,
+                    atespace=self.atespace,
+                    image=self.image,
+                    timings=timings,
+                    ok=ok,
+                    err=err_text,
+                    attached=is_attach,
+                    skip_ensure_working_dir=self.skip_ensure_working_dir,
+                    skip_version_check=self.skip_version_check,
+                    ts=end_ts,
+                    trace_dir=attach_trace_dir,
+                )
 
     def _secret_values(self) -> tuple[str, ...]:
         """Collect configured secret values for trace redaction without raising."""

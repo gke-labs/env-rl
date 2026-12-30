@@ -69,8 +69,12 @@ def test_oh43_attach_timings_and_trace_record(stack, tmp_path, monkeypatch):
     files = list(trace_dir.glob("openhands-attach-*.jsonl"))
     assert len(files) == 1
     assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
-    assert not sdk_trace_dir.exists(), "attach sidecar must not write into ATE_ENV_TRACE_DIR"
-    lines = [json.loads(line) for line in files[0].read_text().splitlines() if line.strip()]
+    assert not sdk_trace_dir.exists(), (
+        "attach sidecar must not write into ATE_ENV_TRACE_DIR"
+    )
+    lines = [
+        json.loads(line) for line in files[0].read_text().splitlines() if line.strip()
+    ]
     assert len(lines) == 1
     rec = lines[0]
     assert rec["schema_version"] == "v1"
@@ -98,7 +102,9 @@ def test_oh43_attach_timings_and_trace_record(stack, tmp_path, monkeypatch):
     assert len(files[0].read_text().splitlines()) == 1
 
 
-def test_oh43_attach_trace_records_failure_and_ts_before_cleanup(no_finalizer, tmp_path, monkeypatch):
+def test_oh43_attach_trace_records_failure_and_ts_before_cleanup(
+    no_finalizer, tmp_path, monkeypatch
+):
     """OH-43: failed start cleans up, emits ok=False, and captures ts before slow cleanup()."""
     trace_dir = tmp_path / "attach_traces"
     monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(trace_dir))
@@ -131,7 +137,9 @@ def test_oh43_attach_trace_records_failure_and_ts_before_cleanup(no_finalizer, t
     assert cleanup_finished_ts and rec["ts"] < cleanup_finished_ts[0]
 
 
-def test_oh43_attach_mode_recorded_for_valid_and_failed_attach(stack, tmp_path, monkeypatch):
+def test_oh43_attach_mode_recorded_for_valid_and_failed_attach(
+    stack, tmp_path, monkeypatch
+):
     """OH-43: env_id attach sets mode=attach on both successful and failed get()."""
     api_url, state = stack
     trace_dir = tmp_path / "attach_traces"
@@ -158,14 +166,18 @@ def test_oh43_attach_mode_recorded_for_valid_and_failed_attach(stack, tmp_path, 
         )
 
     files = list(trace_dir.glob("openhands-attach-*.jsonl"))
-    records = [json.loads(line) for line in files[0].read_text().splitlines() if line.strip()]
+    records = [
+        json.loads(line) for line in files[0].read_text().splitlines() if line.strip()
+    ]
     assert [r["tags"]["mode"] for r in records] == ["create", "attach", "attach"]
     assert records[1]["ok"] is True
     assert records[2]["ok"] is False
     assert records[2]["env"] == "missing-env"
 
 
-def test_oh43_attach_trace_dir_overlap_rejected_before_create(stack, tmp_path, monkeypatch):
+def test_oh43_attach_trace_dir_overlap_rejected_before_create(
+    stack, tmp_path, monkeypatch
+):
     """OH-43: ATE_ENV_ATTACH_TRACE_DIR equal to, inside, or symlinked to ATE_ENV_TRACE_DIR fails fast."""
     api_url, state = stack
     sdk_dir = tmp_path / "sdk_traces"
@@ -184,7 +196,9 @@ def test_oh43_attach_trace_dir_overlap_rejected_before_create(stack, tmp_path, m
     assert list(sdk_dir.rglob("openhands-attach-*.jsonl")) == []
 
 
-def test_oh43_attach_trace_redacts_secrets_and_truncates_err(no_finalizer, tmp_path, monkeypatch):
+def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
+    no_finalizer, tmp_path, monkeypatch
+):
     """OH-43: err redacts api_key, api_token, echoed Bearer tokens, capabilities, and caps size."""
     trace_dir = tmp_path / "attach_traces"
     monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(trace_dir))
@@ -192,16 +206,29 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(no_finalizer, tmp_p
     # 1. api_key with newline causes h11 LocalProtocolError; secret must not leak.
     with serve(FakeAteEnv()) as (api_url, state):
         with pytest.raises(RuntimeError) as exc_info:
-            make(api_url, state, tmp_path, api_key="SUPERSECRET_KEY\n", health_check_timeout=0.05)
+            make(
+                api_url,
+                state,
+                tmp_path,
+                api_key="SUPERSECRET_KEY\n",
+                health_check_timeout=0.05,
+            )
         assert "SUPERSECRET_KEY" not in str(exc_info.value)
 
     # 2. api_token with trailing space causes h11 LocalProtocolError; secret must not leak.
     with serve(FakeAteEnv(api_token="TOK_SPACE ")) as (api_url, state):
         with pytest.raises(RuntimeError) as exc_info:
-            make(api_url, state, tmp_path, api_token="TOK_SPACE ", health_check_timeout=0.05)
+            make(
+                api_url,
+                state,
+                tmp_path,
+                api_token="TOK_SPACE ",
+                health_check_timeout=0.05,
+            )
         assert "TOK_SPACE" not in str(exc_info.value)
 
-    # 3. Direct helper redacts echoed 401 Bearer tokens, port capabilities, and truncates > 4 KiB.
+    # 3. Direct helper redacts echoed 401 Bearer tokens, port capabilities, handles surrogates,
+    #    and truncates > 4 KiB.
     cap_url = "https://ate-env-capability:v1.9999999999.deadbeef@proxy.example/v1"
     huge = "x" * 6000
     redacted = wsmod._redact_trace_err(
@@ -212,26 +239,54 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(no_finalizer, tmp_p
     assert "deadbeef" not in redacted
     assert len(redacted.encode("utf-8")) <= wsmod._ATTACH_TRACE_MAX_ERR_BYTES
     assert redacted.endswith("...[truncated]")
+    surrogate_safe = wsmod._redact_trace_err("diagnostic: \udcff")
+    assert surrogate_safe.encode("utf-8") == b"diagnostic: ?"
 
-    # 4. Broken api_token_file during failure finally does not raise a secondary error.
+    # 4. Broken api_token_file during failure does not raise in finally and does not leak secret.
     tok_file = tmp_path / "tok.txt"
     tok_file.write_text("FILE_SECRET_42\n")
     with serve(FakeAteEnv(api_token="FILE_SECRET_42")) as (api_url, state):
+
         def _break_file_and_fail(self, *, timeout):
             tok_file.unlink()
             raise RuntimeError("boom with FILE_SECRET_42")
 
-        monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", _break_file_and_fail)
-        with pytest.raises(RuntimeError, match="boom"):
-            make(api_url, state, tmp_path, api_token_file=str(tok_file))
+        with monkeypatch.context() as mp:
+            mp.setattr(AteEnvWorkspace, "_wait_for_health", _break_file_and_fail)
+            with pytest.raises(RuntimeError, match="boom"):
+                make(api_url, state, tmp_path, api_token_file=str(tok_file))
+
+    # 5. 401 echoing both configured api_key and api_token never writes either secret to disk.
+    with serve(FakeAteEnv(api_token="EXPECTED_TOKEN_77")) as (api_url, state):
+
+        def _echo_both_401(self, *, timeout):
+            raise PermissionError(
+                "HTTP 401: rejected Bearer ECHO_TOK_88 and api_key ECHO_KEY_99"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(AteEnvWorkspace, "_wait_for_health", _echo_both_401)
+            with pytest.raises(PermissionError, match="401"):
+                make(
+                    api_url,
+                    state,
+                    tmp_path,
+                    api_token="ECHO_TOK_88",
+                    api_key="ECHO_KEY_99",
+                )
 
     files = list(trace_dir.glob("openhands-attach-*.jsonl"))
     content = files[0].read_text()
     assert "SUPERSECRET_KEY" not in content
     assert "TOK_SPACE" not in content
+    assert "FILE_SECRET_42" not in content
+    assert "ECHO_TOK_88" not in content
+    assert "ECHO_KEY_99" not in content
 
 
-def test_oh43_attach_trace_warning_short_write_and_symlink(stack, tmp_path, monkeypatch, caplog):
+def test_oh43_attach_trace_warning_short_write_and_symlink(
+    stack, tmp_path, monkeypatch, caplog
+):
     """OH-43: trace write warns on OSError, refuses symlinks via O_NOFOLLOW, and handles short writes."""
     api_url, state = stack
 
@@ -286,7 +341,9 @@ def test_oh43_attach_trace_warning_short_write_and_symlink(stack, tmp_path, monk
     assert rec["ok"] is True
 
 
-def test_oh43_attach_trace_records_base_exception(no_finalizer, stack, tmp_path, monkeypatch):
+def test_oh43_attach_trace_records_base_exception(
+    no_finalizer, stack, tmp_path, monkeypatch
+):
     """OH-43: BaseException (KeyboardInterrupt) cleans up and records ok=False with non-zero dur_ms."""
     api_url, state = stack
     trace_dir = tmp_path / "interrupt_traces"
@@ -310,7 +367,9 @@ def test_oh43_attach_trace_records_base_exception(no_finalizer, stack, tmp_path,
     assert "phase_wait_for_health_ms" in rec["tags"]
 
 
-def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(stack, tmp_path, monkeypatch):
+def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
+    stack, tmp_path, monkeypatch
+):
     """OH-44: _wait_for_health uses adaptive backoff (including cap), closes client on exit, and honors Retry-After."""
     api_url, state = stack
     state.unhealthy_polls = 6
@@ -323,7 +382,9 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(stack, tmp
             mp.setattr(
                 wsmod,
                 "time",
-                SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: sleeps.append(s)),
+                SimpleNamespace(
+                    monotonic=time.monotonic, sleep=lambda s: sleeps.append(s)
+                ),
             )
             return real_wait(self, timeout=timeout)
 
@@ -373,7 +434,9 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(stack, tmp
             mp.setattr(
                 wsmod,
                 "time",
-                SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: retry_sleeps.append(s)),
+                SimpleNamespace(
+                    monotonic=time.monotonic, sleep=lambda s: retry_sleeps.append(s)
+                ),
             )
             real_wait(ws, timeout=30.0)
         assert retry_sleeps == [1.0, 1.0]
@@ -396,7 +459,11 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(stack, tmp
         with monkeypatch.context() as mp:
             mp.setattr(wsmod.httpx, "Client", _Always503Client)
             mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
-            mp.setattr(wsmod, "time", SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep))
+            mp.setattr(
+                wsmod,
+                "time",
+                SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep),
+            )
             with pytest.raises(RuntimeError, match="did not answer /health"):
                 real_wait(ws, timeout=0.02)
         assert clamp_sleeps == [pytest.approx(0.02)]
@@ -411,13 +478,21 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(stack, tmp
     created_clients.clear()
     with serve(FakeAteEnv(api_token="expected-tok")) as (auth_url, auth_state):
         with pytest.raises(PermissionError):
-            make(auth_url, auth_state, tmp_path, api_token="wrong-tok", health_check_timeout=5)
+            make(
+                auth_url,
+                auth_state,
+                tmp_path,
+                api_token="wrong-tok",
+                health_check_timeout=5,
+            )
     failed_health_clients = [c for c in created_clients if int(c["health_gets"]) > 0]
     assert len(failed_health_clients) == 1
     assert failed_health_clients[0]["client"].is_closed is True
 
 
-def test_oh45_fast_attach_toggles_default_false_and_skip_steps(stack, tmp_path, monkeypatch):
+def test_oh45_fast_attach_toggles_default_false_and_skip_steps(
+    stack, tmp_path, monkeypatch
+):
     """OH-45: skip_ensure_working_dir and skip_version_check default False and skip independently."""
     assert AteEnvWorkspace.model_fields["skip_ensure_working_dir"].default is False
     assert AteEnvWorkspace.model_fields["skip_version_check"].default is False
