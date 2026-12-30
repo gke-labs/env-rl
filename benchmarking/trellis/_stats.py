@@ -323,7 +323,8 @@ def evaluate_diagnostic_profile(
     arm_runs: Mapping[str, str],
     arm_orphans: Mapping[str, int],
     arm_passing: Mapping[str, bool],
-    arm_infra_fault_counts: Mapping[str, int] | None = None,
+    arm_infra_fault_counts: Mapping[str, int | None] | None = None,
+    arm_observed_nodes: Mapping[str, Sequence[str]] | None = None,
 ) -> CheckResult:
     """Validate diagnostic fault-injection profile and zero-escape invariants (TB-7)."""
     if not isinstance(diagnostic_doc, Mapping):
@@ -408,8 +409,13 @@ def evaluate_diagnostic_profile(
                 if not arm_passing.get(ctrl_arm, False):
                     failures.append(f"control arm {ctrl_arm!r} ({cid}) did not pass")
                 if arm_infra_fault_counts is not None:
-                    ctrl_faults = arm_infra_fault_counts.get(ctrl_arm, 0)
-                    if ctrl_faults != 0:
+                    ctrl_faults = arm_infra_fault_counts.get(ctrl_arm)
+                    if ctrl_faults is None:
+                        failures.append(
+                            f"control arm {ctrl_arm!r} ({cid}) missing fault_classification "
+                            "evidence (cannot assume zero infra faults)"
+                        )
+                    elif ctrl_faults != 0:
                         failures.append(
                             f"control arm {ctrl_arm!r} ({cid}) has {ctrl_faults} infra faults"
                         )
@@ -419,6 +425,40 @@ def evaluate_diagnostic_profile(
                 "control_run_ids must be distinct from fault arm run IDs "
                 "(all staged arms listed as controls)"
             )
+        elif seen_ctrl:
+            ctrl_arms = {run_to_arm[cid] for cid in seen_ctrl if cid in run_to_arm}
+            fault_arms = [a for a in sorted(arm_runs.keys()) if a not in ctrl_arms]
+            if arm_observed_nodes is not None and isinstance(target_nodes, list):
+                fault_nodes: set[str] = set()
+                for fa in fault_arms:
+                    fault_nodes.update(arm_observed_nodes.get(fa, ()))
+                unknown_nodes = sorted(
+                    n
+                    for n in target_nodes
+                    if isinstance(n, str) and n.strip() and n not in fault_nodes
+                )
+                if unknown_nodes:
+                    failures.append(
+                        f"target_nodes {unknown_nodes} not present in fault arm observed cache nodes "
+                        f"{sorted(fault_nodes)}"
+                    )
+            if arm_infra_fault_counts is not None:
+                missing_fc = [
+                    fa for fa in fault_arms if arm_infra_fault_counts.get(fa) is None
+                ]
+                if missing_fc:
+                    failures.append(
+                        f"fault arm(s) {missing_fc} missing fault_classification evidence"
+                    )
+                else:
+                    actual_faults = sum(
+                        int(arm_infra_fault_counts[fa] or 0) for fa in fault_arms
+                    )
+                    if is_strict_int(obs_faults) and actual_faults != obs_faults:
+                        failures.append(
+                            f"diagnostic observed_infra_faults ({obs_faults}) != "
+                            f"fault arm fault_classification infra_dropped ({actual_faults})"
+                        )
 
     if failures:
         return CheckResult(
@@ -512,10 +552,22 @@ def evaluate_paired_ratio_gate(
         return CheckResult(key=key, status="BLOCKED", detail=err or "invalid blocks")
 
     n = len(pairs)
-    # Compute log ratios in log space: log(c) - log(b) avoids c/b underflow/overflow.
-    log_ratios = [math.log(c) - math.log(b) for _, c, b in pairs]
+    # Use direct c/b when finite positive (avoids 1-ULP log(c)-log(b) drift at exact boundaries
+    # like 105/100 == 1.05), falling back to log(c) - log(b) on underflow/overflow.
+    log_ratios: list[float] = []
+    direct_ratios: list[float] = []
+    all_direct_ok = True
+    for _, c, b in pairs:
+        ratio = c / b
+        if ratio > 0.0 and math.isfinite(ratio):
+            log_ratios.append(math.log(ratio))
+            direct_ratios.append(ratio)
+        else:
+            log_ratios.append(math.log(c) - math.log(b))
+            all_direct_ok = False
     mean_lr = sum(log_ratios) / n
-    max_lr = math.log(float(max_ratio))
+    max_ratio_f = float(max_ratio)
+    max_lr = math.log(max_ratio_f)
 
     if n < 2:
         try:
@@ -539,16 +591,24 @@ def evaluate_paired_ratio_gate(
     upper_lr = mean_lr + t_crit * se_lr
 
     try:
-        geom_mean = math.exp(mean_lr)
-        upper_ratio = math.exp(upper_lr)
+        if all_direct_ok and sd_lr == 0.0 and len(set(direct_ratios)) == 1:
+            geom_mean = direct_ratios[0]
+            upper_ratio = direct_ratios[0]
+        else:
+            geom_mean = math.exp(mean_lr)
+            upper_ratio = math.exp(upper_lr)
     except OverflowError:
         return CheckResult(key=key, status="BLOCKED", detail="ratio exponent overflow")
 
     if not math.isfinite(geom_mean) or not math.isfinite(upper_ratio):
         return CheckResult(key=key, status="BLOCKED", detail="non-finite ratio bound")
 
-    point_ok = mean_lr < max_lr if strict_less else mean_lr <= max_lr + 1e-15
-    upper_ok = upper_lr < max_lr if strict_less else upper_lr <= max_lr + 1e-15
+    if all_direct_ok and sd_lr == 0.0 and len(set(direct_ratios)) == 1:
+        point_ok = geom_mean < max_ratio_f if strict_less else geom_mean <= max_ratio_f
+        upper_ok = point_ok
+    else:
+        point_ok = mean_lr < max_lr if strict_less else mean_lr <= max_lr + 1e-15
+        upper_ok = upper_lr < max_lr if strict_less else upper_lr <= max_lr + 1e-15
     op_str = "<" if strict_less else "<="
 
     metrics: dict[str, Any] = {

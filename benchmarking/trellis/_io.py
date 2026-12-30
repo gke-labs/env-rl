@@ -34,10 +34,10 @@ HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB bounded-chunk reads
 
 # Strict RFC 3339 date-time (1..9 fractional digits supported on Python 3.10..3.13).
 _RFC3339_RE = re.compile(
-    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
+    r"\A(?P<date>\d{4}-\d{2}-\d{2})[Tt ]"
     r"(?P<time>\d{2}:\d{2}:\d{2})"
     r"(?:\.(?P<frac>\d{1,9}))?"
-    r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
+    r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})\Z"
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -109,7 +109,7 @@ def parse_rfc3339(val: Any) -> datetime.datetime | None:
     """Parse strict RFC 3339 / RFC 3339Nano timestamp across Python 3.10..3.13."""
     if not isinstance(val, str):
         return None
-    m = _RFC3339_RE.match(val)
+    m = _RFC3339_RE.fullmatch(val)
     if m is None:
         return None
     frac = m.group("frac")

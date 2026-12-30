@@ -289,7 +289,8 @@ def main(argv: list[str] | None = None) -> int:
         arm_passing: dict[str, bool] = {}
         arm_runs: dict[str, str] = {}
         arm_orphans: dict[str, int] = {}
-        arm_infra_faults: dict[str, int] = {}
+        arm_infra_faults: dict[str, int | None] = {}
+        arm_observed_nodes: dict[str, list[str]] = {}
         bundle_has_traces = False
 
         for arm in sorted(arm_meta.keys()):
@@ -297,6 +298,9 @@ def main(argv: list[str] | None = None) -> int:
             arm_dir: Path = meta["arm_dir"]
             cache_res = verify_cache_state(arm_dir, arm=arm, cache_mode=args.cache_mode)
             checks.append(cache_res)
+            obs_nodes = cache_res.metrics.get("observed_nodes")
+            if isinstance(obs_nodes, list):
+                arm_observed_nodes[arm] = list(obs_nodes)
 
             schema_res, recon_res, ev_sum = verify_events_and_traces(
                 arm_dir,
@@ -371,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
                 arm_orphans=arm_orphans,
                 arm_passing=arm_passing,
                 arm_infra_fault_counts=arm_infra_faults,
+                arm_observed_nodes=arm_observed_nodes,
             )
             checks.append(diag_res)
 
@@ -417,7 +422,11 @@ def main(argv: list[str] | None = None) -> int:
         report_passed = False
         if args.report_md is not None:
             rep_text, report_sha = read_report_markdown(args.report_md)
-            lint_res = lint_report_against_ssot(rep_text, ssot)
+            lint_res = lint_report_against_ssot(
+                rep_text,
+                ssot,
+                require_run_ids=sorted(r for r in arm_runs.values() if r),
+            )
             checks.append(lint_res)
             report_passed = lint_res.status == "PASS"
 

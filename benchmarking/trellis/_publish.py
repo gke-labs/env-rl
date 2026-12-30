@@ -479,7 +479,9 @@ def lint_report_against_ssot(
             # Explicit percent scaling: if visible has '%', compare vis/100 against actual.
             vis_val = vis_raw / 100.0 if has_pct else vis_raw
             # Direct comparison against actual (no chained double-tolerance).
-            if abs(tag_val - actual_f) > tolerance:
+            if mkey in seen_tags:
+                errors.append(f"line {line_no}: duplicate SSOT tag for metric {mkey!r}")
+            elif abs(tag_val - actual_f) > tolerance:
                 errors.append(
                     f"line {line_no}: tag {mkey}={tag_val} drifts from SSOT {actual_f}"
                 )
@@ -489,7 +491,7 @@ def lint_report_against_ssot(
                     f"(={vis_val}) for {mkey!r} drifts from SSOT {actual_f}"
                 )
             else:
-                seen_tags[mkey] = seen_tags.get(mkey, 0) + 1
+                seen_tags[mkey] = 1
 
     # Every metric in ssot["metrics"] must be tagged in the report.
     missing_metrics = sorted(k for k in metrics if k not in seen_tags)

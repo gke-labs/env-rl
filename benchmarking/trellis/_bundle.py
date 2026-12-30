@@ -414,10 +414,12 @@ def verify_expected_arms(
         seen_dirs.add(resolved)
 
         rep_path = arm_dir / "report.json"
-        try:
-            rep = load_json_file(rep_path, label=f"arms/{arm}/report.json")
-        except InputFormatError as exc:
-            errors.append(str(exc))
+        if not rep_path.exists():
+            errors.append(f"arms/{arm}/report.json: missing required report.json")
+            continue
+        rep = load_json_file(rep_path, label=f"arms/{arm}/report.json")
+        if not isinstance(rep, Mapping):
+            errors.append(f"arms/{arm}/report.json: report.json must be a JSON object")
             continue
 
         rep_errs, rep_info = _validate_bench_artifact_report(
@@ -426,13 +428,14 @@ def verify_expected_arms(
         errors.extend(rep_errs)
 
         run_id = rep_info.get("run")
-        if run_id:
-            if run_id in seen_runs:
+        for candidate_run in sorted(rep_info.get("allowed_runs", set())):
+            if candidate_run in seen_runs:
                 errors.append(
-                    f"arms/{arm}: duplicate report.run {run_id!r} (already used by {seen_runs[run_id]!r})"
+                    f"arms/{arm}: duplicate report run {candidate_run!r} "
+                    f"(already used by {seen_runs[candidate_run]!r})"
                 )
             else:
-                seen_runs[run_id] = arm
+                seen_runs[candidate_run] = arm
 
         # Cross-check optional run_window.json and measurements.json run_id.
         for opt_name, schema_name in (
@@ -498,7 +501,7 @@ def verify_expected_arms(
 
 
 def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str, Any]]:
-    """Parse Prometheus text node cache snapshot into per-node metrics."""
+    """Parse Prometheus text node cache snapshot (tab-prefixed k8s/script and labeled forms)."""
     nodes: dict[str, dict[str, Any]] = {}
     with open_regular_rb(path) as fh:
         raw_bytes = fh.read()
@@ -508,10 +511,25 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
         raise InputFormatError(f"{label}: invalid UTF-8: {exc}") from exc
 
     for line_no, raw_line in enumerate(text.split("\n"), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not raw_line.strip():
             continue
-        m = _PROM_LINE_RE.match(line)
+        tab_node: str | None = None
+        metric_part = raw_line.strip()
+        if "\t" in raw_line:
+            prefix_node, rest = raw_line.split("\t", 1)
+            prefix_node = prefix_node.strip()
+            rest_stripped = rest.strip()
+            if prefix_node and not prefix_node.startswith("#"):
+                tab_node = prefix_node
+                if rest_stripped.startswith("#"):
+                    nodes.setdefault(
+                        tab_node, {"hits": 0, "misses": 0, "errors": 0, "bytes_used": 0}
+                    )
+                    continue
+                metric_part = rest_stripped
+        if not metric_part or metric_part.startswith("#"):
+            continue
+        m = _PROM_LINE_RE.match(metric_part)
         if m is None:
             continue
         name = m.group("name")
@@ -529,22 +547,33 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
                 f"{label}:{line_no}: non-finite or negative value {val_str!r}"
             )
 
-        node = labels.get("node") or labels.get("instance") or ""
+        node = tab_node or labels.get("node") or labels.get("instance") or ""
         if not node:
             continue
         rec = nodes.setdefault(
             node, {"hits": 0, "misses": 0, "errors": 0, "bytes_used": 0}
         )
         if name == "ate_imagecache_requests_total":
-            outcome = labels.get("outcome", "")
+            if val_f != int(val_f):
+                raise InputFormatError(
+                    f"{label}:{line_no}: counter {name} must be an integer, got {val_str!r}"
+                )
+            val_i = int(val_f)
+            outcome = (
+                labels.get("outcome") or labels.get("ate_imagecache_outcome") or ""
+            )
             if outcome == "hit":
-                rec["hits"] += int(round(val_f))
+                rec["hits"] += val_i
             elif outcome == "miss":
-                rec["misses"] += int(round(val_f))
+                rec["misses"] += val_i
             elif outcome == "error":
-                rec["errors"] += int(round(val_f))
+                rec["errors"] += val_i
         elif name == "ate_imagecache_bytes_used":
-            rec["bytes_used"] = int(round(val_f))
+            if val_f != int(val_f):
+                raise InputFormatError(
+                    f"{label}:{line_no}: gauge {name} must be an integer, got {val_str!r}"
+                )
+            rec["bytes_used"] = int(val_f)
         elif name == "process_start_time_seconds":
             rec["process_start_time_seconds"] = val_f
 
@@ -586,17 +615,22 @@ def _load_cache_snapshot(
                 raise InputFormatError(
                     f"{label}: nodes[{idx}] missing integer 'errors' counter (uncollected)"
                 )
-            for field in ("hits", "misses", "errors", "bytes_used"):
+            for field in ("hits", "misses", "errors"):
                 v = item.get(field)
                 if not is_strict_int(v) or v < 0:
                     raise InputFormatError(
                         f"{label}: nodes[{idx}].{field} must be int >= 0"
                     )
+            bytes_used = item.get("bytes_used", 0)
+            if not is_strict_int(bytes_used) or bytes_used < 0:
+                raise InputFormatError(
+                    f"{label}: nodes[{idx}].bytes_used must be int >= 0 when present"
+                )
             out[node] = {
                 "hits": item["hits"],
                 "misses": item["misses"],
                 "errors": item["errors"],
-                "bytes_used": item["bytes_used"],
+                "bytes_used": bytes_used,
             }
         if not out:
             raise InputFormatError(f"{label}: nodes list is empty")
@@ -632,8 +666,14 @@ def _verify_preflight_coverage(
     if doc.get("complete") is not True:
         errors.append(f"{label}: top-level complete must be true")
 
+    seen_goldens: set[tuple[str, str]] = set()
     for g_idx, golden in enumerate(doc.get("goldens", [])):
         if isinstance(golden, Mapping):
+            g_key = (str(golden.get("image", "")), str(golden.get("base_template", "")))
+            if g_key in seen_goldens:
+                errors.append(f"{label}: duplicate goldens entry {g_key!r}")
+            else:
+                seen_goldens.add(g_key)
             state = golden.get("state")
             if state not in ("ready", "none"):
                 errors.append(
@@ -644,7 +684,15 @@ def _verify_preflight_coverage(
 
     domains = doc.get("domains", [])
     union_nodes_seen: set[str] = set()
+    seen_domains: set[str] = set()
     for d_idx, dom in enumerate(domains):
+        d_name = str(dom.get("name", ""))
+        if d_name in seen_domains:
+            errors.append(f"{label}: duplicate domain {d_name!r}")
+        else:
+            seen_domains.add(d_name)
+        if dom.get("complete") is not True:
+            errors.append(f"{label}: domains[{d_idx}].complete must be true")
         d_nodes = dom.get("nodes_seen", [])
         if len(d_nodes) != len(set(d_nodes)):
             errors.append(f"{label}: domains[{d_idx}].nodes_seen contains duplicates")
@@ -657,7 +705,17 @@ def _verify_preflight_coverage(
                     f"{label}: domains[{d_idx}].complete={dom.get('complete')} "
                     f"disagrees with len(nodes_seen)={len(set(d_nodes))} >= nodes={wanted_nodes}"
                 )
+        seen_images: set[tuple[str, str]] = set()
         for i_idx, img in enumerate(dom.get("images", [])):
+            img_key = (str(img.get("image", "")), str(img.get("base_template", "")))
+            if img_key in seen_images:
+                errors.append(f"{label}: domains[{d_idx}] duplicate image {img_key!r}")
+            else:
+                seen_images.add(img_key)
+            if img.get("complete") is not True:
+                errors.append(
+                    f"{label}: domains[{d_idx}].images[{i_idx}].complete must be true"
+                )
             # undeleted_probes must be absent or an empty list of strings.
             if "undeleted_probes" in img:
                 up = img["undeleted_probes"]
@@ -888,6 +946,7 @@ def verify_cache_state(
 
     metrics = {
         "nodes": len(before_nodes),
+        "observed_nodes": sorted(before_nodes),
         "hits_delta": hits_delta,
         "misses_delta": misses_delta,
         "errors_delta": errors_delta,
@@ -945,11 +1004,15 @@ def _is_untraced_go_arm(arm: str, *, trace_captured: bool) -> bool:
     )
 
 
-def _run_matches_arm(row_run: str, allowed_runs: set[str]) -> bool:
+def _run_matches_arm(
+    row_run: str, allowed_runs: set[str], *, allow_reap_prefix: bool = False
+) -> bool:
     if row_run in allowed_runs:
         return True
-    # Multi-shard arms: reap writes common prefix <prefix> for <prefix>-r2e, <prefix>-swe.
-    return any(r.startswith(f"{row_run}-") for r in allowed_runs)
+    if not allow_reap_prefix or len(allowed_runs) < 2:
+        return False
+    # Multi-shard arms: reap writes common prefix <prefix> shared by all shard runs (<prefix>-*).
+    return all(r.startswith(f"{row_run}-") for r in allowed_runs)
 
 
 def _validate_trace_row(row: Mapping[str, Any], *, label: str) -> list[str]:
@@ -987,11 +1050,21 @@ def _validate_trace_row(row: Mapping[str, Any], *, label: str) -> list[str]:
         errs.append(f"{label}: step must be int >= 0")
     if "bytes" in row and (not is_strict_int(row["bytes"]) or row["bytes"] < 0):
         errs.append(f"{label}: bytes must be int >= 0")
+    if "worker" in row and not isinstance(row["worker"], str):
+        errs.append(f"{label}: worker must be string")
+    if "tags" in row:
+        tags = row["tags"]
+        if not isinstance(tags, Mapping) or not all(
+            isinstance(tk, str) and isinstance(tv, str) for tk, tv in tags.items()
+        ):
+            errs.append(
+                f"{label}: tags must be an object mapping string keys to string values"
+            )
     return errs
 
 
 def _validate_event_row(row: Mapping[str, Any], *, label: str) -> list[str]:
-    """Validate Event row against v1/event.schema.json (allowing omitted schema_version)."""
+    """Validate Event row against v1/event.schema.json plus Go event.go semantic checks."""
     if "schema_version" in row:
         if row["schema_version"] != "v1":
             return [f"{label}: event.schema_version must be 'v1' when present"]
@@ -1002,7 +1075,35 @@ def _validate_event_row(row: Mapping[str, Any], *, label: str) -> list[str]:
         validate_v1_schema(check_obj, "event")
     except Exception as exc:
         return [f"{label}: v1 event schema error: {exc}"]
-    return []
+
+    errs: list[str] = []
+    if not is_rfc3339(row.get("ts")):
+        errs.append(
+            f"{label}: event.ts must be valid RFC3339Nano, got {row.get('ts')!r}"
+        )
+    if not isinstance(row.get("run"), str) or not row["run"].strip():
+        errs.append(f"{label}: event.run must be a non-blank string")
+    if not isinstance(row.get("event"), str) or not row["event"].strip():
+        errs.append(f"{label}: event.event must be a non-blank string")
+    if not is_finite_number(row.get("dur_ms")) or float(row["dur_ms"]) < 0:
+        errs.append(f"{label}: event.dur_ms must be a finite number >= 0")
+    for num_field in (
+        "slot_wait_ms",
+        "size_mb",
+        "working_set_hit_rate",
+        "prefetch_lead_margin_ms",
+        "release_overlap_ms",
+    ):
+        if num_field in row and (
+            not is_finite_number(row[num_field]) or float(row[num_field]) < 0
+        ):
+            errs.append(f"{label}: event.{num_field} must be a finite number >= 0")
+    metrics = row.get("metrics")
+    if isinstance(metrics, Mapping):
+        for mk, mv in metrics.items():
+            if not is_finite_number(mv):
+                errs.append(f"{label}: event.metrics[{mk!r}] must be a finite number")
+    return errs
 
 
 def verify_events_and_traces(
@@ -1022,7 +1123,7 @@ def verify_events_and_traces(
         "logical_failed": 0,
         "raw_tasks": 0,
         "raw_failed": 0,
-        "infra_fault_count": 0,
+        "infra_fault_count": None,
     }
 
     event_files = find_event_files(arm_dir)
@@ -1091,12 +1192,17 @@ def verify_events_and_traces(
                 if errs:
                     schema_errors.extend(errs)
                     continue
+                ev_type = row.get("event", "")
                 ev_run = row.get("run", "")
-                if not _run_matches_arm(ev_run, allowed_runs):
+                allow_prefix = (
+                    ev_type in ("reap", "delete") and rel_ef == "events/reap.jsonl"
+                )
+                if not _run_matches_arm(
+                    ev_run, allowed_runs, allow_reap_prefix=allow_prefix
+                ):
                     recon_errors.append(
                         f"{elabel}:{line_no}: event run {ev_run!r} not in arm runs {sorted(allowed_runs)}"
                     )
-                ev_type = row.get("event", "")
                 if ev_type == "reap":
                     reap_events.append(row)
                 elif ev_type == "task":
@@ -1152,16 +1258,23 @@ def verify_events_and_traces(
         )
 
     # Reconcile reap events against report.reap_seen / reap_failed / orphan_count.
+    if report.get("reap_seen") is True and not reap_events:
+        recon_errors.append(
+            f"arms/{arm}: report.reap_seen is true but no reap event found in events"
+        )
     if reap_events:
         any_reap_failed = any(not bool(r.get("ok")) for r in reap_events)
-        max_orphans = max(
-            (
-                r.get("orphan_count", 0)
-                for r in reap_events
-                if is_strict_int(r.get("orphan_count", 0))
-            ),
-            default=0,
-        )
+        orphan_vals: list[int] = [0]
+        for r in reap_events:
+            top_o = r.get("orphan_count")
+            if is_strict_int(top_o):
+                orphan_vals.append(top_o)
+            rm = r.get("metrics")
+            if isinstance(rm, Mapping) and "orphan_count" in rm:
+                mo = rm["orphan_count"]
+                if is_finite_number(mo) and float(mo) == int(float(mo)):
+                    orphan_vals.append(int(float(mo)))
+        max_orphans = max(orphan_vals)
         if any_reap_failed != bool(report.get("reap_failed", False)):
             recon_errors.append(
                 f"arms/{arm}: reap event ok=false disagrees with report.reap_failed"
@@ -1172,7 +1285,7 @@ def verify_events_and_traces(
                 f"report.orphan_count ({report.get('orphan_count', 0)})"
             )
 
-    # Reconcile optional report.jobs when terminal task events carry job labels.
+    # Reconcile optional report.jobs in both directions with strict int checks.
     rep_jobs = report.get("jobs")
     if raw_tasks_by_job:
         if not isinstance(rep_jobs, Mapping):
@@ -1183,34 +1296,82 @@ def verify_events_and_traces(
         else:
             for job_name, ev_cnt in sorted(raw_tasks_by_job.items()):
                 jentry = rep_jobs.get(job_name)
-                if not isinstance(jentry, Mapping) or jentry.get("tasks") != ev_cnt:
-                    got = jentry.get("tasks") if isinstance(jentry, Mapping) else None
+                got = jentry.get("tasks") if isinstance(jentry, Mapping) else None
+                if (
+                    not isinstance(jentry, Mapping)
+                    or not is_strict_int(got)
+                    or got != ev_cnt
+                ):
                     recon_errors.append(
-                        f"arms/{arm}: job {job_name!r} task events ({ev_cnt}) != report.jobs ({got})"
+                        f"arms/{arm}: job {job_name!r} task events ({ev_cnt}) != report.jobs ({got!r})"
+                    )
+            extra_jobs = sorted(set(rep_jobs.keys()) - set(raw_tasks_by_job.keys()))
+            for job_name in extra_jobs:
+                jentry = rep_jobs[job_name]
+                got = jentry.get("tasks") if isinstance(jentry, Mapping) else None
+                if (
+                    not isinstance(jentry, Mapping)
+                    or not is_strict_int(got)
+                    or got != 0
+                ):
+                    recon_errors.append(
+                        f"arms/{arm}: unmatched report.jobs[{job_name!r}].tasks={got!r}"
                     )
     elif isinstance(rep_jobs, Mapping):
         for job_name, jentry in sorted(rep_jobs.items()):
-            if isinstance(jentry, Mapping) and jentry.get("tasks", 0) != 0:
+            got = jentry.get("tasks", 0) if isinstance(jentry, Mapping) else None
+            if not isinstance(jentry, Mapping) or not is_strict_int(got) or got != 0:
                 recon_errors.append(
-                    f"arms/{arm}: report.jobs[{job_name!r}].tasks={jentry.get('tasks')} "
+                    f"arms/{arm}: report.jobs[{job_name!r}].tasks={got!r} "
                     "has no matching job-labelled task events"
                 )
 
-    # Reconcile fault_classification when present.
+    # Reconcile fault_classification when present (schema/report.go:356-407).
     fc = report.get("fault_classification")
-    if isinstance(fc, Mapping):
-        t1 = fc.get("tier1_before_episode", 0)
-        t2 = fc.get("tier2_policy", 0)
-        t3 = fc.get("tier3_during_episode", 0)
-        if not all(is_strict_int(x) and x >= 0 for x in (t1, t2, t3)):
-            recon_errors.append(
-                f"arms/{arm}: fault_classification tier counts must be int >= 0"
-            )
+    if fc is not None:
+        if not isinstance(fc, Mapping):
+            recon_errors.append(f"arms/{arm}: fault_classification must be an object")
         else:
-            summary["infra_fault_count"] = t1 + t3
-            if t1 + t2 + t3 > raw_tasks:
+            all_rollouts = fc.get("all_rollouts")
+            infra_dropped = fc.get("infra_dropped")
+            t1 = fc.get("tier1_dropped")
+            t2 = fc.get("tier2_policy")
+            t3 = fc.get("tier3_dropped")
+            recovered = fc.get("recovered_retries", 0)
+            post_errs = fc.get("post_rollout_errors", 0)
+            rate = fc.get("infra_fault_rate")
+            target = fc.get("target_rate")
+            meets = fc.get("meets_target")
+
+            int_fields = (all_rollouts, infra_dropped, t1, t2, t3, recovered, post_errs)
+            if not all(is_strict_int(x) and x >= 0 for x in int_fields):
                 recon_errors.append(
-                    f"arms/{arm}: fault_classification total ({t1 + t2 + t3}) > raw_tasks ({raw_tasks})"
+                    f"arms/{arm}: fault_classification counts must be int >= 0 "
+                    "(all_rollouts, infra_dropped, tier1_dropped, tier2_policy, tier3_dropped)"
+                )
+            else:
+                if infra_dropped != t1 + t3:
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification.infra_dropped ({infra_dropped}) != "
+                        f"tier1_dropped ({t1}) + tier3_dropped ({t3})"
+                    )
+                if t1 + t2 + t3 > all_rollouts:
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification drops ({t1 + t2 + t3}) > "
+                        f"all_rollouts ({all_rollouts})"
+                    )
+                summary["infra_fault_count"] = infra_dropped
+            if not is_finite_number(rate) or float(rate) < 0:
+                recon_errors.append(
+                    f"arms/{arm}: fault_classification.infra_fault_rate must be finite >= 0"
+                )
+            if not is_finite_number(target) or float(target) <= 0:
+                recon_errors.append(
+                    f"arms/{arm}: fault_classification.target_rate must be finite > 0"
+                )
+            if not isinstance(meets, bool):
+                recon_errors.append(
+                    f"arms/{arm}: fault_classification.meets_target must be bool"
                 )
 
     schema_res = CheckResult(

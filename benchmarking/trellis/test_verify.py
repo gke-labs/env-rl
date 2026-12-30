@@ -1003,7 +1003,31 @@ class TestTrellisVerify(unittest.TestCase):
             )
             self.assertEqual(res_diag_bad.status, "FAIL")
             rep_f["validity"]["reasons"] = [r4_reason]
+            rep_f["fault_classification"] = {
+                "all_rollouts": 2,
+                "infra_dropped": 2,
+                "tier1_dropped": 1,
+                "tier2_policy": 0,
+                "tier3_dropped": 1,
+                "recovered_retries": 0,
+                "infra_fault_rate": 1.0,
+                "target_rate": 0.02,
+                "meets_target": False,
+            }
             _write_json(root / "arms" / "fault-arm" / "report.json", rep_f)
+            rep_c = json.loads((root / "arms" / "ctrl-arm" / "report.json").read_text())
+            rep_c["fault_classification"] = {
+                "all_rollouts": 2,
+                "infra_dropped": 0,
+                "tier1_dropped": 0,
+                "tier2_policy": 0,
+                "tier3_dropped": 0,
+                "recovered_retries": 0,
+                "infra_fault_rate": 0.0,
+                "target_rate": 0.02,
+                "meets_target": True,
+            }
+            _write_json(root / "arms" / "ctrl-arm" / "report.json", rep_c)
 
             good_diag = {
                 "fault_name": "node-kill",
@@ -1390,7 +1414,8 @@ class TestTrellisVerify(unittest.TestCase):
             )
             report_path = Path(td) / "REPORT.md"
             report_path.write_text(
-                "# Benchmark Report\n\nAll arms verified.\n", encoding="utf-8"
+                "# Benchmark Report\n\nRun: run-py\nAll arms verified.\n",
+                encoding="utf-8",
             )
             ssot_out = Path(td) / "ssot.json"
 
@@ -1490,6 +1515,360 @@ class TestTrellisVerify(unittest.TestCase):
             self.assertIn(
                 "trellis", text, f"{rel_path} missing benchmarking/trellis wiring"
             )
+
+    def test_regressions_prom_fault_classification_edges_and_mutations(self) -> None:
+        # 1. Tab-prefixed .prom (sample-node-cache.sh / measure/k8s.go), sampled-empty node,
+        #    ate_imagecache_outcome label, fractional counter rejection, optional JSON bytes_used.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arm = _make_arm(
+                root, "prom-tab", run_id="run-pt", cache_mode="truly_hot", use_prom=True
+            )
+            tab_before = (
+                "n1\t# sampled 1700000000.000\n"
+                'n1\tate_imagecache_requests_total{ate_imagecache_outcome="hit"} 2\n'
+                'n1\tate_imagecache_requests_total{outcome="miss"} 0\n'
+                'n1\tate_imagecache_requests_total{outcome="error"} 0\n'
+                "n1\tprocess_start_time_seconds 1700000000\n"
+                "n2\t# sampled 1700000000.000\n"
+            )
+            tab_after = (
+                "n1\t# sampled 1700000010.000\n"
+                'n1\tate_imagecache_requests_total{ate_imagecache_outcome="hit"} 5\n'
+                'n1\tate_imagecache_requests_total{outcome="miss"} 0\n'
+                'n1\tate_imagecache_requests_total{outcome="error"} 0\n'
+                "n1\tprocess_start_time_seconds 1700000000\n"
+                "n2\t# sampled 1700000010.000\n"
+            )
+            (arm / "cache_before.prom").write_text(tab_before, encoding="utf-8")
+            (arm / "cache_after.prom").write_text(tab_after, encoding="utf-8")
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm, arm="prom-tab", cache_mode="truly_hot"
+                ).status,
+                "PASS",
+            )
+            # Fractional counter rejected.
+            (arm / "cache_after.prom").write_text(
+                tab_after.replace("} 5", "} 5.5"), encoding="utf-8"
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm, arm="prom-tab", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+            # Optional bytes_used in JSON cache snapshot passes.
+            (arm / "cache_before.prom").unlink()
+            (arm / "cache_after.prom").unlink()
+            cb = _make_node_cache_json(["n1", "n2"], hits=1, misses=0, errors=0)
+            ca = _make_node_cache_json(["n1", "n2"], hits=3, misses=0, errors=0)
+            for node_obj in cb["nodes"] + ca["nodes"]:
+                del node_obj["bytes_used"]
+            _write_json(arm / "cache_before.json", cb)
+            _write_json(arm / "cache_after.json", ca)
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm, arm="prom-tab", cache_mode="truly_hot"
+                ).status,
+                "PASS",
+            )
+
+            # Duplicate preflight golden / domain / image and incomplete domain/image all fail.
+            for mutate_pf in (
+                lambda d: d["goldens"].append(dict(d["goldens"][0])),
+                lambda d: d["domains"].append(dict(d["domains"][0])),
+                lambda d: d["domains"][0]["images"].append(
+                    dict(d["domains"][0]["images"][0])
+                ),
+                lambda d: d["domains"][0].__setitem__("complete", False),
+                lambda d: d["domains"][0]["images"][0].__setitem__("complete", False),
+            ):
+                pf = _make_preflight_coverage(["n1", "n2"])
+                mutate_pf(pf)
+                _write_json(arm / "preflight-coverage.json", pf)
+                self.assertEqual(
+                    verify.verify_cache_state(
+                        arm, arm="prom-tab", cache_mode="truly_hot"
+                    ).status,
+                    "FAIL",
+                )
+
+        # 2. Exact zero-variance boundary T6 (105/100 == 1.05, strict_less=True) -> FAIL,
+        #    plus T4 point-pass / upper-fail -> INCONCLUSIVE, and extra baseline block_id -> BLOCKED.
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T6",
+                {str(i): 105 for i in range(5)},
+                {str(i): 100 for i in range(5)},
+                max_ratio=1.05,
+                strict_less=True,
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T4",
+                {"b0": 7.0, "b1": 12.0, "b2": 9.0, "b3": 11.5, "b4": 9.5},
+                {"b0": 10.0, "b1": 10.0, "b2": 10.0, "b3": 10.0, "b4": 10.0},
+                max_ratio=1.0,
+            ).status,
+            "INCONCLUSIVE",
+        )
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T4",
+                {"b0": 9.0, "b1": 9.0},
+                {"b0": 10.0, "b1": 10.0, "b2": 10.0},
+                max_ratio=1.0,
+            ).status,
+            "BLOCKED",
+        )
+
+        # 3. Trailing newline rejected in is_rfc3339; event ts="invalid", blank event, 1e400 rejected.
+        self.assertFalse(verify.is_rfc3339("2026-12-30T00:00:00Z\n"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arm = _make_arm(root, "py-ev", run_id="run-ev")
+            rep = json.loads((arm / "report.json").read_text())
+
+            # Remove all reap events while reap_seen=true -> FAIL.
+            _write_jsonl(
+                arm / "events" / "r2e.jsonl",
+                [
+                    r
+                    for r in (
+                        json.loads(ln)
+                        for ln in (arm / "events" / "r2e.jsonl")
+                        .read_text()
+                        .splitlines()
+                    )
+                    if r["event"] != "reap"
+                ],
+            )
+            _, r_noreap, _ = verify.verify_events_and_traces(
+                arm,
+                arm="py-ev",
+                report=rep,
+                allowed_runs={"run-ev"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_noreap.status, "FAIL")
+
+            # Reap metrics.orphan_count=2 contradicts report.orphan_count=0 -> FAIL.
+            _write_jsonl(
+                arm / "events" / "reap.jsonl",
+                [
+                    {
+                        "ts": "2026-12-30T00:02:05Z",
+                        "run": "run-ev",
+                        "event": "reap",
+                        "dur_ms": 1.0,
+                        "ok": True,
+                        "metrics": {"orphan_count": 2},
+                    }
+                ],
+            )
+            _, r_m_orph, _ = verify.verify_events_and_traces(
+                arm,
+                arm="py-ev",
+                report=rep,
+                allowed_runs={"run-ev"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_m_orph.status, "FAIL")
+
+            # Unmatched report.jobs.new_job and float tasks=2.0 -> FAIL.
+            rep_extra_job = dict(
+                rep, jobs={"r2e": {"tasks": 2}, "new_job": {"tasks": 50}}
+            )
+            _, r_ej, _ = verify.verify_events_and_traces(
+                arm,
+                arm="py-ev",
+                report=rep_extra_job,
+                allowed_runs={"run-ev"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_ej.status, "FAIL")
+            rep_float_job = dict(rep, jobs={"r2e": {"tasks": 2.0}})
+            _, r_fj, _ = verify.verify_events_and_traces(
+                arm,
+                arm="py-ev",
+                report=rep_float_job,
+                allowed_runs={"run-ev"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_fj.status, "FAIL")
+
+            # Event ts="invalid", blank event, and raw trace tags=false / unknown raw op -> FAIL.
+            _write_jsonl(
+                arm / "events" / "bad.jsonl",
+                [
+                    {
+                        "ts": "invalid",
+                        "run": "run-ev",
+                        "event": "  ",
+                        "dur_ms": 1.0,
+                        "ok": True,
+                    }
+                ],
+            )
+            _write_jsonl(
+                arm / "traces" / "raw.jsonl",
+                [
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:01Z",
+                        "run": "run-ev",
+                        "env": "env-py-ev-1",
+                        "op": "unknown_raw_op",
+                        "worker": "w0",
+                        "tags": False,
+                        "dur_ms": 1.0,
+                        "ok": True,
+                    }
+                ],
+            )
+            s_bad, _, _ = verify.verify_events_and_traces(
+                arm,
+                arm="py-ev",
+                report=rep,
+                allowed_runs={"run-ev"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_bad.status, "FAIL")
+
+        # 4. Non-object report.json ([], null, 42) does not crash; malformed report.json exits 2;
+        #    cross-arm report.runs collision fails.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_arm(root, "arm-a", run_id="run-a", runs=["run-a", "run-shared"])
+            _make_arm(root, "arm-b", run_id="run-shared")
+            r_col, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b"])
+            self.assertEqual(r_col.status, "FAIL")
+
+            for raw_val in ("[]", "null", "42", '"str"'):
+                (root / "arms" / "arm-b" / "report.json").write_text(
+                    raw_val, encoding="utf-8"
+                )
+                rc_no, _, _ = _run_cli(
+                    [
+                        "--bundle-dir",
+                        str(root),
+                        "--profile",
+                        "standard",
+                        "--expected-arm",
+                        "arm-a",
+                        "--expected-arm",
+                        "arm-b",
+                        "--cache-mode",
+                        "truly_hot",
+                    ]
+                )
+                self.assertEqual(rc_no, 1)
+
+            (root / "arms" / "arm-b" / "report.json").write_text(
+                "{bad json", encoding="utf-8"
+            )
+            rc_mal, _, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "arm-a",
+                    "--expected-arm",
+                    "arm-b",
+                    "--cache-mode",
+                    "truly_hot",
+                ]
+            )
+            self.assertEqual(rc_mal, 2)
+
+        # 5. Diagnostic ghost-node, exp_min=0, missing fault_classification, and fault mismatch fail.
+        diag_base = {
+            "fault_name": "node-kill",
+            "target_nodes": ["ghost-node"],
+            "expected_infra_faults_min": 0,
+            "observed_infra_faults": 7,
+            "leaked_reward_zero": 0,
+            "leaked_task_errors": 0,
+            "leaked_valid_updates": 0,
+            "orphan_count": 0,
+            "control_run_ids": ["run-ctrl"],
+        }
+        r_ghost = verify.evaluate_diagnostic_profile(
+            diag_base,
+            arm_runs={"fault-arm": "run-fault", "ctrl-arm": "run-ctrl"},
+            arm_orphans={"fault-arm": 0, "ctrl-arm": 0},
+            arm_passing={"fault-arm": True, "ctrl-arm": True},
+            arm_infra_fault_counts={"fault-arm": 0, "ctrl-arm": None},
+            arm_observed_nodes={"fault-arm": ["n1", "n2"], "ctrl-arm": ["n1", "n2"]},
+        )
+        self.assertEqual(r_ghost.status, "FAIL")
+        self.assertIn("expected_infra_faults_min", r_ghost.detail)
+        self.assertIn("ghost-node", r_ghost.detail)
+        self.assertIn("missing fault_classification", r_ghost.detail)
+        self.assertIn("observed_infra_faults (7) != fault arm", r_ghost.detail)
+
+        # 6. Tampered md5_base64 only, unrelated symlink in bundle, empty report w/ empty metrics,
+        #    and duplicate SSOT metric tag all fail.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_arm(root, "py-arm", run_id="run-py")
+            prefix = "2026-12-30_qwen3.5-35b_r2e-gym_trellis_traced"
+            receipt = _build_gcs_receipt(root, prefix=prefix)
+            receipt["objects"][0]["md5_base64"] = "AAAAAAAAAAAAAAAAAAAAAA=="
+            bad_md5_p = _write_json(root / "bad_md5.json", receipt)
+            self.assertEqual(
+                verify.verify_gcs_receipt(root, bad_md5_p, bundle_has_traces=True)[
+                    0
+                ].status,
+                "FAIL",
+            )
+            good_p = _write_json(
+                root / "gcs_verification_receipt.json",
+                _build_gcs_receipt(root, prefix=prefix),
+            )
+            (root / "unrelated_link").symlink_to(
+                root / "arms" / "py-arm" / "report.json"
+            )
+            self.assertEqual(
+                verify.verify_gcs_receipt(root, good_p, bundle_has_traces=True)[
+                    0
+                ].status,
+                "FAIL",
+            )
+            (root / "unrelated_link").unlink()
+
+            # CLI --report-md missing arm run-py fails.
+            rep_md = Path(td) / "no_run.md"
+            rep_md.write_text("# Report\n\nNo run id mentioned.\n", encoding="utf-8")
+            rc_norun, _, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "py-arm",
+                    "--cache-mode",
+                    "truly_hot",
+                    "--report-md",
+                    str(rep_md),
+                ]
+            )
+            self.assertEqual(rc_norun, 1)
+
+        self.assertEqual(
+            verify.lint_report_against_ssot("", {"metrics": {}}).status, "FAIL"
+        )
+        dup_md = "0.5 <!-- ssot:m=0.5 -->\n0.5 <!-- ssot:m=0.5 -->\n"
+        self.assertEqual(
+            verify.lint_report_against_ssot(dup_md, {"metrics": {"m": 0.5}}).status,
+            "FAIL",
+        )
 
 
 if __name__ == "__main__":
