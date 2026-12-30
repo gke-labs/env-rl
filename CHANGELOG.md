@@ -2107,6 +2107,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 - `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
   non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
   #415).
+- `ate-env-guest`: a `WriteProcessInput` stream to a process that reads none of its stdin (pipe or
+  PTY) now returns within 1 s when its caller cancels or disconnects, also while it waits behind
+  another stream, and writes nothing after it returns. Before, the handler held the stdin lock until
+  the process read or exited, and a later close-input waited behind it. On a PTY whose terminal
+  input queue stays full for 500 ms, close-input now returns `DeadlineExceeded` and leaves stdin
+  open, so a later close-input can deliver EOT; before, it blocked (`WF-30`, Ref #415).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

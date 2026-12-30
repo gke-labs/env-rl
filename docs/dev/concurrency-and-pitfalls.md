@@ -66,17 +66,21 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `EPIPE`, `os.ErrClosed`) does not prove an exit: it can arrive before the slot release, or from a
   process that still runs. `Tracker.Signal` and `Tracker.WriteInput` then wait for `reap`
   (`waitReaped`) and return `ErrExited` only once `reap` has released the slot (`#25`), while
-  `Tracker.CloseInput` ignores `os.ErrClosed` when `cmd.Wait()` already closed the stdin pipe. After
-  `cmd.Wait()` reaps the leader, `Tracker.Signal` stops calling `syscall.Kill(-pid, sig)` once
-  `ESRCH` shows the process group is empty, so repeated signals during a long EOF wait do not hit a
-  reused PGID. If `reap` has not finished within `reapWaitTimeout` (a slow copy of the output into
-  the spool, a configured `OutputExitGrace` longer than `reapWaitTimeout`, or a
-  `wait_for_output_eof` wait bounded by the command timeout or unbounded when both timeouts are
-  zero), `WriteInput` returns `ErrStdinClosed` and `Signal` returns `nil` (nothing is left to
-  signal), as `GetProcess` still reports the process as running. `WriteInput` releases `stdinMu`
-  before it waits, because `reap` takes it before it closes `done`. `Tracker.Resize` waits the same
-  way when `ioctl` finds the PTY master closed (`os.ErrClosed`), and returns `nil` on the timeout
-  (`#37`).
+  `Tracker.CloseInput` ignores `os.ErrClosed` when `reap` already closed the stdin pipe after
+  `cmd.Wait()`. After `cmd.Wait()` reaps the leader, `Tracker.Signal` stops calling
+  `syscall.Kill(-pid, sig)` once `ESRCH` shows the process group is empty, so repeated signals
+  during a long EOF wait do not hit a reused PGID. If `reap` has not finished within
+  `reapWaitTimeout` (a slow copy of the output into the spool, a configured `OutputExitGrace` longer
+  than `reapWaitTimeout`, or a `wait_for_output_eof` wait bounded by the command timeout or
+  unbounded when both timeouts are zero), `WriteInput` returns `ErrStdinClosed` and `Signal` returns
+  `nil` (nothing is left to signal), as `GetProcess` still reports the process as running.
+  `WriteInput` releases the stdin token (`stdinLock`) before it waits, because `reap` takes it
+  before it closes `done`. `Tracker.Resize` waits the same way when `ioctl` finds the PTY master
+  closed (`os.ErrClosed`), and returns `nil` on the timeout (`#37`). The token is a channel, and the
+  write has a deadline that the caller's context sets when it ends, so a `WriteProcessInput` stream
+  to a process that reads none of its stdin returns within `reapWaitTimeout` of a cancel, whether it
+  waits for the token or for room in the pipe or the PTY (`WF-30`). `CloseInput` waits at most
+  `eotWaitTimeout` (500 ms) for room for EOT on a PTY.
 
 ## Server networking and Substrate boundaries
 
