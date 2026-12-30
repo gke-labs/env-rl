@@ -7,6 +7,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/openhands`: added attach sub-phase profiling (`AteEnvWorkspace.attach_timings` and
+  opt-in `ATE_ENV_ATTACH_TRACE_DIR` JSONL sidecar), adaptive `/health` polling backoff
+  `(0.05, 0.1, 0.25, 0.5, 1.0)` s (honoring numeric `Retry-After` on `503` up to `1.0` s) over a
+  pooled `httpx.Client`, and opt-in fast-attach toggles `skip_ensure_working_dir` and
+  `skip_version_check` (`OH-43` to `OH-45`, #410). `_wait_for_health` now reuses one pooled
+  `httpx.Client` (and one TLS context) per health wait rather than reloading TLS files on each poll.
 - `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
   `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
   through `BackendDriver`, track `shared=False` snapshots for teardown, and merge

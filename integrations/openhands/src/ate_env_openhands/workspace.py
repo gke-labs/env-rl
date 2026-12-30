@@ -157,6 +157,12 @@ ALIVE_PROBE_TIMEOUT = 5.0
 START_PROBE_TIMEOUT = 10.0
 # Adaptive retry backoff schedule in seconds for _wait_for_health (OH-44).
 ATTACH_POLL_BACKOFF_S: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0)
+# Maximum UTF-8 byte length of the redacted err field in attach trace records (OH-43).
+_ATTACH_TRACE_MAX_ERR_BYTES = 4096
+# Serializes append writes to openhands-attach-<pid>.jsonl across threads in one process.
+_ATTACH_TRACE_LOCK = threading.Lock()
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_ILLEGAL_HEADER_VALUE_RE = re.compile(r"Illegal header value b(['\"]).*?\1")
 
 # HTTP statuses that may come from either the proxy/router on a lost sandbox
 # or from the agent-server itself; text/plain answers (or empty 500s) are
@@ -365,6 +371,69 @@ def _new_env_id() -> str:
     return f"oh-{secrets.token_hex(6)}"
 
 
+def _validate_attach_trace_dir() -> str:
+    """Return stripped ATE_ENV_ATTACH_TRACE_DIR and reject overlap with ATE_ENV_TRACE_DIR."""
+    attach_dir = os.environ.get("ATE_ENV_ATTACH_TRACE_DIR", "").strip()
+    if not attach_dir:
+        return ""
+    trace_dir = os.environ.get("ATE_ENV_TRACE_DIR", "").strip()
+    if trace_dir:
+        attach_real = os.path.realpath(attach_dir)
+        trace_real = os.path.realpath(trace_dir)
+        try:
+            common = os.path.commonpath([attach_real, trace_real])
+        except ValueError:
+            common = ""
+        if common == trace_real:
+            raise ValueError(
+                "ATE_ENV_ATTACH_TRACE_DIR must not equal or sit inside ATE_ENV_TRACE_DIR "
+                f"({attach_dir!r} overlaps {trace_dir!r}); keep attach sidecar records in a "
+                "separate directory so traces/*.jsonl stays within schema.ValidTraceOps"
+            )
+    return attach_dir
+
+
+def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str:
+    """Redact capabilities, bearer tokens, illegal header echoes, and explicit secrets."""
+    if not text:
+        return ""
+    out = _redact(text)
+    out = _ILLEGAL_HEADER_VALUE_RE.sub("Illegal header value ***", out)
+    out = _BEARER_TOKEN_RE.sub("Bearer ***", out)
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in secrets_to_redact:
+        if not raw:
+            continue
+        for variant in (raw, raw.strip()):
+            if variant and variant not in seen:
+                seen.add(variant)
+                candidates.append(variant)
+    candidates.sort(key=len, reverse=True)
+    for secret in candidates:
+        out = out.replace(secret, "***")
+    raw_bytes = out.encode("utf-8")
+    if len(raw_bytes) > _ATTACH_TRACE_MAX_ERR_BYTES:
+        suffix = "...[truncated]"
+        cut = _ATTACH_TRACE_MAX_ERR_BYTES - len(suffix)
+        out = raw_bytes[:cut].decode("utf-8", errors="ignore") + suffix
+    return out
+
+
+def _parse_retry_after(resp: httpx.Response) -> float | None:
+    """Parse a numeric Retry-After header (seconds), capped at ATTACH_POLL_BACKOFF_S[-1]."""
+    raw = resp.headers.get("retry-after", "").strip()
+    if not raw:
+        return None
+    try:
+        delay = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(delay) or delay <= 0:
+        return None
+    return min(delay, ATTACH_POLL_BACKOFF_S[-1])
+
+
 def _emit_attach_trace(
     *,
     env_id: str | None,
@@ -376,14 +445,21 @@ def _emit_attach_trace(
     attached: bool = False,
     skip_ensure_working_dir: bool = False,
     skip_version_check: bool = False,
+    ts: str | None = None,
+    secrets_to_redact: tuple[str, ...] = (),
+    trace_dir: str | None = None,
 ) -> None:
     """Append a v1 JSONL attach sidecar record when ATE_ENV_ATTACH_TRACE_DIR is set (OH-43).
 
     Uses a dedicated sidecar directory rather than ATE_ENV_TRACE_DIR so
     ``traces/*.jsonl`` stays strictly within ``schema.ValidTraceOps``.
     """
-    trace_dir = os.environ.get("ATE_ENV_ATTACH_TRACE_DIR", "").strip()
-    if not trace_dir:
+    resolved_dir = (
+        os.environ.get("ATE_ENV_ATTACH_TRACE_DIR", "").strip()
+        if trace_dir is None
+        else trace_dir
+    )
+    if not resolved_dir:
         return
     tags: dict[str, str] = {
         "atespace": atespace,
@@ -397,7 +473,7 @@ def _emit_attach_trace(
     record = {
         "schema_version": "v1",
         "record_type": "openhands_attach",
-        "ts": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
+        "ts": ts or datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
         "run_id": os.environ.get("ATE_BENCH_RUN_ID", ""),
         "job": os.environ.get("ATE_BENCH_JOB_NAME", ""),
         "worker": f"pid-{os.getpid()}",
@@ -406,20 +482,28 @@ def _emit_attach_trace(
         "op": "attach",
         "dur_ms": round(timings.get("total_s", 0.0) * 1000.0, 3),
         "ok": ok,
-        "err": _redact(err) if err else "",
+        "err": _redact_trace_err(err, secrets_to_redact) if err else "",
         "tags": tags,
     }
     line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    path = os.path.join(resolved_dir, f"openhands-attach-{os.getpid()}.jsonl")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     try:
-        os.makedirs(trace_dir, exist_ok=True)
-        path = os.path.join(trace_dir, f"openhands-attach-{os.getpid()}.jsonl")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
+        with _ATTACH_TRACE_LOCK:
+            os.makedirs(resolved_dir, exist_ok=True)
+            fd = os.open(path, flags, 0o600)
+            try:
+                view = memoryview(line)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write: os.write returned 0 bytes")
+                    written += n
+            finally:
+                os.close(fd)
     except OSError as exc:
-        logger.debug("attach trace write skipped: %s", exc)
+        logger.warning("attach trace write skipped for %s: %s", path, exc)
 
 
 def _may_exist_after(exc: BaseException) -> bool:
@@ -897,8 +981,8 @@ class AteEnvWorkspace(RemoteWorkspace):
 
     working_dir: str = Field(
         default="/workspace",
-        description="Working directory in the environment. Created when missing. "
-        "Use /testbed for SWE-bench images.",
+        description="Working directory in the environment. Created when missing unless "
+        "skip_ensure_working_dir is True. Use /testbed for SWE-bench images.",
     )
     host: str = Field(
         default="",
@@ -1077,11 +1161,14 @@ class AteEnvWorkspace(RemoteWorkspace):
         if self.proxy_url:
             tls_context_from_env(_base_url(self.api_url))
         self._resolve_auth()
+        attach_trace_dir = _validate_attach_trace_dir()
+        is_attach = self.env_id is not None
 
         t_total = time.monotonic()
         timings: dict[str, float] = {}
         ok = False
         err_text = ""
+        end_ts: str | None = None
 
         def _timed(phase: str, fn: Callable[[], Any]) -> Any:
             t_phase = time.monotonic()
@@ -1091,7 +1178,8 @@ class AteEnvWorkspace(RemoteWorkspace):
                 timings[phase] = time.monotonic() - t_phase
 
         # Everything from create/get onward is timed and emitted to the sidecar.
-        # Anything past create must clean up on failure; total_s excludes cleanup.
+        # Anything past create must clean up on failure; total_s and ts exclude
+        # post-create cleanup() (a failed _create() still includes _delete_orphan).
         created_or_attached = False
         try:
             def _do_get_or_create() -> None:
@@ -1100,10 +1188,11 @@ class AteEnvWorkspace(RemoteWorkspace):
                 else:
                     self._call(self._ate().get(self.env_id, atespace=self.atespace))
                     self._attached = True
-                    logger.info("Attached to environment %s/%s", self.atespace, self.env_id)
 
             _timed("get_or_create", _do_get_or_create)
             created_or_attached = True
+            if is_attach:
+                logger.info("Attached to environment %s/%s", self.atespace, self.env_id)
 
             _timed("set_host", self._set_host)
             _timed("wait_for_health", lambda: self._wait_for_health(timeout=self.health_check_timeout))
@@ -1123,11 +1212,13 @@ class AteEnvWorkspace(RemoteWorkspace):
             else:
                 _timed("check_versions", self._check_versions)
 
-            ok = True
             timings["total_s"] = time.monotonic() - t_total
+            end_ts = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
             logger.info("ate-env workspace is ready at %s", _redact(self.host))
-        except Exception as exc:
+            ok = True
+        except BaseException as exc:
             timings["total_s"] = time.monotonic() - t_total
+            end_ts = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
             err_text = f"{type(exc).__name__}: {exc}"
             if created_or_attached:
                 self.cleanup()
@@ -1141,10 +1232,29 @@ class AteEnvWorkspace(RemoteWorkspace):
                 timings=timings,
                 ok=ok,
                 err=err_text,
-                attached=self._attached,
+                attached=is_attach,
                 skip_ensure_working_dir=self.skip_ensure_working_dir,
                 skip_version_check=self.skip_version_check,
+                ts=end_ts,
+                secrets_to_redact=self._secret_values(),
+                trace_dir=attach_trace_dir,
             )
+
+    def _secret_values(self) -> tuple[str, ...]:
+        """Collect configured secret values for trace redaction without raising."""
+        values: list[str] = []
+        if self.api_key:
+            values.append(self.api_key)
+        if self._resolved_token:
+            values.append(self._resolved_token)
+        elif self._auth_token_source is not None:
+            try:
+                tok = self._auth_token_source()
+            except Exception:
+                tok = ""
+            if tok:
+                values.append(tok)
+        return tuple(values)
 
     @property
     def attach_timings(self) -> dict[str, float]:
@@ -1671,6 +1781,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 if remaining <= 0:
                     break
                 checked_at_deadline = False
+                retry_after: float | None = None
                 # One attempt can wait for the rest of the budget: the Substrate
                 # router holds a request while the environment wakes, up to about
                 # 10 s, then answers 504 (or 503 with X-Env-State through a port
@@ -1682,7 +1793,10 @@ class AteEnvWorkspace(RemoteWorkspace):
                 try:
                     resp = pool.get(url, headers=headers, timeout=req_timeout)
                 except httpx.HTTPError as exc:
-                    last = f"{type(exc).__name__}: {_redact(str(exc))}"
+                    last = (
+                        f"{type(exc).__name__}: "
+                        f"{_redact_trace_err(str(exc), self._secret_values())}"
+                    )
                     if _tls_failed(exc):
                         raise ConnectionError(
                             f"TLS to the port proxy failed ({last}); check the URL's scheme and "
@@ -1705,11 +1819,15 @@ class AteEnvWorkspace(RemoteWorkspace):
                         self._raise_if_state_is_final(last, _read_timeout(deadline))
                         next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
                         checked_at_deadline = time.monotonic() >= deadline
+                    if code == 503:
+                        retry_after = _parse_retry_after(resp)
                 if time.monotonic() >= next_state_check:
                     next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
                     self._raise_if_state_is_final(last, _read_timeout(deadline))
                     checked_at_deadline = time.monotonic() >= deadline
                 backoff = ATTACH_POLL_BACKOFF_S[min(attempt, len(ATTACH_POLL_BACKOFF_S) - 1)]
+                if retry_after is not None:
+                    backoff = max(backoff, retry_after)
                 attempt += 1
                 sleep_for = min(backoff, max(deadline - time.monotonic(), 0))
                 if sleep_for > 0:
