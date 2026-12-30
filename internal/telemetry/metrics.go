@@ -210,7 +210,7 @@ var Definitions = []Definition{
 }
 
 // Version and Commit override the build_info labels; set them with
-// -ldflags "-X github.com/agent-substrate/env/internal/telemetry.Version=...".
+// -ldflags "-X github.com/gke-labs/env-rl/internal/telemetry.Version=...".
 // Empty means the module version and vcs.revision Go embeds in the binary.
 var (
 	Version string

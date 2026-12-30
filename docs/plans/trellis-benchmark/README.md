@@ -1,6 +1,6 @@
 # Plan: Trellis Parity Benchmark Verifier (`benchmarking/trellis`)
 
-Status: describes `main` at `bf485b85`. The acceptance criteria are in
+Status: describes `main` at `f914ebe4`. The acceptance criteria are in
 [acceptance-criteria.md](./acceptance-criteria.md) (`TB-1` to `TB-14`, all `open`).
 
 ## 1. Goal and Definitions
@@ -36,7 +36,8 @@ Terms used across this plan:
 - For native `v1` JSON schema checks, `verify.py` reuses
   [`internal/benchmarking/schema/validate_schema.py`](../../../internal/benchmarking/schema/validate_schema.py)
   and [`internal/benchmarking/schema/v1/`](../../../internal/benchmarking/schema/v1/) (permitted by
-  `hack/verify/layers.py`), paired with a `ValidTraceOps` parity test against
+  [`hack/verify/layers.py`](../../../hack/verify/layers.py)), paired with a `ValidTraceOps` parity
+  test against
   [`internal/benchmarking/schema/trace.go`](../../../internal/benchmarking/schema/trace.go) so
   Python validation cannot drift from Go.
 
@@ -58,22 +59,31 @@ python3 benchmarking/trellis/verify.py \
 ```
 
 - **Required flags**: `--bundle-dir`, `--profile`, at least one `--expected-arm`, and
-  `--cache-mode`. In `--profile diagnostic`, `--diagnostic-json` is required.
+  `--cache-mode`. In `--profile diagnostic`, `--diagnostic-json` is required. In
+  `--profile standard`, supplying `--diagnostic-json` is a CLI error (exit `2`).
 - **Optional flags**: `--attempts-json` (enables `T5`), `--paired-json` (enables
   `T4`/`T6`/`H3`/`H4`), `--gcs-receipt` (enables offline archive receipt checks), `--report-md`
   (enables report linting), `--gate3-audit` (enables Gate 3 publish-gate evaluation), and
   `--ssot-out` (writes `ssot.json`).
 - **Output**: writes a single JSON summary object to `stdout` and human-readable diagnostics to
   `stderr`.
-- **Exit codes**:
+- **Exit codes** (one unambiguous code per error class):
   - `0`: all invoked verification checks pass. When `--gate3-audit` is omitted, `verify.py` still
     exits `0` after local checks pass (with `publish_gate_status: "PUBLISH_GATE_BLOCKED"`) so pass 1
-    can emit `ssot.json` and `ssot_core_sha256` for the Gate 3 auditor.
-  - `1`: any invoked verification check fails (including `INCONCLUSIVE` or `BLOCKED` on an invoked
-    gate), or `--gate3-audit` is supplied and the publish gate remains `PUBLISH_GATE_BLOCKED`. Only
-    omitted optional gates reported as `SKIPPED` are exit-`0` neutral.
-  - `2`: CLI argument error, unreadable file / `OSError`, invalid UTF-8, malformed JSON, or
-    duplicate keys in any JSON object (`object_pairs_hook` rejects duplicate keys).
+    can emit `ssot.json` and `ssot_core_sha256` for the Gate 3 auditor. Omitted optional gates
+    reported as `SKIPPED` are exit-`0` neutral.
+  - `1`: any invoked verification check fails, including missing `--bundle-dir`, missing required
+    bundle artifacts (`report.json`, `system_description.json`, cache snapshots, etc.), non-regular
+    files (symlinks, FIFOs, or directories where a regular file is expected), truncated or
+    unterminated JSONL lines (missing trailing `\n`), schema/semantic/reconciliation failures,
+    `FAIL`/`INCONCLUSIVE`/`BLOCKED` on an invoked gate, or `--gate3-audit` supplied while
+    `publish_gate_status` remains `PUBLISH_GATE_BLOCKED`.
+  - `2`: CLI argument errors (including `--diagnostic-json` in `standard` profile and NUL bytes in
+    CLI path arguments), missing optional CLI input files (`--attempts-json`, `--diagnostic-json`,
+    `--paired-json`, `--gcs-receipt`, `--report-md`, `--gate3-audit`), unreadable files / `OSError`
+    on any reader, invalid UTF-8, malformed JSON (in JSON or JSONL files), non-finite JSON tokens
+    (`NaN`, `Infinity`, `-Infinity`, or overflowing floats such as `1e400`), or duplicate keys in
+    any JSON object (`object_pairs_hook` rejects duplicate keys).
 
 ## 3. Bundle Layout, `report.json`, and `system_description.json` (`TB-1`)
 
@@ -83,9 +93,9 @@ python3 benchmarking/trellis/verify.py \
   and `bench run -overlay a,b` write directly to their output directory or `<targetDir>/<name>`, so
   multi-arm verification requires staging them into `arms/<arm>/`).
 - **Path safety and completeness**: `--expected-arm` must be non-empty with no duplicates. Each
-  `<arm>` must be a single safe path segment (no `..`, path separators, or NUL). `arms/` must
-  contain no symlinks (including aliasing two arms to one directory) and no unexpected extra
-  subdirectories beyond `--expected-arm`.
+  `<arm>` must be a single safe path segment: reject `.`, `..`, empty or untrimmed strings, `/`,
+  `\`, and NUL. `arms/` must contain no symlinks (including aliasing two arms to one directory) and
+  no unexpected extra entries (files or directories) beyond `--expected-arm`.
 - **Actual `report.json` producer contract**:
   - [`cmd/benchmarking/bench/main.go`](../../../cmd/benchmarking/bench/main.go)
     (`bench report -dest`) writes `benchArtifactReport` embedding `*swebench.Report`, and
@@ -104,195 +114,299 @@ python3 benchmarking/trellis/verify.py \
     `0`.
   - `bench report -dest` does not populate `validity`; when `validity` is present (from `bench run`
     or `swebench-loader report -validate`), `validity.valid` must be `true` in `standard` profile
-    (in `diagnostic` profile, only exact Rule 4 `failed_creates` invalidity reasons are waived).
-  - Every arm must have a non-empty `report.json` `run` value that is unique across all arms. If
-    `run_window.json` or `measurements.json` is present in an arm, its `run_id` must match the arm's
-    `run` (for multi-shard arms whose `swebench.Report.RunID` keeps the primary shard ID, per-shard
-    IDs must share the arm prefix and remain disjoint across arms).
+    (in `diagnostic` profile, only exact Rule 4 `failed_creates` invalidity reasons on fault arms
+    are waived; `validity.valid == false` with empty `reasons` always fails).
+  - Every arm must have a non-empty `report.json` `run` value that is unique across all arms (and
+    every shard entry in `report.runs`, when present, must remain disjoint across arms).
+  - `TB-1` keeps `measurements.json`, `run_window.json`, and `report.md` optional per arm so minimal
+    `bench report -dest` bundles pass without them. When `run_window.json` or `measurements.json` is
+    present, `verify.py` validates its timestamps (`RFC3339Nano`, with `end_ts >= start_ts` on
+    `run_window.json`) and checks its `run_id`: for single-shard arms it must equal `report.run`;
+    for multi-shard arms (such as `run-r2e-swebench.sh` shards `<prefix>-r2e` and `<prefix>-swe`,
+    where `bundle-telemetry.sh` passes `<prefix>` to `bench measure -k8s -run-id` and
+    `bench reap -prefix`), `measurements.json`, `run_window.json`, and `events/reap.jsonl` may carry
+    either an entry in `report.runs` or the exact shared `<prefix>` common to all `report.runs`
+    entries (rejecting shorter ancestor prefixes such as `bkl` for `bkl-a1-r2e`/`bkl-a1-swe`, and
+    requiring multi-shard arms to emit `event: "run"` rows so `report.runs` is populated).
 - **`system_description.json`**: validated with `validate_schema.py` against
   [`internal/benchmarking/schema/v1/system_description.schema.json`](../../../internal/benchmarking/schema/v1/system_description.schema.json)
   and checked for the required [`ValidateArtifactBundle`](../../../cmd/benchmarking/bench/bundle.go)
-  fields (`max_concurrent_sandboxes_cap > 0`, `load.max_concurrent > 0`,
-  `load.trajectories_per_step > 0`, `lifecycle_policy.mode`, and overlay `base_recipe_path` /
-  `base_recipe_hash` when overlay metadata is present).
+  fields: `max_concurrent_sandboxes_cap > 0`, `load.max_concurrent > 0`,
+  `load.trajectories_per_step > 0`, `lifecycle_policy.mode`, and non-blank
+  `overlays[].base_recipe_path` and `overlays[].base_recipe_hash` on every entry in `overlays` when
+  present.
 
 ## 4. Cache State Verification (`TB-2`, `TB-3`)
 
-- **Accepted snapshot formats**: each arm provides either Prometheus text (`cache_before.prom` and
-  `cache_after.prom`, written by `bench measure -sample-node-cache`, `sample-node-cache.sh`,
-  `run-in-cluster.sh`, and `run-r2e-swebench.sh`) or JSON (`cache_before.json` and
+- **Accepted snapshot formats and precedence**: each arm provides either a matching Prometheus text
+  pair (`cache_before.prom` and `cache_after.prom`) or a matching JSON pair (`cache_before.json` and
   `cache_after.json`, validated against
-  [`internal/benchmarking/schema/v1/node_cache.schema.json`](../../../internal/benchmarking/schema/v1/node_cache.schema.json)).
+  [`internal/benchmarking/schema/v1/node_cache.schema.json`](../../../internal/benchmarking/schema/v1/node_cache.schema.json)
+  plus RFC 3339 `collected_at`). Mixing `.prom` with `.json` fails. When both pairs exist in an arm,
+  `.prom` takes precedence.
+- **Tab-prefixed `.prom` format**: `bench measure -sample-node-cache`
+  ([`internal/benchmarking/measure/k8s.go`](../../../internal/benchmarking/measure/k8s.go)) and
+  [`sample-node-cache.sh`](../../../benchmarking/swebench/sample-node-cache.sh) emit
+  `<node>\t<line>` tab-prefixed text. `verify.py` rejects non-blank lines lacking a node name and
+  tab, registers sampled-empty nodes (`<node>\t# sampled <unix>`), and parses both counter series
+  supported by `ParseNodeCacheSample` in
+  [`internal/benchmarking/swebench/report.go`](../../../internal/benchmarking/swebench/report.go):
+  - `ate_imagecache_requests_total` with label `ate_imagecache_outcome` or `outcome` (`"hit"`,
+    `"miss"`, `"error"`), rejecting malformed request lines and missing or unknown outcome labels.
+  - `kubelet_image_manager_ensure_image_requests_total` with label `present_locally` (`"true"` ->
+    `hits`, `"false"` -> `misses`).
 - **Counters, gauges, and restarts**:
-  - Monotonic non-negative integer counters: `hits`, `misses`, and `errors` (cumulative
-    `ate_imagecache_requests_total` with `outcome="error"`). `bytes_used` is a non-negative gauge
+  - Monotonic non-negative integer counters: `hits`, `misses`, `errors`, and optional `evictions`
+    (when present in both JSON snapshots, checked for resets). `bytes_used` is a non-negative gauge
     and is not required to be monotonic.
-  - Counter resets (`after < before`) fail (matching `measure.ComputeCacheDelta`), and if
-    `process_start_time_seconds` is present in `.prom` snapshots, a changed start time between
-    before and after fails as a daemon restart.
-  - `errors` delta must equal `0`; an omitted `errors` field in JSON is reported as uncollected and
-    fails strict cache verification rather than being treated as measured `0`.
+  - Counter resets (`after < before`) fail (matching `measure.ComputeCacheDelta`). If
+    `process_start_time_seconds` is present in `.prom` snapshots, it must be present in both before
+    and after snapshots (one-sided presence fails) and unchanged between before and after (a changed
+    value fails as a daemon restart).
+  - `errors` delta must equal `0`. In `.prom` snapshots, an absent `error` series is treated as `0`
+    (matching `sample-node-cache.sh` and `measure.go`); in `.json` snapshots, an omitted `errors`
+    field is reported as uncollected and fails strict cache verification.
   - Node sets in before and after snapshots must be non-empty and identical. Because a node absent
     from both scrapes cannot be detected by before/after equality alone, `truly_hot` also
     cross-checks observed cache nodes against the union of `domains[].nodes_seen` in
-    `preflight-coverage.json` and the expected node set in `trellis_warm_coverage.json`.
+    `preflight-coverage.json` and the expected node set in `trellis_warm_coverage.json`. Note that
+    `sample-node-cache.sh` scrapes every `atelet` pod, so unwarmed cluster nodes must be excluded or
+    covered by preflight.
 - **Cache modes**:
   - `truly_hot`: requires `hits_delta > 0`, `misses_delta == 0`, valid `preflight-coverage.json`
-    ([`internal/benchmarking/schema/v1/preflight_coverage.schema.json`](../../../internal/benchmarking/schema/v1/preflight_coverage.schema.json):
-    `complete == true`, goldens ready or none, every `domains[].images[].undeleted_probes` string
-    array absent or empty, union of `domains[].nodes_seen` matching observed cache nodes), and exact
-    non-empty unique `(node, digest, role)` set equality between `expected` and `observed` entries
-    in `trellis_warm_coverage.json`
+    ([`internal/benchmarking/schema/v1/preflight_coverage.schema.json`](../../../internal/benchmarking/schema/v1/preflight_coverage.schema.json)
+    plus all `PreflightCoverage.Validate` invariants in
+    [`internal/benchmarking/schema/preflight_coverage.go`](../../../internal/benchmarking/schema/preflight_coverage.go):
+    `complete == true`, no duplicate `goldens`/`domains`/`images`, valid RFC 3339 timestamps with
+    `finished_at >= started_at`, every golden settled per `schema.GoldenSettled` where `state` is
+    `"ready"` or `state == "none"` with `error == ""`, every `domains[].images[].undeleted_probes`
+    string array absent or empty, every `report.distinct_images` entry covered when present, and
+    union of `domains[].nodes_seen` matching observed cache nodes), and exact non-empty unique
+    `(node, digest, role)` set equality between `expected` and `observed` entries in
+    `trellis_warm_coverage.json`
     (`{"expected": [{"node": "n1", "digest": "sha256:...", "role": "rollout"}], "observed": [{"node": "n1", "digest": "sha256:...", "role": "rollout"}]}`).
-  - `verified_cold`: requires `hits_delta == 0`, `misses_delta > 0`, and a valid
-    `cold_reset_receipt.json`
-    (`{"schema_version": "trellis-cold-reset-v1", "nodes": [...], "reset_completed_at": "<RFC3339>", "verified_empty_bytes": true}`
-    covering every observed node).
+  - `verified_cold`: rejects `preflight-coverage.json` if present (matching `validate.go`), requires
+    `hits_delta == 0`, `misses_delta > 0`, `bytes_used == 0` in `cache_before.json` when present
+    alongside `verified_empty_bytes: true`, and a valid `cold_reset_receipt.json`
+    (`{"schema_version": "trellis-cold-reset-v1", "nodes": [...], "reset_completed_at": "<RFC3339>", "verified_empty_bytes": true}`)
+    whose `nodes` set equals the observed cache node set.
   - `natural_mixed`: requires monotonic counters and zero error delta without constraining hit/miss
     direction.
 
 ## 5. Events, Traces, and Reconciliation (`TB-4`, `TB-5`)
 
-- **Scanned paths**: events from `events/*.jsonl` and `events.jsonl`; traces from all six
-  `FindTraceFiles` patterns in
-  [`internal/benchmarking/swebench/validate.go`](../../../internal/benchmarking/swebench/validate.go)
-  (`trace.jsonl`, `traces/*.jsonl`, `traces/*/*.jsonl`, `traces/<job>/<pod>/*.jsonl`,
-  `verl-live-trace.jsonl`, and `results/traces/*.jsonl`).
-- **Arm trace requirement**: traced Python/fleet arms must contain at least one `TraceEvent` record;
-  `go` / `go-direct` `swebench-loader` arms export OTLP spans rather than `TraceEvent` JSONL and may
-  have an empty trace set unless marked traced.
+- **Scanned paths**:
+  - Events: match `bench report -dest` by reading `events/*.jsonl` whenever any `events/*.jsonl`
+    file exists (ignoring top-level `events.jsonl` if `events/*.jsonl` is present), and fall back to
+    top-level `events.jsonl` only when `events/` has no `.jsonl` files.
+  - Traces: scan all six `FindTraceFiles` patterns in
+    [`internal/benchmarking/swebench/validate.go`](../../../internal/benchmarking/swebench/validate.go)
+    (`trace.jsonl`, `traces/*.jsonl`, `traces/*/*.jsonl`, `traces/<job>/<pod>/*.jsonl`,
+    `verl-live-trace.jsonl`, and `results/traces/*.jsonl`).
+- **Arm trace requirement**:
+  - An arm is marked traced if `report.json` `trace_captured == true` (`bool`, rejecting non-bool),
+    `run_window.json` `metadata.trace_captured == "true"` (string `"true"` per
+    `v1/run_window.schema.json` `additionalProperties: string`, `validate.go:479`
+    `strconv.FormatBool`, and `bundle.go:69`), or any trace file contains at least one record.
+  - Empty trace sets are permitted only on untraced Go OTLP arms: arm directory name is `go` or
+    starts with `go-` and the arm is not marked traced. Any non-`go`/`go-*` Python or fleet arm with
+    an empty trace set (even with `trace_captured: false`) fails `TB-4`.
 - **Schema and torn-tail rules**:
-  - Authoritative rules distinguish SDK `v1` `TraceEvent` (`v1/trace_event.schema.json`,
-    `ValidTraceOps` in `trace.go`) from extended `rawTraceRecord` streams (`worker`, `tags`, and ops
-    `grade`/`episode`/`rollout` in `internal/benchmarking/job/telemetry.go`), and validate `Event`
-    streams against `event.go` + `validate_schema.py` (`v1/event.schema.json`), allowing optional
-    `Event.schema_version` and `source: "cold_start"`, paired with a `ValidTraceOps` parity test.
-  - Stricter than `bench report -dest`: any truncated trailing JSONL line, missing trailing newline,
-    invalid JSON line, or `report.json` `trace_truncated_lines > 0` fails verification.
+  - `verify.py` disables optional `jsonschema` (`_jsonschema_mod = None` in `validate_schema.py`)
+    and loads schemas by absolute path under
+    [`internal/benchmarking/schema/v1/`](../../../internal/benchmarking/schema/v1/) to prevent
+    current-directory shadowing and `jsonschema` 4.26.0 missing `date-time` / float-as-int gaps. It
+    enforces ASCII strict RFC 3339Nano timestamps with 9-digit nanosecond ordering on Python 3.10+.
+  - Planned `VL-6` (`#395`,
+    [`docs/plans/verl-integration/acceptance-criteria.md`](../verl-integration/acceptance-criteria.md);
+    not yet added to `v1/trace_event.schema.json`) introduces optional `worker` (`str`) and `tags`
+    (`dict[str, str]`) on `TraceEvent`. Accordingly, `verify.py` never routes on `worker`/`tags`
+    alone: on SDK `v1` `TraceEvent` rows it validates optional forward-compatible `worker` (`str`)
+    and `tags` (`dict[str, str]`), strips them, and enforces the remaining
+    `v1/trace_event.schema.json` schema and `ValidTraceOps`. A row is routed to `rawTraceRecord`
+    validation only when its `op` is a Go-only `rawTraceRecord` op (`grade`, `episode`, `rollout`,
+    `init_env`, `acquire`, `prewarm`, `destroy`, `close`, `snapshot`, `reap`, `execute`,
+    `run_command`, `resume`, `restore`) or it carries a `rawTraceRecord`-only field (`run_id`,
+    `size_mb`, `deleted_count`, `orphan_count`, `reward`, `snapshot`) from
+    [`internal/benchmarking/job/telemetry.go`](../../../internal/benchmarking/job/telemetry.go).
+    Extended `rawTraceRecord` rows are restricted to that exact field/type set; they may carry
+    either `run_id` or `run` (or both), and any present run identifier must belong to the arm's
+    allowed runs.
+  - `Event` streams are validated against `event.go` + `validate_schema.py` (`v1/event.schema.json`)
+    after normalizing `source: "cold_start"` and optional `schema_version`, allowing signed finite
+    `prefetch_lead_margin_ms` and `release_overlap_ms`, paired with a `ValidTraceOps` parity test.
+  - Stricter than `bench report -dest`: any truncated trailing JSONL line or missing trailing
+    newline fails verification (exit `1`), invalid JSON or invalid UTF-8 exits `2`, and
+    `report.json` `trace_truncated_lines > 0` fails verification (exit `1`).
 - **Join and reconciliation**:
-  - When traces are required, every terminal `task` event carrying non-empty `(env, instance)` must
-    join to at least one `TraceEvent` with matching `env` (and matching `instance` when present on
-    the trace); failed-create `task` events lacking `env` are reconciled against
-    `fault_classification` without failing the `(env, instance)` join.
-  - Separate raw-producer vs logical reconciliation: because `bench report -dest` synthesizes
-    `events/verl.jsonl` and then reads ALL `events/*.jsonl`, raw-producer reconciliation includes
-    all `events/*.jsonl` rows to match `report.tasks`, `report.failed` (`EventTask` with `!ok`),
-    optional `report.jobs`, and `report.fault_classification`, while logical-event reporting
-    separately excludes synthesized `events/verl.jsonl` rows to prevent double-counting in
-    `ssot.json`.
+  - Whenever an arm has traces (`trace_count > 0`) or traces are required, every terminal `task`
+    event carrying non-empty `(env, instance)` must join to at least one `TraceEvent` with matching
+    `env` (and matching `instance` when present on the trace).
+  - Raw-producer reconciliation counts all scanned event files to match `report.tasks`,
+    `report.failed` (`EventTask` with `!ok`), optional `report.jobs` (rejecting non-object `jobs`),
+    `reap` orphan counts (`orphan_count`, `metrics.orphan_count`, and `reap` rows with
+    `name == "orphans"` and `count`), and `report.fault_classification`.
+  - `fault_classification` is optional in `standard` profile and required on every arm in
+    `diagnostic` profile. When present, `verify.py` reconciles `all_rollouts == raw_tasks`,
+    `tier1_dropped + tier2_policy + tier3_dropped == raw_failed`,
+    `infra_dropped == tier1_dropped + tier3_dropped`, `infra_fault_rate` within `1e-6` of
+    `infra_dropped / all_rollouts` (`0` when `all_rollouts == 0`),
+    `meets_target == (all_rollouts > 0 and exact_rate < target_rate)`, and `categories` sums against
+    tier totals. Failed-create `task` events lacking `env` are counted in `raw_failed` and
+    reconciled through `fault_classification` without failing the `(env, instance)` trace join.
+  - Logical-event reporting in `ssot.json` excludes synthesized `events/verl.jsonl` rows when
+    non-`verl.jsonl` event files also exist in the arm. On trace-only arms where `events/verl.jsonl`
+    is the sole event file, its rows stay in `logical_tasks` and `logical_failed`.
 
 ## 6. Organic T5 Fault-Rate Accounting (`TB-6`)
 
 - **Input schema (`--attempts-json`)**:
   `{"scheduled_rollout_ids": ["r1", ...], "attempts": [{"rollout_id": "r1", "retry_index": 0, "outcome": "valid_grade"|"infra_fault"|"policy_timeout"|"cancel"|"context_cap_skip"}]}`.
-- **Integrity rules**: `scheduled_rollout_ids` must be non-empty and unique; every scheduled ID must
-  appear in `attempts` with zero extra unknown IDs; per-rollout `retry_index` values must be
-  contiguous 0-based integers (`0, 1, ..., k`) with no duplicates; `outcome` must belong to the
-  closed set above.
+- **Integrity rules**: `scheduled_rollout_ids` must be non-empty and unique. Every scheduled ID must
+  appear in `attempts` with zero extra unknown IDs. Per-rollout `retry_index` values must be
+  contiguous 0-based `int` values (`0, 1, ..., k`, rejecting `bool`) with no duplicates. Each
+  `outcome` must belong to the closed set above.
 - **Deduplication and relation to Trellis tiers**:
   - Each logical rollout is classified by its final attempt (`max(retry_index)`).
   - `policy_timeout` and `cancel` belong to `tier2_policy` (matching `schema.FaultClassification`
-    and `AC-26`), not `infra_fault`; however, an unattributed timeout-only run with
-    `valid_grades == 0` fails.
+    and `AC-26`) rather than `infra_fault`. Any run with `valid_grades == 0` (including
+    all-`policy_timeout` or all-`cancel` runs) fails.
   - Numerator `k` = count of logical rollouts whose final outcome is `infra_fault`.
-  - Denominator `n` = `len(scheduled_rollout_ids) - count(final outcome == context_cap_skip)`. Empty
-    denominator (`n == 0`) fails.
+  - Denominator `n` = `len(scheduled_rollout_ids) - count(final outcome == context_cap_skip)`. An
+    empty denominator (`n == 0`) fails and omits `t5_infra_fault_rate` and `t5_wilson_upper_95` from
+    `ssot.metrics`.
 - **Wilson bound and status**:
-  - Computes the **one-sided 95% Wilson score upper bound** (`z = 1.6448536269514722`, no continuity
+  - Computes the one-sided 95% Wilson score upper bound (`z = 1.6448536269514722`, no continuity
     correction) for `k / n` against `schema.DefaultInfraFaultRateTarget = 0.02` (strict `< 0.02`).
-  - Status: `FAIL` if `k / n >= 0.02` or `valid_grades == 0`; `PASS` if `wilson_upper_95 < 0.02`;
-    `INCONCLUSIVE` if `k / n < 0.02` and `wilson_upper_95 >= 0.02`; `SKIPPED` (exit `0`) when
-    `--attempts-json` is omitted.
+  - Status (evaluated in order): `SKIPPED` (exit `0`) when `--attempts-json` is omitted. Otherwise
+    `FAIL` if `n == 0`, `k / n >= 0.02`, or `valid_grades == 0`. Else `PASS` if
+    `wilson_upper_95 < 0.02`. Else `INCONCLUSIVE`.
 
 ## 7. Validation Profiles: `standard` vs `diagnostic` (`TB-7`)
 
 - `standard`: all arms must pass `TB-1`, the applicable cache check (`TB-2` for `truly_hot`, `TB-3`
-  for `verified_cold` or `natural_mixed`), `TB-4`, and `TB-5` with zero waived validity rules;
-  optional gates (`--attempts-json`, `--paired-json`) are evaluated when supplied (exiting `1` on
-  `FAIL`, `INCONCLUSIVE`, or `BLOCKED`) and reported as `SKIPPED` (exit `0`) when omitted.
+  for `verified_cold` or `natural_mixed`), `TB-4`, and `TB-5` with zero waived validity rules.
+  Supplying `--diagnostic-json` in `standard` exits `2`. Optional gates (`--attempts-json`,
+  `--paired-json`) are evaluated when supplied (exiting `1` on `FAIL`, `INCONCLUSIVE`, or `BLOCKED`)
+  and reported as `SKIPPED` (exit `0`) when omitted.
 - `diagnostic`: requires `--diagnostic-json` with keys `fault_name` (non-empty string),
-  `target_nodes` (non-empty list of non-blank strings), `expected_infra_faults_min` (`int >= 1`,
-  rejecting `bool`), `observed_infra_faults` (`int >= expected_infra_faults_min`),
-  `leaked_reward_zero` (`int == 0`), `leaked_task_errors` (`int == 0`), `leaked_valid_updates`
-  (`int == 0`), `orphan_count` (`int == 0`, cross-checked against `report.json`), and
-  `control_run_ids` (non-empty list of non-blank run IDs corresponding to staged control arms under
-  `arms/<arm>/`, distinct from fault arm run IDs, with all control arms passing and control infra
-  fault rate `== 0`).
+  `target_nodes` (non-empty list of unique non-blank strings, every node present in fault-arm
+  observed cache nodes), `expected_infra_faults_min` (`int >= 1`, rejecting `bool`),
+  `observed_infra_faults` (`int >= expected_infra_faults_min`, equal to the sum of `infra_dropped`
+  across fault arms), `leaked_reward_zero` (`int == 0`), `leaked_task_errors` (`int == 0`),
+  `leaked_valid_updates` (`int == 0`), `orphan_count` (`int == 0`, cross-checked against
+  `report.json`), and `control_run_ids` (non-empty list of non-blank run IDs corresponding to staged
+  control arms under `arms/<arm>/`, distinct from fault-arm run IDs, with all control arms passing
+  with zero waived rules, required `fault_classification`, `all_rollouts > 0`, `infra_dropped == 0`,
+  and `infra_fault_rate == 0`).
 - **Validity waiver**: `diagnostic` waives ONLY exact `swebench.Validate` Rule 4 `failed_creates`
-  invalidity reasons; every other validity rule remains enforced.
+  invalidity reasons on fault arms (never on control arms), matching the exact format in
+  [`internal/benchmarking/swebench/validate.go`](../../../internal/benchmarking/swebench/validate.go)
+  (`rule 4 (failed_creates): failed create ratio %.4f > max %.4f (%d/%d)` with `\d+\.\d{4}` ratios
+  and non-negative integers). Every other validity rule (and `validity.valid == false` with empty
+  `reasons`) fails.
 
 ## 8. Block-Paired Non-Inferiority Gates (`TB-8`, `TB-9`)
 
 - **Input schema (`--paired-json`)**: JSON object with optional gate keys `T4`, `T6`, `H3`, `H4`
-  (omitted gates report `SKIPPED`):
+  (omitted gates report `SKIPPED`; unknown top-level gate keys return `BLOCKED`):
   - `T4`, `T6`, `H4`:
     `{"candidate": {"<block_id>": <number>, ...}, "baseline": {"<block_id>": <number>, ...}}`.
   - `H3`:
     `{"candidate": {"<metric>": {"<block_id>": <number>, ...}, ...}, "baseline": {"<metric>": {"<block_id>": <number>, ...}, ...}}`.
-  - Every `block_id` must be non-empty/non-blank with identical `block_id` sets across `baseline`
-    and `candidate` (rejecting `bool`, `NaN`, and `Inf`):
+  - Every `block_id` must be a non-empty/non-blank string with identical non-empty `block_id` sets
+    across `baseline` and `candidate` (rejecting `bool`, `NaN`, and `Inf`).
   - `T4` (startup/warm-pool latency ratio `candidate / baseline`): inputs `> 0`, pass requires upper
     bound `<= 1.00`.
   - `T6` (step wall-time ratio `candidate / baseline`): inputs `> 0`, pass requires strict upper
     bound `< 1.05`.
-  - `H3` (five required latency/throughput metrics matching `#413`: `first_cmd`, `attach`,
-    `tool_calls`, `task_total`, `wall_clock`): inputs `> 0`, pass requires ALL five metrics to
-    achieve upper bound `<= 1.00`. Precedence: any `BLOCKED` -> `BLOCKED`, else any `FAIL` ->
+  - `H3` (five required lower-is-better `candidate / baseline` duration metrics: `first_cmd`,
+    `attach`, `tool_calls`, `task_total`, `wall_clock`; unknown or missing metric keys return
+    `BLOCKED`, and all five metrics must share identical `block_id` sets): inputs `> 0`, pass
+    requires all five metrics to achieve upper bound `<= 1.00` (intersection-union test controlling
+    family-wise level at `alpha = 0.05`). Precedence: any `BLOCKED` -> `BLOCKED`, else any `FAIL` ->
     `FAIL`, else any `INCONCLUSIVE` -> `INCONCLUSIVE`, else `PASS`.
   - `H4` (node disk savings `baseline_gib - candidate_gib` in `GiB/node`): inputs `>= 0` (zero disk
-    usage allowed), pass requires lower bound `> 0`.
+    usage allowed), pass requires strict lower bound `> 0`.
 - **Statistical estimator**:
-  - Ratio gates (`T4`, `T6`, `H3`): paired log-ratio geometric mean with **one-sided 95% Student-`t`
-    upper bound** (`alpha = 0.05`, `df = n - 1`, minimum replicate count `n >= 5`).
-  - Difference gate (`H4`): paired arithmetic mean difference with **one-sided 95% Student-`t` lower
-    bound** (`alpha = 0.05`, `df = n - 1`, minimum replicate count `n >= 5`).
-  - Zero-variance (`sd == 0`, `n >= 5`): exact point-estimate comparison against the threshold.
-- **Status mapping**:
-  - `BLOCKED`: missing/mismatched `block_id`, missing baseline arm, invalid types
-    (`bool`/`NaN`/`Inf`), or domain violation (`<= 0` for ratio gates, `< 0` for `H4`).
-  - `INCONCLUSIVE`: `n < 5`, or point estimate satisfies threshold while the 95% bound crosses it.
-  - `FAIL`: point estimate violates the threshold.
-  - `PASS`: `n >= 5` and the 95% bound satisfies the threshold.
+  - Ratio gates (`T4`, `T6`, `H3`): paired log-ratio geometric mean with one-sided 95% Student-`t`
+    upper bound (`alpha = 0.05`, `df = n - 1`, minimum replicate count `n >= 5`).
+  - Difference gate (`H4`): paired arithmetic mean difference (`math.fsum`) with one-sided 95%
+    Student-`t` lower bound (`alpha = 0.05`, `df = n - 1`, minimum replicate count `n >= 5`).
+  - Zero-variance (`sd == 0`, `n >= 5`) and constant-ratio blocks: exact point-estimate comparison
+    against the threshold.
+- **Status mapping** (evaluated in strict precedence order):
+  1. `BLOCKED`: `n == 0`, missing/mismatched `block_id` (including cross-metric `H3` mismatch),
+     missing baseline arm, unknown gate or `H3` metric key, invalid types (`bool`/non-number), or
+     domain violation (`<= 0` for ratio gates, `< 0` for `H4`).
+  2. `FAIL`: `n >= 1` and the point estimate fails the threshold (`> 1.00` for `T4`/`H3`, `>= 1.05`
+     for `T6`, `<= 0` for `H4`).
+  3. `INCONCLUSIVE`: `1 <= n < 5` (with a passing point estimate), or `n >= 5` where the point
+     estimate satisfies the threshold while the 95% bound fails the threshold.
+  4. `PASS`: `n >= 5` and the 95% bound satisfies the threshold.
 
 ## 9. SSOT Extraction and Offline GCS Receipt Verification (`TB-10`, `TB-11`)
 
 - **Deterministic `ssot.json` (`TB-10`)**:
   - Top-level schema:
-    `{"schema_version": "trellis-ssot-v1", "profile": "...", "cache_mode": "...", "arms": {...}, "denominators": {...}, "metrics": {...}, "gates": {...}, "ssot_core_sha256": "<64-hex>", "publish_gate_status": "PUBLISH_GATE_READY"|"PUBLISH_GATE_BLOCKED", "audit": {...}}`.
-  - `denominators` records per-arm raw-producer counts (`reported_tasks`, `reported_failed` from
-    `report.json`) and logical counts (`logical_tasks`, `logical_failed` excluding synthesized
-    `events/verl.jsonl`), plus T5 rollout counts when `--attempts-json` is supplied
-    (`scheduled_rollouts`, `eligible_rollouts`, `infra_faults_k`, `valid_grades`,
-    `context_cap_skips`).
-  - `metrics` records the computed gate values when their inputs are supplied: `t5_infra_fault_rate`
-    and `t5_wilson_upper_95` (from `--attempts-json`); `t4_ratio`, `t6_ratio`, `h3_first_cmd_ratio`,
-    `h3_attach_ratio`, `h3_tool_calls_ratio`, `h3_task_total_ratio`, `h3_wall_clock_ratio`, and
-    `h4_disk_savings_gib_per_node` (from `--paired-json`, each with point estimate and 95% bound).
-  - Serialized with `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
-    using 6-decimal rounding (`round(x, 6)`), zero wall-clock timestamps, and zero secrets or raw
-    error strings. `--ssot-out` must not resolve inside `--bundle-dir` or alias any input file.
+    `{"schema_version": "trellis-ssot-v1", "profile": "...", "cache_mode": "...", "arms": {...}, "denominators": {"arms": {...}, "t5": {...}}, "metrics": {...}, "gates": {...}, "external_inputs": {...}, "ssot_core_sha256": "<64-hex>", "publish_gate_status": "PUBLISH_GATE_READY"|"PUBLISH_GATE_BLOCKED", "audit": {...}}`.
+  - `denominators` nests per-arm counts under `denominators.arms["<arm>"]` (`reported_tasks`,
+    `reported_failed` from `report.json`; `logical_tasks`, `logical_failed`) and T5 rollout counts
+    under `denominators.t5` when `--attempts-json` is supplied (`scheduled_rollouts`,
+    `eligible_rollouts`, `infra_faults_k`, `valid_grades`, `context_cap_skips`), preventing arm-name
+    collisions.
+  - `metrics` exports flat float64 keys (gates compare unrounded floats before 6-decimal rounding
+    with `-0.0` normalized to `0.0`, raising `ValueError` on non-finite values):
+    - From `--attempts-json` (when `n > 0`): `t5_infra_fault_rate`, `t5_wilson_upper_95`.
+    - From `--paired-json`: `t4_ratio`, `t4_ratio_upper_95`; `t6_ratio`, `t6_ratio_upper_95`;
+      `h3_first_cmd_ratio`, `h3_first_cmd_ratio_upper_95`, `h3_attach_ratio`,
+      `h3_attach_ratio_upper_95`, `h3_tool_calls_ratio`, `h3_tool_calls_ratio_upper_95`,
+      `h3_task_total_ratio`, `h3_task_total_ratio_upper_95`, `h3_wall_clock_ratio`,
+      `h3_wall_clock_ratio_upper_95`; `h4_disk_savings_gib_per_node`,
+      `h4_disk_savings_gib_per_node_lower_95`.
+  - `external_inputs` maps each supplied optional local gate input (`attempts_json`,
+    `diagnostic_json`, `paired_json`) to its raw-byte lowercase SHA-256 hex digest (default `{}`).
+  - Serialized with `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`,
+    zero wall-clock timestamps, and zero secrets or raw error strings. `--ssot-out` must not resolve
+    inside `--bundle-dir`, alias any input file (even when the input path is missing), overwrite a
+    non-regular file (such as a FIFO), or write when `--bundle-dir` contains symlinks.
 - **Offline GCS receipt verification (`TB-11`)**:
-  - Explicitly **offline**: `verify.py` verifies `gcs_verification_receipt.json` (produced
+  - Offline verification only: `verify.py` verifies `gcs_verification_receipt.json` (produced
     externally to `bench upload`) against local files under `--bundle-dir` without querying GCS or
     verifying remote retention locks.
   - Schema:
     `{"schema_version": "trellis-gcs-receipt-v1", "bucket": "<name>", "prefix": "<folder>", "objects": [{"path": "<rel>", "gcs_uri": "gs://<bucket>/<prefix>/<rel>", "size_bytes": <int>, "sha256": "<64-hex>", "md5_base64": "<b64>", "generation": "<[1-9][0-9]*>"}]}`.
-  - `prefix` must satisfy `schema.CheckFolderName` with `_traced` matching actual trace evidence in
-    the bundle. Manifest paths must be canonical, unique, relative (no `..` or leading `/`), cover
-    every regular file under `--bundle-dir` except top-level dotfiles (matching `bench upload`) and
-    `gcs_verification_receipt.json` itself, reject any symlink (file, directory, broken, or
-    escaping) anywhere in `--bundle-dir`, and match local file size, bounded-chunk (1 MiB) SHA-256,
-    and base64 MD5.
+  - `prefix` must be a single folder segment (no `/`, control bytes, whitespace, or `.` segments)
+    satisfying `schema.CheckFolderName` (anchored with `\A...\Z` and `re.ASCII`). For multi-arm
+    staged bundles, `verify.py` treats `_traced` as required if any staged arm has trace evidence
+    (non-empty trace files, `report.trace_captured == true`, or
+    `run_window.metadata.trace_captured == "true"`), noting that `bench upload` checks only the
+    bundle root.
+  - Manifest paths must be canonical, unique, relative (no `..` or leading `/`), cover every regular
+    file under `--bundle-dir` except top-level dot-entries (both dotfiles and dot-directories,
+    matching `gcloudUploadArgs` in `cmd/benchmarking/bench/bundle.go`) and
+    `gcs_verification_receipt.json` when `--gcs-receipt` points inside `--bundle-dir`, reject any
+    symlink (file, directory, broken, or escaping) anywhere in `--bundle-dir`, and match local file
+    size, bounded-chunk (1 MiB) SHA-256, and base64 MD5.
 
 ## 10. Report Linting and Gate 3 Publish Gate (`TB-12`, `TB-13`)
 
 - **Report linting (`TB-12`)**:
-  - Rejects empty reports or duplicate check keys.
-  - Ignores fenced code blocks (` ``` `) and non-SSOT HTML comments; scans visible Markdown for SSOT
-    metric tags `<!-- ssot:<metric_key>=<value> -->` adjacent to visible rendered numbers.
-  - Every SSOT metric must match its tagged and adjacent visible rendered value within tolerance
-    `1e-6` (accepting percent scaling such as `0.015` <-> `1.5%`); unknown keys, untagged numeric
-    contradictions, or visible/tag drift fail. Note that
+  - Normalizes CRLF to LF; rejects empty visible reports or duplicate check keys.
+  - Ignores fenced code blocks (` ``` ` and `~~~`), inline code, hidden HTML (`display:none`,
+    `hidden`, `<template>`, `<script>`), reference-link comments (`[//]: # (...)`), and non-SSOT
+    HTML comments.
+  - Scans visible Markdown for SSOT metric tags `<!-- ssot:<metric_key>=<value> -->`. Each rendered
+    number must appear immediately before its tag on the same line (horizontal whitespace and
+    matched Markdown emphasis only, with no intervening unit words between the number and tag).
+  - Every key in `ssot.metrics` must match its tagged and adjacent visible rendered value within
+    tolerance `1e-6`. Percent scaling (dividing `%` by `100` before applying the `1e-6` tolerance)
+    is accepted only for rate and ratio metrics (`t5_*`, `*_ratio*`). Unknown keys or visible/tag
+    drift fail. Untagged prose numbers remain unchecked by `verify.py`.
+  - Every arm's `report.json` `run` value must appear as a token-bounded string in visible report
+    text (after stripping SSOT tags and comments). When `ssot.metrics` is empty (zero optional gates
+    supplied), `TB-12` still requires non-empty visible text, every arm `run` ID, and zero unknown
+    or malformed tags; `PUBLISH_GATE_READY` can still pass when all invoked checks pass. Note that
     [`benchmarking/swebench/r2e-swebench/REPORT_TEMPLATE.md`](../../../benchmarking/swebench/r2e-swebench/REPORT_TEMPLATE.md)
     currently contains no SSOT tags; authors add `<!-- ssot:<metric_key>=<value> -->` tags when
     rendering reports for `verify.py`.
@@ -303,12 +417,16 @@ python3 benchmarking/trellis/verify.py \
   - `trellis-gate3-audit-v1` schema:
     `{"schema_version": "trellis-gate3-audit-v1", "verdict": "PASS", "auditor_model": "<non-empty>", "generator_model": "<non-empty>", "audited_at": "<RFC3339-UTC>", "ssot_core_sha256": "<64-hex>", "gcs_receipt_sha256": "<64-hex>", "report_sha256": "<64-hex>"}`.
   - Cross-model rule: both `auditor_model` and `generator_model` are required, non-blank, and
-    distinct (case-insensitive stripped comparison).
+    distinct after case-insensitive stripping of whitespace and any vendor prefix before `/` (for
+    example, `google/gemini-3.1-pro` normalizes to `gemini-3.1-pro`; an empty normalized ID such as
+    `vendor/` is rejected).
   - Hash rules: all three hashes are lowercase `[0-9a-f]{64}`. `ssot_core_sha256` is the SHA-256 of
     the canonical UTF-8 JSON of the explicit `ssot.json` core allowlist (`schema_version`,
-    `profile`, `cache_mode`, `arms`, `denominators`, `metrics`, `gates`, excluding
-    `ssot_core_sha256`, `publish_gate_status`, and `audit`); `gcs_receipt_sha256` and
-    `report_sha256` are raw-byte SHA-256 digests of the receipt and report files.
+    `profile`, `cache_mode`, `arms`, `denominators`, `metrics`, `gates` restricted to local
+    verification checks `TB-1` through `TB-9` and excluding pass-2 publish checks `TB-11`, `TB-12`,
+    and `TB-13`, plus `external_inputs`; excluding `ssot_core_sha256`, `publish_gate_status`, and
+    `audit`). `gcs_receipt_sha256` and `report_sha256` are raw-byte SHA-256 digests of the receipt
+    and report files.
   - Caveat: the Gate 3 receipt is unsigned and self-attested (cryptographic signing is out of
     scope).
 
@@ -316,6 +434,9 @@ python3 benchmarking/trellis/verify.py \
 
 - **Out of scope**: live GCS/Kubernetes queries, changing `bench` or `swebench-loader` output
   formats, cryptographic signatures on Gate 3 receipts.
-- **Implementation PR (`#413`) wiring**: adds `benchmarking/trellis` to `nix/ci.nix` (`pytest` and
-  `ruff check`), `.coveragerc`, `AGENTS.md`, `benchmarking/README.md`, and
-  `docs/dev/code-layout.md`.
+- **Implementation PR (`#413`) wiring**: adds `benchmarking/trellis` to
+  [`nix/ci.nix`](../../../nix/ci.nix) (`pytest` and `ruff check` under the
+  `Python client and integration tests` CI job), [`.coveragerc`](../../../.coveragerc),
+  [`hack/ci/coverage-summary.py`](../../../hack/ci/coverage-summary.py),
+  [`AGENTS.md`](../../../AGENTS.md), [`benchmarking/README.md`](../../../benchmarking/README.md),
+  and [`docs/dev/code-layout.md`](../../dev/code-layout.md).

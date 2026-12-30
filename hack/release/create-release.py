@@ -106,7 +106,7 @@ def detect_guest_base_image(repo_root: Path) -> str | None:
         return None
     for raw_line in ko_yaml.read_text(encoding="utf-8").splitlines():
         line = raw_line.split("#", 1)[0].strip()
-        m = re.match(r"^github\.com/agent-substrate/env/cmd/ate-env-guest:\s*(\S+)\s*$", line)
+        m = re.match(r"^github\.com/gke-labs/env-rl/cmd/ate-env-guest:\s*(\S+)\s*$", line)
         if m:
             return m.group(1)
     return None

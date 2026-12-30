@@ -167,8 +167,8 @@ def parse_go_coverage(covdir: pathlib.Path) -> tuple[float, int, int, list[tuple
             except ValueError:
                 continue
 
-            # Strip module prefix: github.com/agent-substrate/env/
-            path = target.split("github.com/agent-substrate/env/")[-1].split(":")[0]
+            # Strip module prefix: github.com/gke-labs/env-rl/
+            path = target.split("github.com/gke-labs/env-rl/")[-1].split(":")[0]
             pkg = "/".join(path.split("/")[:-1])
             if not pkg:
                 pkg = "."
@@ -347,9 +347,9 @@ def resolve_repo_relative_path(path_str: str) -> str:
     if (repo_root / p).is_file():
         return p.as_posix()
 
-    # Strip module prefix if present (e.g. github.com/agent-substrate/env/...)
-    if "github.com/agent-substrate/env/" in path_str:
-        sub = path_str.split("github.com/agent-substrate/env/")[-1]
+    # Strip module prefix if present (e.g. github.com/gke-labs/env-rl/...)
+    if "github.com/gke-labs/env-rl/" in path_str:
+        sub = path_str.split("github.com/gke-labs/env-rl/")[-1]
         if (repo_root / sub).is_file():
             return pathlib.Path(sub).as_posix()
 

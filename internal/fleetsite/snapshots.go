@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/env/internal/inventory"
+	"github.com/gke-labs/env-rl/internal/inventory"
 	"github.com/google/jsonschema-go/jsonschema"
 )
 

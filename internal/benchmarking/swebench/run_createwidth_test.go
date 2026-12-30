@@ -29,7 +29,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // syncBarrier releases its waiters once n have arrived, then resets.

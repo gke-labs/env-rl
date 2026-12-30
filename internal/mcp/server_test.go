@@ -22,12 +22,12 @@ import (
 	"strings"
 	"testing"
 
-	guestdaemon "github.com/agent-substrate/env/guest"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
-	internalmcp "github.com/agent-substrate/env/internal/mcp"
-	"github.com/agent-substrate/env/internal/tool"
+	guestdaemon "github.com/gke-labs/env-rl/guest"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakerouter"
+	internalmcp "github.com/gke-labs/env-rl/internal/mcp"
+	"github.com/gke-labs/env-rl/internal/tool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 )

@@ -18,7 +18,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/ate"
+	"github.com/gke-labs/env-rl/internal/ate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )

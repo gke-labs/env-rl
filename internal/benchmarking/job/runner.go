@@ -25,8 +25,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 // JobDriver executes a single scheduled or real RL job against the SUT and

@@ -20,9 +20,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/envstore"
-	"github.com/agent-substrate/env/internal/snapstore"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/snapstore"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 )
 
 func TestGetServerInfoFeaturesFollowConfig(t *testing.T) {

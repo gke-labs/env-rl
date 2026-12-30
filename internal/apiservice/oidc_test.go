@@ -27,8 +27,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/internaltest/fakeoidc"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakeoidc"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
 )
 
 // testSubject is the sub of the test tokens.
