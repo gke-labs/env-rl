@@ -254,31 +254,40 @@ be longer than the image pull plus the template's wakeup-probe timeout (`ate-env
 default covers the 120 s timeout of a `--sidecar-readyz` template plus three minutes for the pull;
 raise it if you set a longer `--wakeup-timeout`. Otherwise the first guest call after a slow wake
 fails with `Unavailable`, and a retry succeeds once the environment is up. A deleted environment
-fails a guest call at once with `NotFound`. By default, `ate-env-api` pools 4 persistent
-`round_robin` gRPC connections to the `atenet` router (`-router-pool-size=4`, `WF-9`) while keeping
-`-reactive-wake=false` (proactive pre-flight wake probes). Pass
-`ate-env manifest --router-pool-size=N` (or set `ATE_ENV_ROUTER_POOL_SIZE=N` when the server flag is
-absent; `0` restores one connection per guest call) to size the pool to your workload. Because the
-`atenet-router` Service is `ClusterIP`, kube-proxy pins each pooled connection to one router pod
-until the connection breaks or idles for 30 m: size `-router-pool-size` to at least your
-`atenet-router` replica count when running more than 4 router replicas, note that newly scaled-out
-router pods receive traffic from an existing `ate-env-api` replica only after reconnects, during a
-router rollout a pooled connection can stay on a draining pod across its 13 s `--drain-delay` until
-the old pod exits, and the 24 h `podidentity` client certificate and `servicedns` CA reload at
-handshake (see [docs/security/threat-model.md](security/threat-model.md)). To also skip the
-pre-flight wake probe on environments cached as awake on a single-replica `ate-env-api`, opt in
-with `ate-env manifest --reactive-wake` (or `ATE_ENV_REACTIVE_WAKE=true`). Keep
-`-reactive-wake=false` when running `--api-replicas` above 1 (each replica keeps its own 10 m
-`boundedAwakeCache`; see [docs/security/threat-model.md](security/threat-model.md) for the
-multi-replica `SignalProcess` and older-guest replay limits). With `-reactive-wake`, if an
-environment fails on a cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry
-and runs a bounded read-only actor-state check before any wake probe. `CRASHED` fails at once with
-`FailedPrecondition` (`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at
-once with `NotFound`. Otherwise, idempotent calls and `StartProcess` (to a guest with
-`start-request-id`) wake and retry, while `SignalProcess` and `StartProcess` to an older guest
-return `Unavailable` without replaying. If the control plane is slow or hangs, that state check can
-add up to `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
-`Unavailable` proceeds to wake or returns `Unavailable`.
+fails a guest call at once with `NotFound`.
+
+By default, `ate-env-api` pools 4 persistent `round_robin` gRPC connections to the `atenet` router
+(`-router-pool-size=4`, `WF-9`). Set another size with `ate-env manifest --router-pool-size=N`, or
+with `ATE_ENV_ROUTER_POOL_SIZE=N` when the server flag is absent. `0` opens one connection per guest
+call. The `atenet-router` Service is `ClusterIP`, thus kube-proxy pins each pooled connection to one
+router pod until the connection breaks or is idle for 30 m:
+
+- **Router replicas**: one `ate-env-api` replica sends guest calls to at most `N` router pods. With
+  more than 4 router replicas, set `N` to at least the replica count. kube-proxy selects the pods at
+  random, thus two connections can share a pod, and a larger `N` spreads the load better.
+- **Router scale-out**: a new router pod gets no calls from an `ate-env-api` replica until that
+  replica reconnects. Restart `ate-env-api` to spread its connections again.
+- **Router rollout**: a pooled connection can stay on a draining pod for the 13 s `--drain-delay`
+  and the drain after it, and the exit of the pod cuts the streams on it. The SDKs
+  resume a cut output stream.
+- **Certificates**: the 24 h `podidentity` client certificate and the `servicedns` CA reload at a
+  handshake only (see [docs/security/threat-model.md](security/threat-model.md)).
+
+`-reactive-wake` is off by default. On an `ate-env-api` with one replica, turn it on with
+`ate-env manifest --reactive-wake` (or `ATE_ENV_REACTIVE_WAKE=true`) to skip the wake probe before a call to
+an environment cached as awake. Keep it off when `--api-replicas` is above 1: each replica keeps its
+own 10 m `boundedAwakeCache` (see [docs/security/threat-model.md](security/threat-model.md) for the
+`SignalProcess` and older-guest replay limits). With `-reactive-wake`, if an environment fails on a
+cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
+read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
+(`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
+Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and retry,
+while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without replaying.
+The retry of a `StreamProcessOutput` that broke before its first message (`WF-11`) stays inside the
+same call: it does not run caller authentication or atespace authorization again, and
+`ate_env.output_resumes` does not count that cut. If the control plane is slow or hangs, that state
+check can add up to `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a
+fast-path `Unavailable` proceeds to wake or returns `Unavailable`.
 
 Measured in-cluster on GKE (`env-rl` `9357884d`, Substrate `e25999d93`, 2x `n2-standard-4` worker
 nodes, 1 `ate-env-api` replica, Go client with 4 connections, 8 warm actors, 64 `Env.Shell("true")`
