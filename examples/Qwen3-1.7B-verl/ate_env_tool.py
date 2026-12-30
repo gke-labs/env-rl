@@ -31,7 +31,8 @@ to purge.
 
 Config keys (tool_config.yaml):
   endpoint      ate-env-api address (default https://ate-env-api.ate-env.svc:7777).
-                Pass a bare host:port without https:// when ate-env-api runs with --api-tls=off.
+                When ate-env-api runs with --api-tls=off, pass a bare host:port without
+                https:// and leave SUBSTRATE_ENV_TLS_* unset (the client rejects the mix).
   max_envs      warm-pool size (default 16)
   timeout_s     per-execution timeout (default 30)
   rootfs_image  optional digest-pinned image to run instead of the guest image
