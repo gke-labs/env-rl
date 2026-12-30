@@ -7,6 +7,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `clients/python`: added `ate_env_rl.adapters.sandbox_provider` (`ContainerSpec`, `SandboxSpec`,
+  `Sandbox`, `SandboxProvider`, `WarmupController`, `SubstrateSandbox`, `SubstrateSandboxProvider`,
+  `CleanGradeTransition`, and `release_rollout_before_grade`; `TX-35` to `TX-42`, #414). Adapts
+  `SandboxFleet` and `LookaheadWarmer` to a backend-agnostic provider interface with no third-party
+  or `integrations/` imports, routing deny-all specs to `EgressPolicy()` (merging into one
+  `"shared"` warmer when the effective rollout policy is also deny-all per `FL-33`) and ordering
+  rollout handle release ahead of deny-all clean-copy grading acquisition.
 - `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
   `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
   through `BackendDriver`, track `shared=False` snapshots for teardown, and merge

@@ -1,22 +1,24 @@
 # Tunix integration: acceptance criteria
 
-Status: describes `main` at `3d004b3` plus the crash-reason (#138: #160, #161, checked 2026-12-18)
-and lost-sandbox (#139: #194 to #198, #228, checked 2026-12-17) work, and `google/tunix` `main` at
-`60bf6fc` as checked on 2026-12-08. The plan is in [README.md](./README.md). `TX-1` to `TX-13`,
-`TX-20` to `TX-27`, and `TX-32` to `TX-34` are met. `TX-28` to `TX-31` are open and tracked in #146.
-`TX-14` to `TX-19` need a cluster and the Substrate backend in Tunix, and are tracked in #146. The
-tests of the open rows do not exist yet. The pull request that meets a row adds its tests and marks
-it met.
+Status: describes `main` at `3d004b3` plus the crash-reason (#138: #160, #161, checked 2026-12-18),
+lost-sandbox (#139: #194 to #198, #228, checked 2026-12-17), and sandbox-provider adapter (#414)
+work, and `google/tunix` `main` at `60bf6fc` as checked on 2026-12-08. The plan is in
+[README.md](./README.md). `TX-1` to `TX-13`, `TX-20` to `TX-27`, and `TX-32` to `TX-42` are met.
+`TX-28` to `TX-31` are open and tracked in #146. `TX-14` to `TX-19` need a cluster and the Substrate
+backend in Tunix, and are tracked in #146. The tests of the open rows do not exist yet. The pull
+request that meets a row adds its tests and marks it met.
 
 Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request),
 **ongoing** (a recurring task with no end state).
 
-Ids run `TX-1` to `TX-19` in document order. `TX-20` to `TX-31` came with the reviews, and `TX-32`
-to `TX-34` came with the lost-sandbox work (#139): each sits at the end of the section of its group,
-so that the earlier ids did not change. The letter in a section title names the group (A, F, V, X)
-and is not part of the id. The unit tests are in
-[`clients/python/tests/test_r2egym.py`](../../../clients/python/tests/test_r2egym.py) and run
-against a fake R2E-Gym, without a cluster.
+Ids run `TX-1` to `TX-19` in document order. `TX-20` to `TX-31` came with the reviews, `TX-32` to
+`TX-34` came with the lost-sandbox work (#139), and `TX-35` to `TX-42` came with the sandbox
+provider adapter (#414): each sits at the end of its group so earlier ids did not change. The letter
+in a section title names the group (A, F, P, V, X) and is not part of the id. The unit tests are in
+[`clients/python/tests/test_r2egym.py`](../../../clients/python/tests/test_r2egym.py) (`TX-1` to
+`TX-34`) and
+[`clients/python/tests/test_sandbox_provider.py`](../../../clients/python/tests/test_sandbox_provider.py)
+(`TX-35` to `TX-42`), and run without a cluster.
 
 ## R2E-Gym adapter (A)
 
@@ -113,11 +115,19 @@ owning plan.
 The open asks of [README.md](./README.md) section 2.4 become `HB-` rows of the Harbor plan when each
 gets its issue.
 
-### Sandboxes Redesign Adapter and Release-Before-Grade Lifecycle (PR-4)
+## Sandbox provider adapter (P)
 
-| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Status | Tests                                                                                                                              |
-| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| TX-20 | `ate_env_rl.adapters.sandbox_provider` defines 3P-clean `ContainerSpec`, `SandboxSpec`, `Sandbox`, `SandboxProvider`, and `WarmupController` with zero imports from `integrations/`.                                                                                                                                                                                                                                                                                                               | PR     | `test_tx20_protocols_and_specs_are_runtime_checkable`                                                                              |
-| TX-21 | `SubstrateSandboxProvider` adapts `SandboxFleet` to `SandboxProvider` and `WarmupController`, validates `SandboxSpec` (rejecting unsupported sidecars, unknown `network_mode`, per-spec resource/command overrides, and non-deny-all `grading_egress_policy` with `ValueError`), routes `"deny-all"` / `"none"` specs to `EgressPolicy()` on `Task.egress_policy`, and wires a separate deny-all `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` grading pool alongside the rollout warmer. | PR     | `test_tx21_provider_wires_rollout_and_deny_all_grading_warmers`, `test_tx21_provider_rejects_unsupported_specs_and_grading_policy` |
-| TX-22 | `SubstrateSandbox` implements `Sandbox` (`exec(..., check=False)`, `copy_to`, `copy_from` via `handle.read_file_bytes`, `is_alive`, `reset`, `close`) over a `SandboxHandle`, rejects unsupported non-primary `container` targets with `ValueError`, raises `NotImplementedError` on `reset()`, rejects I/O after `close()` with `RuntimeError`, and retries `close()` if release fails.                                                                                                           | PR     | `test_tx22_sandbox_exec_copy_liveness_and_container_guard`                                                                         |
-| TX-23 | `release_rollout_before_grade` releases the rollout `Sandbox` handle before acquiring the deny-all clean-copy grading `Sandbox`, records `CleanGradeTransition(rollout_released_before_grade_acquire=True, handle_release_s=..., grade_acquire_s=...)` (client handle-order sequencing, not physical worker slot drain), and always releases the grading `Sandbox` on exit even when grading raises.                                                                                               | PR     | `test_tx23_release_rollout_before_grade_orders_handle_release`, `test_tx23_release_rollout_before_grade_releases_grade_on_error`   |
+Backend-agnostic `SandboxProvider` / `WarmupController` protocols and `SubstrateSandboxProvider`
+over `SandboxFleet` and `LookaheadWarmer` in `ate_env_rl.adapters.sandbox_provider` (distinct from
+`nemo_gym_substrate.SubstrateSandboxProvider` in `integrations/nemo-gym`).
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Status     | Tests                                                                   |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ----------------------------------------------------------------------- |
+| TX-35 | `ate_env_rl.adapters.sandbox_provider` defines runtime-checkable `Sandbox`, `SandboxProvider`, and `WarmupController` protocols plus frozen `ContainerSpec` (with `None` resource/command defaults) and `SandboxSpec` (read-only unaliased `env_vars`/`metadata`, hashable, `env_vars` omitted from `repr`), with no third-party or `integrations/` imports, and exports them in `ate_env_rl.adapters.__all__`.                                                              | met (#414) | `test_tx35_protocols_specs_exports_and_immutability`                    |
+| TX-36 | `SubstrateSandboxProvider` validates constructor arguments eagerly (rejecting `AsyncSandboxFleet` with `TypeError`, invalid `keep_finished`, non-`EgressPolicy` policies, and non-deny-all `grading_egress_policy` while canonicalizing `rollout_egress_policy`) and validates `SandboxSpec` (rejecting empty `task_id`/`primary.name`/`primary.image`, sidecars, unknown or non-`str` `network_mode`, and non-`None` resource/command overrides naming the rejected field). | met (#414) | `test_tx36_constructor_and_spec_validation`                             |
+| TX-37 | `SubstrateSandboxProvider` routes `"deny-all"`, `"none"`, `"deny_all"`, and `"closed"` specs to `EgressPolicy()` and `"public"` specs to `rollout_egress_policy`, warms separate `"rollout"` and `"grading"` `LookaheadWarmer` pools when policies differ, and merges counts into one `"shared"` `LookaheadWarmer` when the effective rollout policy is deny-all (`FL-33`).                                                                                                  | met (#414) | `test_tx37_real_fleet_separate_and_shared_deny_all_warmers`             |
+| TX-38 | `SubstrateSandboxProvider` tracks `int` step IDs per warmer under a lock so asymmetric, empty, lookahead, and duplicate steps succeed or fail cleanly on real `LookaheadWarmer`, rejects non-`int`/`bool` `step_id` without mutating state, closes both warmers on error, calls `fleet.close()` in `close()`, and rejects `warm_step`/`acquire` after `close()`.                                                                                                             | met (#414) | `test_tx38_warmer_step_lifecycle_locking_and_close`                     |
+| TX-39 | `SubstrateSandbox` implements `Sandbox` (`exec(..., check=False)`, `copy_to`, `copy_from` via `handle.read_file_bytes`, `is_alive`, `reset` raising `NotImplementedError`, `close`) over a real `SandboxHandle`, rejects non-primary `container` targets with `ValueError`, rejects I/O after `close()` with `RuntimeError`, and isolates post-acquire `env_vars` mutations.                                                                                                 | met (#414) | `test_tx39_sandbox_exec_copy_liveness_and_env_isolation`                |
+| TX-40 | `SubstrateSandbox.close()` and `SubstrateSandboxProvider.release()` synchronize via a per-sandbox `RLock`, reject foreign or non-`SubstrateSandbox` objects, allow callers to retry `close()` when `fleet.release()` raises (noting `SubstrateBackendDriver` defers failed deletes to `teardown()`/`reap()` and `SandboxHandle` closes its runtime on release failure), and make subsequent `close()` calls idempotent once released.                                        | met (#414) | `test_tx40_release_locking_foreign_and_real_substrate_retry`            |
+| TX-41 | `release_rollout_before_grade` validates `grade_spec` before releasing `rollout_sandbox`, waits for any in-flight rollout release, orders rollout handle release ahead of deny-all grading acquisition, and records `CleanGradeTransition` (client handle-order sequencing, not physical worker slot drain).                                                                                                                                                                 | met (#414) | `test_tx41_release_rollout_before_grade_validation_and_ordering`        |
+| TX-42 | `release_rollout_before_grade` always releases `grade_sandbox` on exit (including when `grade_sandbox.sandbox_id` raises) and logs a failing `provider.release(grade_sandbox)` without masking a grading exception.                                                                                                                                                                                                                                                          | met (#414) | `test_tx42_release_rollout_before_grade_error_cleanup_and_preservation` |

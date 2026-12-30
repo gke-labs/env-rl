@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark task converters and in-sandbox reward evaluation adapters."""
+"""Benchmark task converters, evaluation adapters, and sandbox provider interfaces."""
 
 from . import r2egym, sandbox_provider
 from .base import BenchmarkAdapter, EvalResult

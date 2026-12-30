@@ -1721,6 +1721,21 @@ of turning them into agent observations:
 - **Live sandbox outcomes (`TX-3`):** In-guest non-zero exits and command timeouts stay R2E-Gym
   `(output, exit code)` results.
 
+The sandbox provider adapter (`ate_env_rl.adapters.sandbox_provider`, `TX-35` to `TX-42`) exposes
+backend-agnostic `Sandbox`, `SandboxProvider`, and `WarmupController` protocols together with
+`SubstrateSandbox`, `SubstrateSandboxProvider`, and `release_rollout_before_grade` over
+`SandboxFleet` and `LookaheadWarmer` (distinct from `nemo_gym_substrate.SubstrateSandboxProvider` in
+`integrations/nemo-gym`):
+
+- **Network modes and warm pools (`FL-33`):** `"deny-all"`, `"none"`, `"deny_all"`, and `"closed"`
+  (case-insensitive) map to `EgressPolicy()` (requiring the server `egress_policy` feature);
+  `"public"` maps to `rollout_egress_policy` (falling back to `FleetConfig.egress_policy`, server
+  default, or deny-all when `None`). When the effective rollout policy is also deny-all, rollout and
+  grading share a single `"shared"` `LookaheadWarmer`.
+- **Clean-copy grading handoff:** `release_rollout_before_grade(provider, rollout_sandbox, grade_spec)`
+  validates `grade_spec`, releases the rollout handle before acquiring a deny-all grading sandbox,
+  returns a `CleanGradeTransition` timing record, and always releases the grading sandbox on exit.
+
 ### Observability
 
 Three layers, all off the hot path when disabled. The base install has
