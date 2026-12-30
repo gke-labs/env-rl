@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -89,9 +90,10 @@ func wf29StartWithFDs(t *testing.T, tr *Tracker, opts StartOptions, orig syscall
 // pipes, the stdin pipe, /dev/ptmx, /dev/pts/N and cmd.Start (/dev/null and
 // fork/exec). For each PTY and stdin setting it runs Start with 0, 1, 2, ...
 // free descriptors until Start succeeds. Each failed start must leave LogDir
-// empty and the descriptor count where it was. The test fails if a step
-// never fails, so a change in Start that skips a step shows up. It does not
-// run in parallel: it changes RLIMIT_NOFILE for the whole test binary.
+// empty and the descriptor count where it was, and the start that succeeds
+// must close its descriptors once the process is done. The test fails if a
+// step never fails, so a change in Start that skips a step shows up. It does
+// not run in parallel: it changes RLIMIT_NOFILE for the whole test binary.
 func TestWF29FailedStartAtEveryFD(t *testing.T) {
 	fixtures := wf29Fixtures(t)
 	var orig syscall.Rlimit
@@ -103,6 +105,12 @@ func TestWF29FailedStartAtEveryFD(t *testing.T) {
 			t.Errorf("restoring RLIMIT_NOFILE: %v", err)
 		}
 	})
+	// The first start in the process probes pidfd support once and caches
+	// the result. Run it now, while descriptors are free: with a full table
+	// the probe fails with EMFILE and disables pidfd for the whole binary.
+	if err := exec.Command("true").Run(); err != nil {
+		t.Fatalf("warming up os/exec: %v", err)
+	}
 
 	common := []string{"creating stdout log", "creating stderr log", "starting process"}
 	pipes := append([]string{"opening stdout pipe", "opening stderr pipe"}, common...)
@@ -159,6 +167,11 @@ func wf29SweepFDs(t *testing.T, fixtures string, orig syscall.Rlimit, tty, stdin
 			if got := wf29Listing(t, logDir); !slices.Equal(got, want) {
 				t.Errorf("free=%d: started, LogDir = %v, want %v", free, got, want)
 			}
+			// reap closes the spool files after Done. Wait for them so
+			// they do not close during the next sweep.
+			if fdAfter := wf29WaitFDs(t, fdBefore); fdAfter > fdBefore {
+				t.Errorf("free=%d: started and done, open fds = %d, want <= %d before", free, fdAfter, fdBefore)
+			}
 			return seen
 		}
 		if !errors.Is(err, syscall.EMFILE) {
@@ -175,7 +188,8 @@ func wf29SweepFDs(t *testing.T, fixtures string, orig syscall.Rlimit, tty, stdin
 		if got := wf29Listing(t, logDir); len(got) != 0 {
 			t.Errorf("free=%d: %v left %v", free, err, got)
 		}
-		if fdAfter := wf29WaitFDs(t, fdBefore); fdAfter > fdBefore {
+		// A failed Start closes what it opened before it returns.
+		if fdAfter := wf29FDCount(t); fdAfter > fdBefore {
 			t.Errorf("free=%d: %v: open fds = %d, want <= %d before", free, err, fdAfter, fdBefore)
 		}
 	}
