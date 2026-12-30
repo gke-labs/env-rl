@@ -1,6 +1,6 @@
 # Docker Compose tasks without a Docker daemon: acceptance criteria
 
-Status: proposal, 2026-12-21, written against `env-rl` `main` at `b264b668`, Substrate `v1.1.0` and
+Status: proposal, 2026-12-30, written against `env-rl` `main` at `2909c2f9`, Substrate `v1.1.0` and
 Harbor `0.25.0` (the version in `uv.lock`). No row is met. The plan is [README.md](./README.md). The
 spike of decision `HC-B` comes before each code pull request. Its result can change the rows of
 group I.
@@ -9,25 +9,28 @@ Status values: **met** (on `main`, with the tests named), **PR** (an open pull r
 **open** (planned, no pull request), **not planned** (decided against; see [README.md](./README.md),
 Non-goals).
 
-Ids run `HC-1` to `HC-38` in document order. The letter in a section title names the group and is
-not part of the id. The Tests column names the planned tests. A pull request can change a test name
-when it sets the row to met.
+Ids run `HC-1` to `HC-38` in document order. `HC-39` to `HC-43` came with the review, and each sits
+with its group. The letter in a section title names the group and is not part of the id. A sidecar
+is a Compose service other than `main`. The Tests column names the planned tests. A pull request can
+change a test name when it sets the row to met.
 
 ## Parser and classifier (P)
 
 Pull request 2. Python, in `integrations/harbor`. No cluster.
 
-| ID   | Criterion                                                                                                                                                                                             | Status | Tests                                                       |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
-| HC-1 | The parser reads `environment/docker-compose.yaml` in Python and returns the services, networks and volumes. It does not run the `docker` binary.                                                     | open   | `test_hc1_parser_reads_the_fixture_without_docker`          |
-| HC-2 | The classifier places a task in one of two groups: runs, or refused. A refused task has one reason per key, and each reason names the service and the key.                                            | open   | `test_hc2_each_refused_key_has_a_reason`                    |
-| HC-3 | The classifier refuses each key that the table of `HC-C` does not name. An unknown key is not ignored.                                                                                                | open   | `test_hc3_unknown_key_is_refused`                           |
-| HC-4 | The classifier refuses `privileged`, a Docker socket mount, `devices`, `network_mode: host` and `none`, `ipam`, a fixed address, `pid`, `ipc`, `ulimits`, a GPU and `deploy.replicas` above 1.        | open   | `test_hc4_refused_keys` (one case per key)                  |
-| HC-5 | The classifier refuses networks that separate services. It accepts one network, and more networks that each hold all services.                                                                        | open   | `test_hc5_separate_networks_are_refused`                    |
-| HC-6 | The classifier refuses a port that two services declare, a service that declares port 80, more than 10 services, and `shm_size` above 64 MiB.                                                         | open   | `test_hc6_port_and_size_limits`                             |
-| HC-7 | The classifier refuses a bind mount from outside the task directory and an `env_file` outside it. A path with `..` that leaves the task directory is refused.                                         | open   | `test_hc7_paths_stay_in_the_task_directory`                 |
-| HC-8 | Interpolation supports `${VAR}` and `${VAR:-default}`. An unset variable without a default refuses the task.                                                                                          | open   | `test_hc8_interpolation`                                    |
-| HC-9 | `python -m ate_env_harbor.compose check <path>` prints one line per task with the group and the reasons, and the totals. It needs no cluster and no `docker`. The exit code is 0 when each task runs. | open   | `test_hc9_check_command_output`, `test_hc9_check_exit_code` |
+| ID    | Criterion                                                                                                                                                                                                                                                 | Status | Tests                                                       |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----------------------------------------------------------- |
+| HC-1  | The parser reads `environment/docker-compose.yaml` in Python and returns the services, networks and volumes. It does not run the `docker` binary.                                                                                                         | open   | `test_hc1_parser_reads_the_fixture_without_docker`          |
+| HC-2  | The classifier places a task in one of two groups: runs, or refused. A refused task has one reason per key, and each reason names the service and the key.                                                                                                | open   | `test_hc2_each_refused_key_has_a_reason`                    |
+| HC-3  | The classifier refuses each key that the table of `HC-C` does not name. An unknown key is not ignored.                                                                                                                                                    | open   | `test_hc3_unknown_key_is_refused`                           |
+| HC-4  | The classifier refuses `privileged`, a Docker socket mount, `devices`, `network_mode: host` and `none`, `ipam`, a fixed address, `pid`, `ipc`, `ulimits`, a GPU and `deploy.replicas` above 1, `secrets` and `configs`.                                   | open   | `test_hc4_refused_keys` (one case per key)                  |
+| HC-5  | The classifier refuses networks that separate services. It accepts one network, and more networks that each hold all services.                                                                                                                            | open   | `test_hc5_separate_networks_are_refused`                    |
+| HC-6  | The classifier refuses a port that two services declare, a service that declares port 80 or a port of the service guests, more than 10 services with `main`, and `shm_size` above 64 MiB.                                                                 | open   | `test_hc6_port_and_size_limits`                             |
+| HC-7  | The classifier refuses a bind mount from outside the task directory and an `env_file` outside it. A path with `..` that leaves the task directory is refused.                                                                                             | open   | `test_hc7_paths_stay_in_the_task_directory`                 |
+| HC-8  | Interpolation supports `${VAR}` and `${VAR:-default}`. An unset variable without a default refuses the task.                                                                                                                                              | open   | `test_hc8_interpolation`                                    |
+| HC-9  | `python -m ate_env_harbor.compose check <path>` prints one line per task with the group and the reasons, and the totals. It needs no cluster and no `docker`. The exit code is 0 when each task runs.                                                     | open   | `test_hc9_check_command_output`, `test_hc9_check_exit_code` |
+| HC-39 | A task is refused before start when Harbor passes extra Compose files (`extra_docker_compose_paths` is not empty). The reason names the files.                                                                                                            | open   | `test_hc39_extra_compose_files_are_refused`                 |
+| HC-40 | The keys of `main` follow their table in `HC-C`. A keep-alive command and a `healthcheck` are ignored with a log line. Another `command` or `entrypoint`, and a sidecar that waits for `main` with a condition other than `service_started`, are refused. | open   | `test_hc40_main_keys` (one case per row)                    |
 
 ## API and templates (A)
 

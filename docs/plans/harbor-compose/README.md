@@ -1,6 +1,6 @@
 # Plan: Docker Compose tasks without a Docker daemon
 
-Status: proposal, 2026-12-21, checked against `main` at `b264b668`, Substrate `v1.1.0` and Harbor
+Status: proposal, 2026-12-30, checked against `main` at `2909c2f9`, Substrate `v1.1.0` and Harbor
 `0.25.0` (the version in `uv.lock`). The criteria are rows `HC-1` to `HC-38` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `HC-A` to `HC-I` are proposals until
 the review. Issue: #46 (track 2). The spike in [Gate](#gate-the-spike-hc-b) comes before each code
@@ -11,6 +11,9 @@ pull request of this plan.
 A Harbor task with a `docker-compose.yaml` runs on ate-env as one environment. Each Compose service
 is one container of that environment. No Docker daemon runs in the rollout, on the worker node, or
 on the machine that starts the job.
+
+In this plan a **sidecar** is a Compose service other than `main`, as in Harbor. It is not the
+process that `ate-env manifest template --sidecar` starts beside the guest in the one container.
 
 - CUJ 1: As a researcher, I should be able to run a Harbor dataset whose tasks have sidecar services
   (a database, a target web server, a tool server), so that I do not move the dataset to another
@@ -25,9 +28,9 @@ on the machine that starts the job.
 ## Non-goals
 
 - A container engine inside the sandbox (Docker in Docker). Issue #46 track 3 owns it.
-- One environment per service on a private network. Substrate blocks traffic between actors
-  (Substrate `docs/security/identity.md`). Tasks that need separate networks per service stay on
-  another backend (issue #46 track 1, #237).
+- One environment per service on a private network. Actors cannot reach each other directly
+  (Substrate `docs/security/security.md`; `docs/security/identity.md`, Actor → Actor). Tasks that
+  need separate networks per service stay on another backend (issue #46 track 1, #237).
 - `privileged`, the Docker socket, devices and GPUs.
 - Compose support in the NeMo Gym, OpenHands and E2B integrations. They can reuse the server and
   guest parts later.
@@ -107,8 +110,10 @@ The containers share one network namespace, as the containers of a pod do. Each 
 own root filesystem, environment and process tree. One snapshot covers all services, thus a resume
 or a fork gives a consistent set.
 
-Issue #46 already rejects the two other shapes. One environment per service has no network path. One
-merged container gives the agent the files and the environment of each service.
+Issue #46 already rejects the two other shapes. One environment per service has no direct network
+path: a call between actors goes through the egress gateway and an app frontend that authorizes it,
+and a Compose service expects a plain socket. One merged container gives the agent the files and the
+environment of each service.
 
 ### Gate: the spike (HC-B)
 
@@ -136,6 +141,10 @@ The provider parses `environment/docker-compose.yaml` in Python. It does not cal
 binary. It places each task in one of two groups: runs, or refused with one reason per key. There is
 no fallback to a Docker daemon.
 
+Harbor `0.25.0` also accepts Compose files on the job (`--extra-docker-compose`) and merges them
+after the task file. The provider refuses a task when `extra_docker_compose_paths` is not empty, and
+the reason names the files. A merge is a later step (open question 9).
+
 | Compose key                                                                              | Handling                                                                                              |
 | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `image`, `build`                                                                         | An image by digest. A `build` is built in the prepare step (`HC-H`).                                  |
@@ -151,14 +160,28 @@ no fallback to a Docker daemon.
 | A bind mount of a path in the task directory                                             | Copied into the container at start. Changes do not go back.                                           |
 | `cap_add`                                                                                | Passed when Substrate can add the capability. Refused otherwise.                                      |
 | `deploy.resources.limits`, `cpus`, `mem_limit`                                           | Container limits. The actor size is the sum.                                                          |
-| `user`                                                                                   | Passed to the service. `main` keeps the rules of `HB-17` and `HB-18`.                                 |
+| `user`                                                                                   | Passed to the service. `main` keeps the rule of `HB-16`.                                              |
 | `tty`, `stdin_open`, `restart`, `container_name`, `profiles` (default only)              | Ignored, with one log line per key.                                                                   |
 
 Refused, each with a reason that names the key: `privileged`, a Docker socket mount, `devices`,
 `network_mode: host` or `none`, networks that separate services, `ipam` and fixed addresses, a bind
-mount from outside the task directory, `ulimits`, `pid`, `ipc`, `shm_size` above 64 MiB, external
-`secrets` and `configs`, `deploy.replicas` above 1, GPUs, more than 10 services, a service that
-declares port 80 (`HC-E`), and each key that this table does not name.
+mount from outside the task directory, `ulimits`, `pid`, `ipc`, `shm_size` above 64 MiB, `secrets`
+and `configs` (from a file also), `deploy.replicas` above 1, GPUs, more than 10 services with
+`main`, a service that declares port 80 or a port of the service guests (`HC-E`), and each key that
+this table does not name.
+
+The keys of `main` have their own rules, because the guest is the command of `main` and no
+`StartService` call reaches it:
+
+| Key of `main`                                      | Handling                                                                                                                                                        |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`                                          | A command that only keeps the container alive (`sleep infinity`, `tail -f /dev/null`, also in `sh -c`) is ignored, with a log line. Another command is refused. |
+| `entrypoint`                                       | The same rule. The `ENTRYPOINT` and `CMD` of the image do not run, as today.                                                                                    |
+| `environment`, `env_file`, `working_dir`, `user`   | Applied to each `exec`, as `HB-15` and `HB-16` do for the values of the task.                                                                                   |
+| `healthcheck`                                      | Ignored, with a log line. The guest's `/readyz` decides when `main` is ready.                                                                                   |
+| `depends_on`                                       | `start()` returns after each dependency meets its condition.                                                                                                    |
+| `depends_on: main` in a sidecar, `service_started` | Met when `main` is ready.                                                                                                                                       |
+| `depends_on: main` in a sidecar, other conditions  | Refused.                                                                                                                                                        |
 
 `python -m ate_env_harbor.compose check <dataset path>` prints one line per task with the group and
 the reasons, and the totals. It needs no cluster.
@@ -348,6 +371,8 @@ This plan changes the core API and the guest. Pull requests 3 and 4 update
    spike. Until then, refuse.
 7. Should `ate-env` (the CLI) create a Compose environment? Proposal: no. The provider is the only
    caller in this plan.
-8. How does a call reach a service guest without a pass through `main` (`HC-E`)? Proposal: test a
+8. Can the provider merge the files of `--extra-docker-compose`? Proposal: a later pull request. The
+   merge must follow the rules of Compose for each key. Until then, refuse.
+9. How does a call reach a service guest without a pass through `main` (`HC-E`)? Proposal: test a
    direct ingress port in the spike. If there is none, use the two tokens and call a sidecar for
    evidence only after `main` is stopped.
