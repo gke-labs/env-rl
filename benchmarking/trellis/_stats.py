@@ -325,6 +325,7 @@ def evaluate_diagnostic_profile(
     arm_passing: Mapping[str, bool],
     arm_infra_fault_counts: Mapping[str, int | None] | None = None,
     arm_observed_nodes: Mapping[str, Sequence[str]] | None = None,
+    arm_validity_waived: Mapping[str, bool] | None = None,
 ) -> CheckResult:
     """Validate diagnostic fault-injection profile and zero-escape invariants (TB-7)."""
     if not isinstance(diagnostic_doc, Mapping):
@@ -408,6 +409,13 @@ def evaluate_diagnostic_profile(
                 ctrl_arm = run_to_arm[cid]
                 if not arm_passing.get(ctrl_arm, False):
                     failures.append(f"control arm {ctrl_arm!r} ({cid}) did not pass")
+                if arm_validity_waived is not None and arm_validity_waived.get(
+                    ctrl_arm, False
+                ):
+                    failures.append(
+                        f"control arm {ctrl_arm!r} ({cid}) has invalid report.validity "
+                        "(Rule 4 waiver applies to fault arms only)"
+                    )
                 if arm_infra_fault_counts is not None:
                     ctrl_faults = arm_infra_fault_counts.get(ctrl_arm)
                     if ctrl_faults is None:
@@ -590,8 +598,9 @@ def evaluate_paired_ratio_gate(
     t_crit = t_crit_95_one_sided(n - 1)
     upper_lr = mean_lr + t_crit * se_lr
 
+    is_constant_direct = all_direct_ok and len(set(direct_ratios)) == 1
     try:
-        if all_direct_ok and sd_lr == 0.0 and len(set(direct_ratios)) == 1:
+        if is_constant_direct:
             geom_mean = direct_ratios[0]
             upper_ratio = direct_ratios[0]
         else:
@@ -603,7 +612,7 @@ def evaluate_paired_ratio_gate(
     if not math.isfinite(geom_mean) or not math.isfinite(upper_ratio):
         return CheckResult(key=key, status="BLOCKED", detail="non-finite ratio bound")
 
-    if all_direct_ok and sd_lr == 0.0 and len(set(direct_ratios)) == 1:
+    if is_constant_direct:
         point_ok = geom_mean < max_ratio_f if strict_less else geom_mean <= max_ratio_f
         upper_ok = point_ok
     else:

@@ -756,15 +756,15 @@ class TestTrellisVerify(unittest.TestCase):
             self.assertEqual(s_op.status, "FAIL")
 
             (py_arm / "traces" / "r2e" / "w0.jsonl").write_bytes(b"\xff\xfe\n")
-            s_utf8, _, _ = verify.verify_events_and_traces(
-                py_arm,
-                arm="py-arm",
-                report=rep_py,
-                allowed_runs={"run-py"},
-                trace_captured=True,
-            )
-            self.assertEqual(s_utf8.status, "FAIL")
-            self.assertIn("w0.jsonl:1", s_utf8.detail)
+            with self.assertRaises(verify.InputFormatError) as cm_utf8:
+                verify.verify_events_and_traces(
+                    py_arm,
+                    arm="py-arm",
+                    report=rep_py,
+                    allowed_runs={"run-py"},
+                    trace_captured=True,
+                )
+            self.assertIn("w0.jsonl:1", str(cm_utf8.exception))
 
             # FIFO and directory named *.jsonl fail cleanly without hanging.
             (py_arm / "traces" / "r2e" / "w0.jsonl").unlink()
@@ -1517,6 +1517,7 @@ class TestTrellisVerify(unittest.TestCase):
             )
 
     def test_regressions_prom_fault_classification_edges_and_mutations(self) -> None:
+        """Regression tests for TB-1..TB-13: prom formats, fault classification, exact bounds, and exit-2 UTF-8."""
         # 1. Tab-prefixed .prom (sample-node-cache.sh / measure/k8s.go), sampled-empty node,
         #    ate_imagecache_outcome label, fractional counter rejection, optional JSON bytes_used.
         with tempfile.TemporaryDirectory() as td:
@@ -1594,18 +1595,20 @@ class TestTrellisVerify(unittest.TestCase):
                     "FAIL",
                 )
 
-        # 2. Exact zero-variance boundary T6 (105/100 == 1.05, strict_less=True) -> FAIL,
+        # 2. Exact zero-variance boundary T6 (105/100 == 1.05, strict_less=True) -> FAIL across n=5..50,
         #    plus T4 point-pass / upper-fail -> INCONCLUSIVE, and extra baseline block_id -> BLOCKED.
-        self.assertEqual(
-            verify.evaluate_paired_ratio_gate(
-                "T6",
-                {str(i): 105 for i in range(5)},
-                {str(i): 100 for i in range(5)},
-                max_ratio=1.05,
-                strict_less=True,
-            ).status,
-            "FAIL",
-        )
+        for n_rep in range(5, 51):
+            self.assertEqual(
+                verify.evaluate_paired_ratio_gate(
+                    "T6",
+                    {str(i): 105 for i in range(n_rep)},
+                    {str(i): 100 for i in range(n_rep)},
+                    max_ratio=1.05,
+                    strict_less=True,
+                ).status,
+                "FAIL",
+                f"n={n_rep}",
+            )
         self.assertEqual(
             verify.evaluate_paired_ratio_gate(
                 "T4",
@@ -1869,6 +1872,129 @@ class TestTrellisVerify(unittest.TestCase):
             verify.lint_report_against_ssot(dup_md, {"metrics": {"m": 0.5}}).status,
             "FAIL",
         )
+
+        # 7. Isolated tests: (a) missing join when only task instance differs on a clean arm,
+        #    (b) pure SDK trace unknown op (no worker/tags) asserts 'invalid TraceEvent op',
+        #    (c) inconsistent fault_classification rate & waived control validity fail,
+        #    (d) invalid UTF-8 in system_description, cache_after.prom, preflight, events, traces exits 2.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arm_j = _make_arm(root, "join-arm", run_id="run-j")
+            rep_j = json.loads((arm_j / "report.json").read_text())
+            ev_rows = [
+                json.loads(ln)
+                for ln in (arm_j / "events" / "r2e.jsonl").read_text().splitlines()
+            ]
+            ev_rows[0]["instance"] = "inst-unmatched"
+            _write_jsonl(arm_j / "events" / "r2e.jsonl", ev_rows)
+            _, r_mj, _ = verify.verify_events_and_traces(
+                arm_j,
+                arm="join-arm",
+                report=rep_j,
+                allowed_runs={"run-j"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_mj.status, "FAIL")
+            self.assertIn("missing matching trace", r_mj.detail)
+
+            arm_sdk = _make_arm(root, "sdk-op-arm", run_id="run-sdk")
+            rep_sdk = json.loads((arm_sdk / "report.json").read_text())
+            _write_jsonl(
+                arm_sdk / "traces" / "w0.jsonl",
+                [
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:01Z",
+                        "run": "run-sdk",
+                        "env": "env-sdk-op-arm-1",
+                        "instance": "inst-1",
+                        "op": "bogus_sdk_op",
+                        "dur_ms": 1.0,
+                        "ok": True,
+                    }
+                ],
+            )
+            s_sdk, _, _ = verify.verify_events_and_traces(
+                arm_sdk,
+                arm="sdk-op-arm",
+                report=rep_sdk,
+                allowed_runs={"run-sdk"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_sdk.status, "FAIL")
+            self.assertIn("invalid TraceEvent op", s_sdk.detail)
+
+            # Inconsistent fault_classification rate (infra_dropped=0, rate=1.0) fails.
+            arm_fc = _make_arm(root, "fc-arm", run_id="run-fc")
+            rep_fc = json.loads((arm_fc / "report.json").read_text())
+            rep_fc["fault_classification"] = {
+                "all_rollouts": 2,
+                "infra_dropped": 0,
+                "tier1_dropped": 0,
+                "tier2_policy": 0,
+                "tier3_dropped": 0,
+                "recovered_retries": 0,
+                "infra_fault_rate": 1.0,
+                "target_rate": 0.02,
+                "meets_target": False,
+            }
+            _, r_fc, _ = verify.verify_events_and_traces(
+                arm_fc,
+                arm="fc-arm",
+                report=rep_fc,
+                allowed_runs={"run-fc"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_fc.status, "FAIL")
+            self.assertIn("infra_fault_rate", r_fc.detail)
+
+            # Diagnostic control arm with waived Rule 4 invalidity fails.
+            r_ctrl_waived = verify.evaluate_diagnostic_profile(
+                dict(
+                    diag_base,
+                    target_nodes=["n1"],
+                    expected_infra_faults_min=1,
+                    observed_infra_faults=2,
+                ),
+                arm_runs={"fault-arm": "run-fault", "ctrl-arm": "run-ctrl"},
+                arm_orphans={"fault-arm": 0, "ctrl-arm": 0},
+                arm_passing={"fault-arm": True, "ctrl-arm": True},
+                arm_infra_fault_counts={"fault-arm": 2, "ctrl-arm": 0},
+                arm_observed_nodes={"fault-arm": ["n1"], "ctrl-arm": ["n1"]},
+                arm_validity_waived={"fault-arm": True, "ctrl-arm": True},
+            )
+            self.assertEqual(r_ctrl_waived.status, "FAIL")
+            self.assertIn(
+                "Rule 4 waiver applies to fault arms only", r_ctrl_waived.detail
+            )
+
+        # Invalid UTF-8 across system_description, cache_after.prom, preflight, events, traces exits 2.
+        for rel_target, use_prom in (
+            ("system_description.json", False),
+            ("cache_after.prom", True),
+            ("preflight-coverage.json", False),
+            ("events/r2e.jsonl", False),
+            ("traces/w0.jsonl", False),
+        ):
+            with tempfile.TemporaryDirectory() as td_u:
+                root_u = Path(td_u)
+                arm_u = _make_arm(root_u, "u-arm", run_id="run-u", use_prom=use_prom)
+                (arm_u / rel_target).write_bytes(b"\xff\xfe\x00\n")
+                rc_u, _, _ = _run_cli(
+                    [
+                        "--bundle-dir",
+                        str(root_u),
+                        "--profile",
+                        "standard",
+                        "--expected-arm",
+                        "u-arm",
+                        "--cache-mode",
+                        "truly_hot",
+                    ]
+                )
+                self.assertEqual(
+                    rc_u, 2, f"expected exit 2 for invalid UTF-8 in {rel_target}"
+                )
 
 
 if __name__ == "__main__":

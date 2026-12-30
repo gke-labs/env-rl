@@ -26,6 +26,7 @@ from typing import Any
 from ._io import (
     CheckResult,
     InputFormatError,
+    JsonlStreamError,
     is_finite_number,
     is_rfc3339,
     is_strict_int,
@@ -196,6 +197,7 @@ def _validate_bench_artifact_report(
         info["reported_failed"] = failed
 
     info["trace_captured"] = bool(rep.get("trace_captured", False))
+    info["validity_waived"] = False
 
     # validity is optional (bench report -dest omits it; bench run / swebench-loader -validate emit it).
     validity = rep.get("validity")
@@ -236,6 +238,8 @@ def _validate_bench_artifact_report(
                         errors.append(
                             f"{label}: unwaived validity reasons in diagnostic profile: {unwaived}"
                         )
+                    else:
+                        info["validity_waived"] = True
 
     return errors, info
 
@@ -461,13 +465,14 @@ def verify_expected_arms(
                         )
 
         sys_path = arm_dir / "system_description.json"
-        try:
+        if not sys_path.exists():
+            errors.append(
+                f"arms/{arm}/system_description.json: missing required system_description.json"
+            )
+        else:
             sys_doc = load_json_file(
                 sys_path, label=f"arms/{arm}/system_description.json"
             )
-        except InputFormatError as exc:
-            errors.append(str(exc))
-        else:
             errors.extend(
                 _validate_system_description(
                     sys_doc, label=f"arms/{arm}/system_description.json"
@@ -483,6 +488,7 @@ def verify_expected_arms(
             "reported_tasks": rep_info.get("reported_tasks", 0),
             "reported_failed": rep_info.get("reported_failed", 0),
             "trace_captured": rep_info.get("trace_captured", False),
+            "validity_waived": rep_info.get("validity_waived", False),
         }
 
     if errors:
@@ -651,8 +657,8 @@ def _verify_preflight_coverage(
     path = arm_dir / "preflight-coverage.json"
     if not path.exists():
         return [f"{label}: missing required preflight-coverage.json for truly_hot"]
+    doc = load_json_file(path, label=label)
     try:
-        doc = load_json_file(path, label=label)
         validate_v1_schema(doc, "preflight_coverage")
     except Exception as exc:
         return [f"{label}: {exc}"]
@@ -869,6 +875,18 @@ def verify_cache_state(
         before = _load_cache_snapshot(arm_dir, "before", arm=arm)
         after = _load_cache_snapshot(arm_dir, "after", arm=arm)
     except InputFormatError as exc:
+        # Invalid UTF-8 or malformed/duplicate-key JSON exits 2 per CLI contract;
+        # missing or semantically invalid cache snapshots fail the check (exit 1).
+        if any(
+            tok in str(exc)
+            for tok in (
+                "invalid UTF-8",
+                "invalid JSON",
+                "duplicate JSON",
+                "non-standard JSON",
+            )
+        ):
+            raise
         return CheckResult(key=key, status="FAIL", detail=str(exc))
 
     before_nodes = set(before.keys())
@@ -1162,7 +1180,7 @@ def verify_events_and_traces(
                     trace_env_instances.setdefault(env, set())
                     if isinstance(inst, str) and inst:
                         trace_env_instances[env].add(inst)
-        except InputFormatError as exc:
+        except JsonlStreamError as exc:
             schema_errors.append(str(exc))
 
     summary["has_traces"] = trace_count > 0
@@ -1221,7 +1239,7 @@ def verify_events_and_traces(
                     inst = row.get("instance", "")
                     if isinstance(env, str) and env and isinstance(inst, str) and inst:
                         terminal_join_keys.append((env, inst))
-        except InputFormatError as exc:
+        except JsonlStreamError as exc:
             schema_errors.append(str(exc))
 
     summary["raw_tasks"] = raw_tasks
@@ -1373,6 +1391,27 @@ def verify_events_and_traces(
                 recon_errors.append(
                     f"arms/{arm}: fault_classification.meets_target must be bool"
                 )
+            if (
+                all(is_strict_int(x) and x >= 0 for x in int_fields)
+                and is_finite_number(rate)
+                and is_finite_number(target)
+                and float(target) > 0
+                and isinstance(meets, bool)
+            ):
+                expected_rate = (
+                    (infra_dropped / all_rollouts) if all_rollouts > 0 else 0.0
+                )
+                if abs(float(rate) - expected_rate) > 1e-6:
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification.infra_fault_rate ({rate}) != "
+                        f"infra_dropped/all_rollouts ({expected_rate:.6f})"
+                    )
+                expected_meets = all_rollouts > 0 and expected_rate < float(target)
+                if meets != expected_meets:
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification.meets_target ({meets}) != "
+                        f"expected ({expected_meets})"
+                    )
 
     schema_res = CheckResult(
         key=schema_key,

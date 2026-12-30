@@ -291,11 +291,13 @@ def main(argv: list[str] | None = None) -> int:
         arm_orphans: dict[str, int] = {}
         arm_infra_faults: dict[str, int | None] = {}
         arm_observed_nodes: dict[str, list[str]] = {}
+        arm_validity_waived: dict[str, bool] = {}
         bundle_has_traces = False
 
         for arm in sorted(arm_meta.keys()):
             meta = arm_meta[arm]
             arm_dir: Path = meta["arm_dir"]
+            arm_validity_waived[arm] = bool(meta.get("validity_waived", False))
             cache_res = verify_cache_state(arm_dir, arm=arm, cache_mode=args.cache_mode)
             checks.append(cache_res)
             obs_nodes = cache_res.metrics.get("observed_nodes")
@@ -376,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
                 arm_passing=arm_passing,
                 arm_infra_fault_counts=arm_infra_faults,
                 arm_observed_nodes=arm_observed_nodes,
+                arm_validity_waived=arm_validity_waived,
             )
             checks.append(diag_res)
 

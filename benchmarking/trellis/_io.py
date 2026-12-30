@@ -72,6 +72,10 @@ class InputFormatError(ValueError):
     """Raised on CLI input I/O, UTF-8, JSON, or duplicate-key errors (exit 2)."""
 
 
+class JsonlStreamError(ValueError):
+    """Raised on TB-4 JSONL stream framing/regular-file errors (check FAIL, exit 1)."""
+
+
 def is_strict_int(val: Any) -> bool:
     """Return True iff val is an int and not a bool."""
     return isinstance(val, int) and not isinstance(val, bool)
@@ -237,8 +241,8 @@ def iter_jsonl(
     src = label or str(path)
     try:
         fh = open_regular_rb(path, allow_symlink=allow_symlink)
-    except InputFormatError:
-        raise
+    except InputFormatError as exc:
+        raise JsonlStreamError(str(exc)) from exc
     except OSError as exc:
         raise InputFormatError(f"{src}: cannot open: {exc}") from exc
 
@@ -252,7 +256,7 @@ def iter_jsonl(
             saw_any_bytes = True
             line_no += 1
             if require_trailing_newline and not raw_line.endswith(b"\n"):
-                raise InputFormatError(
+                raise JsonlStreamError(
                     f"{src}:{line_no}: truncated JSONL line (missing trailing newline)"
                 )
             stripped_bytes = raw_line.rstrip(b"\r\n")
