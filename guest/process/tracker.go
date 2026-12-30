@@ -194,7 +194,8 @@ type ProcessState struct {
 	FinishedAt time.Time
 	// recordedAt is when reap recorded PROCESS_STATE_EXITED, after any output
 	// grace or EOF wait. pruneExpired uses it for RetentionPeriod and
-	// MaxRetainedProcesses eviction order, while FinishedAt keeps leader exit.
+	// trimRetained for MaxRetainedProcesses eviction order, while FinishedAt
+	// keeps leader exit.
 	recordedAt time.Time
 	// forget sets pruned and the spool sizes it saw before it removes the
 	// spool. A stream short of them lost output (RS-48).
@@ -795,15 +796,19 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	// report ErrExited (#25, #37).
 	t.decrementActive()
 
-	recordedAt := time.Now()
+	// Record the exit and trim the history under t.mu, so that the tracker
+	// never holds more than MaxRetainedProcesses exited processes (WF-31).
+	t.mu.Lock()
 	state.mu.Lock()
 	state.FinishedAt = finishedAt
-	state.recordedAt = recordedAt
+	state.recordedAt = time.Now()
 	state.State = ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED
 	state.ExitCode, state.Signal = exitStatus(cmd.ProcessState)
 	exitClass := exitClassOf(state.ExitCode, state.Signal, state.timedOut.Load())
 	runTime := finishedAt.Sub(state.StartedAt)
 	state.mu.Unlock()
+	t.trimRetained()
+	t.mu.Unlock()
 	if t.config.OnExit != nil {
 		t.config.OnExit(runTime, exitClass)
 	}
@@ -1152,41 +1157,50 @@ func (t *Tracker) prunerLoop() {
 	}
 }
 
-// pruneExpired cleans up exited processes older than RetentionPeriod and
-// trims history beyond MaxRetainedProcesses, oldest first.
+// pruneExpired cleans up exited processes older than RetentionPeriod.
 func (t *Tracker) pruneExpired() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	type exitedEntry struct {
-		state      *ProcessState
-		recordedAt time.Time
+	if t.config.RetentionPeriod <= 0 {
+		return
 	}
 	now := time.Now()
-	var exited []exitedEntry
 	for _, state := range t.processes {
 		state.mu.RLock()
 		done := state.State == ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED
 		recordedAt := state.recordedAt
-		if recordedAt.IsZero() {
-			recordedAt = state.FinishedAt
-		}
 		state.mu.RUnlock()
-		if !done {
-			continue
-		}
-		if t.config.RetentionPeriod > 0 && now.Sub(recordedAt) > t.config.RetentionPeriod {
+		if done && now.Sub(recordedAt) > t.config.RetentionPeriod {
 			t.forget(state)
-			continue
 		}
-		exited = append(exited, exitedEntry{state: state, recordedAt: recordedAt})
 	}
+}
 
-	if t.config.MaxRetainedProcesses > 0 && len(exited) > t.config.MaxRetainedProcesses {
-		sort.Slice(exited, func(i, j int) bool { return exited[i].recordedAt.Before(exited[j].recordedAt) })
-		for _, entry := range exited[:len(exited)-t.config.MaxRetainedProcesses] {
-			t.forget(entry.state)
+// trimRetained forgets the exited processes beyond MaxRetainedProcesses,
+// oldest recordedAt first. reap calls it as it records each exit (WF-31).
+// Caller holds t.mu.
+func (t *Tracker) trimRetained() {
+	if t.config.MaxRetainedProcesses <= 0 {
+		return
+	}
+	var exited []*ProcessState
+	for _, state := range t.processes {
+		if state.Exited() {
+			exited = append(exited, state)
 		}
+	}
+	if len(exited) <= t.config.MaxRetainedProcesses {
+		return
+	}
+	recordedAt := func(p *ProcessState) time.Time {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		return p.recordedAt
+	}
+	sort.Slice(exited, func(i, j int) bool { return recordedAt(exited[i]).Before(recordedAt(exited[j])) })
+	for _, state := range exited[:len(exited)-t.config.MaxRetainedProcesses] {
+		t.forget(state)
 	}
 }
 

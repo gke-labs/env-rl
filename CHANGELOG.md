@@ -958,6 +958,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` avoids the panic for the time of the move. The wire
   protocol does not change (the proto package stays `ateenv.v1alpha`). Clients and servers of the
   two paths work together, and the Python SDK, the images and the manifests do not change.
+- `ate-env-guest`: `MaxRetainedProcesses` now holds at every recorded exit. The exit that takes the
+  history past the limit forgets the oldest exited process and removes its spool, so a loop of short
+  commands no longer keeps up to two minutes of exited processes and spools until the pruner's tick
+  (`WF-31`, Ref #415).
 - `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
   extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
   logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)
