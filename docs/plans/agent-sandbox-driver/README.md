@@ -667,9 +667,12 @@ command. The sandbox ends it, in two steps:
 2. **Second exec from the client.** The client waits `timeout_s` plus a short grace period for the
    exec status. With no status, the runtime runs a second exec that ends the command by the recorded
    ID, then closes the stream. The call returns `timed_out=True` when the second exec succeeds, and
-   raises an infrastructure error when it fails.
+   raises an infrastructure error when it fails. A command or a process group that already ended is
+   success, because the command is gone: the kill script reads "no such process" as success. An exec
+   that does not start, a missing record of the ID, and each other error of the kill are failures.
 
-A `stream_process` iterator that the caller closes before the process exits uses step 2.
+A `stream_process` iterator that the caller closes before the process exits uses the second exec of
+step 2, with the same rule for a process that already ended.
 
 | Command form                                   | How the command ends                                                                                                                                                 | What `AD-15` promises                                                                                            | Out of scope                                                                                             |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
