@@ -569,6 +569,34 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         # After close_warmers(), even a recently finished step can be added again.
         p_kf.warm_step(0, [_spec("f0-post-close", IMG_A, "public")], wait=True)
         p_kf.finish_step(0)
+
+        # Out-of-order finish with keep_finished=1: warm 0 (public), warm 1 (deny-all), finish 1 then 0.
+        # Grading still retains 1 even though provider deque evicted 1; reusing 1 must fail before mutating rollout.
+        p_kf.close_warmers()
+        p_kf.warm_step(0, [_spec("oo0", IMG_A, "public")], wait=True)
+        p_kf.warm_step(1, [_spec("oo1", IMG_B, "deny-all")], wait=True)
+        p_kf.finish_step(1)
+        p_kf.finish_step(0)
+        rollout_before = dict(p_kf._rollout_warmer.remaining())  # type: ignore[union-attr]
+        with pytest.raises(ValueError, match="already added"):
+            p_kf.warm_step(
+                1,
+                [_spec("oo1-dup", IMG_A, "public")],
+                include_grading_pool=True,
+                wait=True,
+            )
+        assert dict(p_kf._rollout_warmer.remaining()) == rollout_before  # type: ignore[union-attr]
+        assert 1 not in p_kf._live_steps
+        # Warming and finishing step 2 evicts 1 from grading as well, allowing step 1 reuse.
+        p_kf.warm_step(2, [], wait=True)
+        p_kf.finish_step(2)
+        p_kf.warm_step(
+            1,
+            [_spec("oo1-reuse", IMG_A, "public")],
+            include_grading_pool=True,
+            wait=True,
+        )
+        p_kf.finish_step(1)
     finally:
         p_kf.close()
 
@@ -735,9 +763,11 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     finally:
         p_ff4.close()
 
-    # Non-blocking warmer I/O: acquire() and close() do not stall while warm_step() pauses in resize_pool().
+    # Non-blocking warmer I/O: acquire() and close() do not stall while warm_step() pauses in resize_pool(),
+    # and late warm_step() cannot start grading resize_pool() or return success after close().
     in_resize = threading.Event()
     resume_resize = threading.Event()
+    nb_events: list[tuple[str, Any]] = []
 
     class _PausedResizeDriver(_PoolDriver):
         def resize_pool(
@@ -748,8 +778,10 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
             rootfs_image: str | None = None,
             egress_policy: EgressPolicy | None = None,
         ) -> None:
-            in_resize.set()
-            resume_resize.wait(timeout=5.0)
+            nb_events.append(("resize", _egress_policy_key(egress_policy)))
+            if not in_resize.is_set():
+                in_resize.set()
+                assert resume_resize.wait(timeout=5.0)
             super().resize_pool(
                 template_id,
                 replicas,
@@ -758,13 +790,22 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
                 egress_policy=egress_policy,
             )
 
+        def close(self) -> None:
+            nb_events.append(("close", None))
+            super().close()
+
     fleet_nb, drv_nb = _make_fleet(driver=_PausedResizeDriver())
     p_nb = SubstrateSandboxProvider(fleet_nb)
     warm_err: list[BaseException] = []
 
     def _run_warm() -> None:
         try:
-            p_nb.warm_step(0, [_spec("nb0", IMG_A, "public")], wait=False)
+            p_nb.warm_step(
+                0,
+                [_spec("nb0", IMG_A, "public")],
+                include_grading_pool=True,
+                wait=False,
+            )
         except BaseException as exc:
             warm_err.append(exc)
 
@@ -775,15 +816,23 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         # acquire() starts and returns without waiting on resize_pool().
         sbx_nb = p_nb.acquire(_spec("nb-acq", IMG_B, "public"))
         p_nb.release(sbx_nb)
-        # close() sets _closed=True and closes fleet without stalling on resize_pool().
+        # close() sets _closed=True and closes fleet BEFORE resize_pool() is unblocked.
         p_nb.close()
         assert p_nb._closed is True
         assert drv_nb.closed is True
+        assert not resume_resize.is_set()
     finally:
         resume_resize.set()
         th_warm.join(timeout=5.0)
+    assert len(warm_err) == 1 and isinstance(warm_err[0], RuntimeError)
+    assert ("resize", EgressPolicy()) not in nb_events
+    assert p_nb._live_steps == {}
+    assert drv_nb.idle(IMG_A, None) == 0
+    assert drv_nb.idle(IMG_A, EgressPolicy()) == 0
 
     # close() during max_running_per_pool=1 with acquire_timeout_s=inf wakes worker and returns promptly.
+    import ate_env_rl._pool_limiter as pool_limiter_mod
+
     drv_lim = _PoolDriver()
     fleet_lim = SandboxFleet(
         FleetConfig(
@@ -796,27 +845,35 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     )
     p_lim = SubstrateSandboxProvider(fleet_lim)
     held_sbx = p_lim.acquire(_spec("held", IMG_A, "public"))
-    waiter_started = threading.Event()
+    waiter_blocked = threading.Event()
     waiter_err: list[BaseException] = []
+    orig_sync_wait = pool_limiter_mod._SyncWaiter.wait
 
-    def _blocked_acquire() -> None:
-        waiter_started.set()
-        try:
-            p_lim.acquire(_spec("waiter", IMG_A, "public"))
-        except BaseException as exc:
-            waiter_err.append(exc)
+    def _signal_sync_wait(self_w: Any, timeout: float | None) -> bool:
+        waiter_blocked.set()
+        return orig_sync_wait(self_w, timeout)
 
-    th_lim = threading.Thread(target=_blocked_acquire)
-    th_lim.start()
-    assert waiter_started.wait(timeout=5.0)
-    time.sleep(0.02)
-    t0 = time.monotonic()
-    p_lim.close()
-    assert time.monotonic() - t0 < 1.0
-    th_lim.join(timeout=5.0)
-    assert not th_lim.is_alive()
-    assert len(waiter_err) == 1
-    assert drv_lim.closed is True
+    pool_limiter_mod._SyncWaiter.wait = _signal_sync_wait  # type: ignore[method-assign]
+    try:
+
+        def _blocked_acquire() -> None:
+            try:
+                p_lim.acquire(_spec("waiter", IMG_A, "public"))
+            except BaseException as exc:
+                waiter_err.append(exc)
+
+        th_lim = threading.Thread(target=_blocked_acquire)
+        th_lim.start()
+        assert waiter_blocked.wait(timeout=5.0)
+        t0 = time.monotonic()
+        p_lim.close()
+        assert time.monotonic() - t0 < 1.0
+        th_lim.join(timeout=5.0)
+        assert not th_lim.is_alive()
+        assert len(waiter_err) == 1
+        assert drv_lim.closed is True
+    finally:
+        pool_limiter_mod._SyncWaiter.wait = orig_sync_wait  # type: ignore[method-assign]
     del held_sbx
 
     # Re-entrant close() on same thread during acquire() and during warm_step() does not deadlock.
@@ -878,7 +935,8 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     p_re2 = SubstrateSandboxProvider(fleet_re2)
     drv_re2.provider_ref = p_re2
     drv_re2.trigger_on = "warm"
-    p_re2.warm_step(0, [_spec("re-warm", IMG_A, "public")], wait=False)
+    with pytest.raises(RuntimeError, match="closed"):
+        p_re2.warm_step(0, [_spec("re-warm", IMG_A, "public")], wait=False)
     assert drv_re2.closed is True
 
     # Concurrent warm_step creates only one warmer per policy and tracks both steps.
@@ -1080,7 +1138,14 @@ def test_tx39_sandbox_exec_copy_liveness_and_env_isolation() -> None:
             env: dict[str, str] | None = None,
         ) -> ExecResult:
             exec_records.append(
-                (command, {"timeout_s": timeout_s, "cwd": cwd, "env": env})
+                (
+                    command,
+                    {
+                        "timeout_s": timeout_s,
+                        "cwd": cwd,
+                        "env": dict(env) if env is not None else None,
+                    },
+                )
             )
             if "fail" in command:
                 return ExecResult(
@@ -1100,13 +1165,17 @@ def test_tx39_sandbox_exec_copy_liveness_and_env_isolation() -> None:
         sbx = provider.acquire(spec)
         sbx.handle.runtime = _RecordingRuntime()
 
-        # Spy on handle.exec to verify phase forwarding and plain dict env copy.
+        # Spy on handle.exec to verify phase forwarding and distinct plain dict env copy.
         handle_exec_kwargs: list[dict[str, Any]] = []
         orig_handle_exec = sbx.handle.exec
 
         def _spy_handle_exec(cmd: str, **kwargs: Any) -> ExecResult:
-            handle_exec_kwargs.append(dict(kwargs))
-            return orig_handle_exec(cmd, **kwargs)
+            handle_exec_kwargs.append(kwargs)
+            res_inner = orig_handle_exec(cmd, **kwargs)
+            # Mutate the env dict passed to handle.exec; next exec must still see original env.
+            if isinstance(kwargs.get("env"), dict):
+                kwargs["env"]["KEY"] = "mutated-by-handle"
+            return res_inner
 
         sbx.handle.exec = _spy_handle_exec  # type: ignore[method-assign]
 
@@ -1114,7 +1183,7 @@ def test_tx39_sandbox_exec_copy_liveness_and_env_isolation() -> None:
         caller_env["KEY"] = "mutated"
         spec.env_vars["KEY"] = "mutated-spec"  # type: ignore[index]
 
-        # exec forwards workdir, timeout_s, env_vars (as plain dict), primary container, phase, and default check=False.
+        # exec forwards workdir, timeout_s, env_vars (as plain dict copy), primary container, phase, and default check=False.
         res = sbx.exec(
             "echo hi",
             timeout_s=42.0,
@@ -1125,15 +1194,18 @@ def test_tx39_sandbox_exec_copy_liveness_and_env_isolation() -> None:
         assert res.exit_code == 0
         assert handle_exec_kwargs[-1]["phase"] == "grade"
         assert type(handle_exec_kwargs[-1]["env"]) is dict
+        assert handle_exec_kwargs[-1]["env"] is not sbx._env_vars
         assert exec_records[-1] == (
             "echo hi",
             {"timeout_s": 42.0, "cwd": "/custom", "env": {"KEY": "initial"}},
         )
 
-        # Default workdir comes from spec.workdir; default check=False returns exit_code=1, check=True raises.
+        # Default workdir comes from spec.workdir; default check=False returns exit_code=1, check=True raises,
+        # and env remains unmutated from the previous handle.exec mutation.
         res_fail = sbx.exec("pytest fail")
         assert res_fail.exit_code == 1
         assert exec_records[-1][1]["cwd"] == "/work"
+        assert exec_records[-1][1]["env"] == {"KEY": "initial"}
         with pytest.raises(CommandExecutionError):
             sbx.exec("pytest fail", check=True)
 
