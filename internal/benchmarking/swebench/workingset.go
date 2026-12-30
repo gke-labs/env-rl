@@ -493,21 +493,11 @@ func (ws *WorkingSet) Release(ctx context.Context, entry *WorkingSetEntry) error
 	}
 	switch ws.cfg.ParkPolicy {
 	case schema.ParkDelete:
-		err := entry.Sandbox.Delete(ctx)
-		ws.mu.Lock()
-		ws.retired++
-		ws.stepRetired++
-		ws.mu.Unlock()
-		return err
+		return ws.releaseDelete(ctx, entry)
 
 	case schema.ParkFork:
 		if entry.IsForkChild {
-			err := entry.Sandbox.Delete(ctx)
-			ws.mu.Lock()
-			ws.retired++
-			ws.stepRetired++
-			ws.mu.Unlock()
-			return err
+			return ws.releaseDelete(ctx, entry)
 		}
 		return nil
 
@@ -557,6 +547,22 @@ func (ws *WorkingSet) Release(ctx context.Context, entry *WorkingSetEntry) error
 	default:
 		return fmt.Errorf("swebench: unsupported park policy %q", ws.cfg.ParkPolicy)
 	}
+}
+
+// releaseDelete deletes a released sandbox and counts it as retired. The
+// caller drops the entry, so a delete that fails, for example because the
+// run was cancelled during it, is sent again by deleteRetired on a context
+// that survives ctx. The error of the first delete is returned.
+func (ws *WorkingSet) releaseDelete(ctx context.Context, entry *WorkingSetEntry) error {
+	err := entry.Sandbox.Delete(ctx)
+	if err != nil && !isNotFound(err) {
+		ws.deleteRetired(ctx, entry.SandboxID, entry.Sandbox, nil)
+	}
+	ws.mu.Lock()
+	ws.retired++
+	ws.stepRetired++
+	ws.mu.Unlock()
+	return err
 }
 
 // Suspend parks an active sandbox as soon as its task ends and keeps it out

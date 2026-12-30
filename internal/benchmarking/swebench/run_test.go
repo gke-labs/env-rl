@@ -49,12 +49,15 @@ type fakeBackend struct {
 	deletedByID    map[string]int
 	// onCreate, when set, runs after every successful create; tests use it
 	// to cancel a run at a known point.
-	onCreate    func(id string)
-	commands    []string
-	files       map[string]string
-	failCreate  map[string]bool
-	failDelete  map[string]int // sandbox deletes still to refuse, by id
-	unavailable int32          // first-command Unavailable errors still to return
+	onCreate   func(id string)
+	commands   []string
+	files      map[string]string
+	failCreate map[string]bool
+	failDelete map[string]int // sandbox deletes still to refuse, by id
+	// onDelete, when set, runs at the start of every sandbox delete; tests
+	// use it to cancel a run during a delete.
+	onDelete    func(id string)
+	unavailable int32 // first-command Unavailable errors still to return
 
 	// failSuspend is the suspends still to refuse with suspendErr, by id;
 	// suspendCalls counts every suspend, refused or not, and suspendModes
@@ -232,6 +235,9 @@ func (s *fakeSandbox) Fork(ctx context.Context, newID string) (Sandbox, error) {
 // Delete fails on a done context, as the real API would, so a cleanup that
 // runs on a cancelled run context is visible as a leak.
 func (s *fakeSandbox) Delete(ctx context.Context) error {
+	if s.b.onDelete != nil {
+		s.b.onDelete(s.id)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -785,6 +791,89 @@ func TestSL36ScheduledParkEachKeep(t *testing.T) {
 					len(f.created), len(f.deleted), f.awake.Load(), f.maxAwake.Load(), wantAwake, wantPeak)
 			}
 		})
+	}
+}
+
+// SL-36: a delete park whose delete fails or is cancelled before the last
+// step does not leak the sandbox, with ParkEach or at the step barrier: the
+// delete is sent again on a context that survives the run.
+func TestSL36ScheduledDeleteParkFailureLeaksNothing(t *testing.T) {
+	for _, parkEach := range []bool{true, false} {
+		for _, mode := range []string{"cancelled", "refused", "refused with keep"} {
+			t.Run(fmt.Sprintf("parkEach=%t/%s", parkEach, mode), func(t *testing.T) {
+				f := newFake()
+				var out bytes.Buffer
+				cfg := baseConfig(t, f, &out)
+				cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, ParkDelete, parkEach
+				cfg.Width, cfg.Rollouts, cfg.Steps = 1, 1, 2
+				cfg.Keep = mode == "refused with keep"
+				sched, err := ResolveSingleJobSchedule(cfg.RunID, 0, schema.ParkDelete, 2, 3, 1, cfg.Instances)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Schedule = sched
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var once sync.Once
+				f.onDelete = func(id string) {
+					once.Do(func() {
+						if mode == "cancelled" {
+							cancel()
+							return
+						}
+						f.mu.Lock()
+						f.failDelete[id] = 1
+						f.mu.Unlock()
+					})
+				}
+				if _, err := Run(ctx, cfg); err != nil && mode != "cancelled" {
+					t.Fatal(err)
+				}
+				failed := 0
+				for _, ev := range parseEvents(t, out.String()) {
+					if ev.Event == EventDelete && !ev.OK {
+						failed++
+					}
+				}
+				if failed != 1 {
+					t.Fatalf("%d failed delete events, want 1", failed)
+				}
+				// Keep leaves only the three sandboxes of the last step.
+				kept := 0
+				if cfg.Keep {
+					kept = 3
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.deleted) != len(f.created)-kept || f.awake.Load() != int32(kept) {
+					t.Fatalf("created %d deleted %d awake %d, want %d left",
+						len(f.created), len(f.deleted), f.awake.Load(), kept)
+				}
+			})
+		}
+	}
+}
+
+// SL-36: the fork park deletes a fork child on release; a refused delete is
+// sent again.
+func TestSL36WorkingSetForkChildDeleteRetried(t *testing.T) {
+	f := newFake()
+	ctx := context.Background()
+	ws, err := NewWorkingSet(WorkingSetConfig{JobID: "j", Backend: f, ParkPolicy: schema.ParkFork})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.failDelete["child"] = 1
+	entry := &WorkingSetEntry{SandboxID: "child", Sandbox: &fakeSandbox{b: f, id: "child"}, IsForkChild: true}
+	if err := ws.Release(ctx, entry); err == nil {
+		t.Fatal("Release = nil, want the refused delete")
+	}
+	if err := ws.awaitRetires(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.deleted["child"] != 1 {
+		t.Fatalf("child deleted %d times, want 1", f.deleted["child"])
 	}
 }
 

@@ -1794,6 +1794,7 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 					e := &environment{id: entry.SandboxID, base: entry.BaseID, inst: Instance{InstanceID: entry.InstanceID, Image: entry.Image}, task: i}
 					opStart := time.Now()
 					err := ws.Release(ctx, entry)
+					active[i] = nil
 					switch parkPolicy {
 					case schema.ParkSuspendSync:
 						r.rec.Record(r.event(EventSuspend, e, stepNum, time.Since(opStart), err))
@@ -1801,6 +1802,11 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 						r.rec.Record(r.event(EventDelete, e, stepNum, time.Since(opStart), err))
 					}
 				})
+				if ctx.Err() != nil {
+					// The cancelled park did not reach these: the final
+					// cleanup deletes them.
+					lastActive = active
+				}
 				stStats := ws.StepStats(leadMS, 0)
 				r.rec.Record(Event{
 					RunID:            r.cfg.RunID,
@@ -1882,11 +1888,14 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 
 	r.wsStats = ws.SummaryStats(totalPrefetchLeadMS, totalReleaseOverlapMS)
 
-	if r.cfg.Keep {
-		return nil
-	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
+	if r.cfg.Keep {
+		// Keep leaves the last fleet. A sandbox that failed its release is
+		// not part of it, so wait for its delete before the process exits.
+		_ = ws.awaitRetires(cleanup)
+		return nil
+	}
 	forEach(cleanup, len(lastActive), r.cfg.Width, func(i int) {
 		entry := lastActive[i]
 		if entry == nil || entry.Sandbox == nil {
