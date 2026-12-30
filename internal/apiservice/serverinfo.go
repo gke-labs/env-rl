@@ -70,6 +70,10 @@ const (
 	// DeleteSnapshot are served, CreateEnvironment accepts source_snapshot, and
 	// ForkEnvironment accepts source_snapshot and snapshot_id.
 	FeatureSnapshots = "snapshots"
+	// FeatureFileSHA256: ReadFile and WriteFile forward sha256 and
+	// expected_sha256 fields (whether a response carries sha256 also depends on
+	// the environment's guest binary).
+	FeatureFileSHA256 = "file_sha256"
 	// FeatureSnapshotPolicy: the server runs with the snapshot store, so
 	// CreateSnapshot accepts labels and time_to_live, ListSnapshots accepts
 	// label_selector, ForkEnvironment accepts snapshot_time_to_live,
@@ -118,7 +122,7 @@ func (s *Server) GetServerInfo(ctx context.Context, req *ateenvv1alpha.GetServer
 
 // features lists the optional features this server serves, in a fixed order.
 func (s *Server) features() []string {
-	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots}
+	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureFileSHA256}
 	if s.Info.PortProxy {
 		f = append(f, FeaturePortProxy)
 	}
