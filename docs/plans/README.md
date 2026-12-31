@@ -18,6 +18,7 @@ rules for criteria.
 | [`file-sha256`](./file-sha256/) | SHA-256 digests on ReadFile and WriteFile | StevenHrovat | `SH` |
 | [`fleet-sdk`](./fleet-sdk/) | Client-only fleet gaps | sunnylovestiramisu | `FL` |
 | [`go-client-parity`](./go-client-parity/) | Go client parity with the Python client | tomergee | none |
+| [`guest-filesystem-confinement`](./guest-filesystem-confinement/) | Guest filesystem confinement and special files | sunnylovestiramisu | `GC` |
 | [`harbor`](./harbor/) | Harbor environment provider | tomergee | `HB` |
 | [`interactive-attach`](./interactive-attach/) | Interactive attach over ate-env | sunnylovestiramisu | `AT` |
 | [`manifest-hardening`](./manifest-hardening/) | Manifest hardening | sunnylovestiramisu | `MH` |
