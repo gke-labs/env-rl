@@ -368,7 +368,7 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "fd8e762cfa2e29a0eac491297408d596db18bf15f0e584c00d3f619d3dda541b"
+        "sha256": "86721d1fcfbebdb088a32dc42a0d8333ff4c3b4d55274f2ca4a23ecbec6bdfe4"
       },
       "Tracker.pruneExpired": {
         "models": [
