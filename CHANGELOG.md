@@ -944,6 +944,15 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `examples/Qwen3-1.7B-verl`: `AteEnvCodeTool` (`ate_env_tool.py`) and `tool_config.yaml` now
+  default `endpoint` to `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext
+  `ate-env-api.ate-env.svc:7777`, matching the default `ate-env manifest` (`--api-tls=podcert`)
+  deployment. Both Jobs mount the servicedns trust bundle and set `SUBSTRATE_ENV_TLS_CA_FILE`, and
+  `deploy.sh up` forwards an exported `SUBSTRATE_ENV_AUTH_TOKEN` to them through a Secret. Callers
+  running `ate-env manifest --api-tls=off` must run `API_TLS=off ./deploy.sh up`, or set `endpoint`
+  to `ate-env-api.ate-env.svc:7777` and leave `SUBSTRATE_ENV_TLS_*` unset (Ref #376). `deploy.sh`
+  applies its ConfigMap server-side, because the bundled client exceeds the 256 KiB annotation limit
+  of a client-side apply.
 - Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
   repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
   plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.

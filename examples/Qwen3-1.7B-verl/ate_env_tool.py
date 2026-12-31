@@ -30,7 +30,9 @@ and are deleted at interpreter exit, so `deploy.sh down` normally finds nothing
 to purge.
 
 Config keys (tool_config.yaml):
-  endpoint      ate-env-api address, e.g. ate-env-api.ate-env.svc:7777
+  endpoint      ate-env-api address (default https://ate-env-api.ate-env.svc:7777).
+                When ate-env-api runs with --api-tls=off, pass a bare host:port without
+                https:// and leave SUBSTRATE_ENV_TLS_* unset (the client rejects the mix).
   max_envs      warm-pool size (default 16)
   timeout_s     per-execution timeout (default 30)
   rootfs_image  optional digest-pinned image to run instead of the guest image
@@ -39,7 +41,9 @@ Config keys (tool_config.yaml):
                 concurrent runs on one cluster never purge each other's pools
 
 Environment: SUBSTRATE_ENV_AUTH_TOKEN, when set, is sent as the bearer token on
-every ate-env-api call (same variable as the repository's other clients).
+every ate-env-api call (same variable as the repository's other clients). Set
+SUBSTRATE_ENV_TLS_CA_FILE to the servicedns trust bundle for the default https://
+endpoint.
 """
 from __future__ import annotations
 
@@ -57,6 +61,7 @@ from verl.tools.base_tool import BaseTool, OpenAIFunctionToolSchema, ToolRespons
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_ENDPOINT = "https://ate-env-api.ate-env.svc:7777"
 AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 TIMEOUT_EXIT_CODE = 137  # the guest kills the process with SIGKILL at the deadline; Env.shell does not raise
 
@@ -203,7 +208,7 @@ class AteEnvCodeTool(BaseTool):
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema):
         super().__init__(config, tool_schema)
         self.code_pattern = re.compile(r"```py(?:thon)?(.*?)```", re.DOTALL)
-        self.endpoint = config.get("endpoint", "ate-env-api.ate-env.svc:7777")
+        self.endpoint = config.get("endpoint", DEFAULT_ENDPOINT)
         self.max_envs = int(config.get("max_envs", 16))
         self.timeout_s = float(config.get("timeout_s", 30))
         self.rootfs_image = config.get("rootfs_image") or None
