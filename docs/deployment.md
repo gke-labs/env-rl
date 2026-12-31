@@ -242,9 +242,16 @@ kubectl get pods -n ate-env
 `ate-env-api` waits for a suspended environment to wake before forwarding a guest call, up to
 `--wake-budget` (default 5m; cold image pulls and cross-region snapshot reads exceed the router's own
 parking budget) and, once the control plane reports the environment RUNNING, up to
-`--wake-running-budget` (default 20s). Both are flags of the `ate-env-api` binary; `ate-env manifest`
-does not set them, thus add them to the Deployment's arguments to change them. Each control-plane
-state read inside that wait is cut at `--wake-state-read-cap` (default 5s; a flag of the same binary).
+`--wake-running-budget` (default 20s). `ProbeEnvironment` retries `Unavailable` answers on a `RUNNING`
+actor up to `-probe-running-budget` (default 3s; `0` or less ends the process at start). All three
+are server-wide flags of the `ate-env-api` binary; `ate-env manifest` does not set them, thus add
+them to the Deployment's arguments to change them. Setting `-probe-running-budget` to `200ms` or
+less runs one guest attempt with no retry and no `AE-31` `GetActor` re-read (sleeping the remaining
+budget on `Unavailable`); raising it to `5s` or more reaches or exceeds OpenHands
+`STATE_READ_TIMEOUT`/`ALIVE_PROBE_TIMEOUT` (5s), and `10s` or more reaches or exceeds
+`lost_sandbox_error`'s default `10.0`s timeout, causing callers with shorter deadlines to receive
+`DeadlineExceeded` instead of `GUEST_PROBE_UNREACHABLE`. During a wake (not `ProbeEnvironment`),
+each control-plane state read inside that wait is cut at `--wake-state-read-cap` (default 5s; a flag of the same binary).
 When the control plane answers slower than that, the state stays unknown, the running fail-fast and
 control-plane crash reads do not fire (a router error carrying `"(got: ACTOR_STATE_CRASHED,"` still
 fails fast with `FailedPrecondition` and `ate-env-start-failure: crashed`), and the call fails with

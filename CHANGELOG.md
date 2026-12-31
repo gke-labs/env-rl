@@ -7,6 +7,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: added `-probe-running-budget` (default `3s`, `0` or less ends the process at start)
+  to configure `Server.ProbeRunningBudget` server-wide (`AE-51`, Ref #429). Values `<= 200ms` run
+  one guest probe attempt with no retry and no `AE-31` `GetActor` re-read; DNS, TCP, TLS, and
+  HTTP/2 setup count against the budget while the initial `GetActor` is excluded.
 - `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
   `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
   `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
