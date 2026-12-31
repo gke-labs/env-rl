@@ -59,7 +59,8 @@ Python client checks in the Python job. `AE-30`, `AE-39`, `WF-20` and `TS-5` are
 runs, and `TG-39` is a Kind e2e run. `WF-25` (an actor larger than every eligible worker counts as
 no-capacity, issue #255) is met by #273. `AE-40` to `AE-43` (requests in flight when the server
 shuts down, #250) are met by #275. #312 extends `AE-13` and `AE-19` and adds `AE-45` for concurrent
-fork coalescing (#69). `AE-46` (`-probe-running-budget` flag) is met by #429.
+fork coalescing (#69). `AE-48` (an MCP tool call after a delete and a recreate of the environment,
+#415) is met by #419. `AE-46` (`-probe-running-budget` flag) is met by #429.
 
 ## Derived image templates
 

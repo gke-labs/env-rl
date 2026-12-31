@@ -944,6 +944,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `ate-env-api`: during a rolling upgrade, an older replica no longer deletes the snapshot records
+  of a newer release. `snapstore.Store.SweepOrphans` leaves a record with a tag `uid` and an
+  `ate-env.dev/snapshot-state` or `origin` value it does not know in place, whatever its tag, so
+  the newer release keeps its tombstones, labels and time to live, and its `fork-*` tags stay
+  collectable. Records with no state, origin or `uid` are still deleted after `OrphanGrace`
+  (`SN-22`, Ref #415).
 - Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
   repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
   plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.
@@ -958,6 +964,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` avoids the panic for the time of the move. The wire
   protocol does not change (the proto package stays `ateenv.v1alpha`). Clients and servers of the
   two paths work together, and the Python SDK, the images and the manifests do not change.
+- `ate-env-guest`: `MaxRetainedProcesses` now holds at every recorded exit. The exit that takes the
+  history past the limit forgets the oldest exited process and removes its spool, so a loop of short
+  commands no longer keeps up to two minutes of exited processes and spools until the pruner's tick
+  (`WF-31`, Ref #415).
 - `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
   extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
   logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)
@@ -2104,9 +2114,25 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-api`: `-authz-policy-file` refuses a member that names no principal an authenticator
+  returns (`CA-81`, Ref #415). `mtls:spiffe://*` matched every mTLS principal of every trust domain,
+  and `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper-case trust domain),
+  `mtls:spiffe://td:*` and `oidc:a b:x` (bad provider name) matched none. Such a policy now ends the
+  process before it serves, and the reload of such a file keeps the last valid policy.
 - `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
   non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
   #415).
+- `ate-env-guest`: a `WriteProcessInput` stream to a process that reads none of its stdin (pipe or
+  PTY) now returns within 1 s when its caller cancels or disconnects, also while it waits behind
+  another stream, and writes nothing after it returns. Before, the handler held the stdin lock until
+  the process read or exited, and a later close-input waited behind it. On a PTY whose terminal
+  input queue stays full for 500 ms, close-input now returns `DeadlineExceeded` and leaves stdin
+  open, so a later close-input can deliver EOT; before, it blocked (`WF-30`, Ref #415).
+- `ate-env-api`: an MCP tool call on an environment that was deleted and created again with the same
+  id no longer fails with `Canceled: grpc: the client connection is closing` on the replica that
+  deleted it. `internal/mcp.NewHandler` builds the MCP server of each request on the guest
+  connection that `ate.Client` pools at that time, instead of caching it per `<atespace>/<id>`
+  around the connection that the delete closed (`AE-48`, Ref #415).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

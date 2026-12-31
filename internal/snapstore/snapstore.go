@@ -21,7 +21,9 @@
 // The Substrate Tag is the source of truth. Each object holds the UID of its
 // tag, which distinguishes a tag from a later tag with the same ID. An object
 // whose tag is gone or carries another UID is an orphan, and SweepOrphans
-// deletes it after the grace period.
+// deletes it after the grace period. An object whose state or origin value
+// this release does not know came from a newer release, and SweepOrphans
+// leaves it to the replicas that can read it (SN-22).
 //
 // LabelAtespace is distinct from envstore.LabelAtespace,
 // envstore.LabelTemplateAtespace, and envstore.LabelRecreateGuard, so envstore
@@ -186,6 +188,11 @@ var (
 	ErrObjectChanged = errors.New("snapstore: the object was written again since it was read")
 	// ErrInvalidRecord is wrapped when a snapshot ConfigMap cannot be decoded.
 	ErrInvalidRecord = errors.New("snapstore: invalid snapshot store object")
+	// errNewerRecord is wrapped with ErrInvalidRecord when a snapshot
+	// ConfigMap has a valid name, atespace, and tag uid but a state or origin
+	// value this release does not know, as a newer release may write during a
+	// rolling upgrade. SweepOrphans leaves such objects in place (SN-22).
+	errNewerRecord = errors.New("written by a newer release")
 )
 
 // Store reads and writes snapshot ConfigMaps in one namespace.
@@ -663,7 +670,7 @@ func (s *Store) Expired(now time.Time) []Record {
 // DeletingDue returns, from the informer, all StateDeleting records whose
 // DeletingSince plus grace is at or before now, sorted by atespace and ID.
 // Active, failed, and unreadable records are omitted; SweepOrphans deletes and
-// reports unreadable records.
+// reports unreadable records, except those of a newer release (SN-22).
 func (s *Store) DeletingDue(grace time.Duration, now time.Time) []Record {
 	objs, err := s.informer.GetIndexer().ByIndex(indexState, StateDeleting)
 	if err != nil {
@@ -731,11 +738,14 @@ type TagUIDs func(ctx context.Context, atespace string) (map[string]string, erro
 //
 // An object carrying LabelAtespace (including an empty value) that cannot be
 // decoded is also deleted and reported after grace, matching
-// envstore.Store.SweepOrphans. Objects carrying envstore labels or named
-// ate-env.*, ate-env-tmpl.*, ate-env-recreate.*, or ate-env-template-gc are
-// skipped. Objects with no creation timestamp are left untouched. Objects
-// whose live tag entry has an empty UID, or that lack a ConfigMap UID or
-// resource version, are left untouched and reported.
+// envstore.Store.SweepOrphans. An object with a valid name, atespace, and tag
+// uid whose state or origin value this release does not know was written by a
+// newer release and is left untouched, whatever its tag (SN-22). Objects
+// carrying envstore labels or named ate-env.*, ate-env-tmpl.*,
+// ate-env-recreate.*, or ate-env-template-gc are skipped. Objects with no
+// creation timestamp are left untouched. Objects whose live tag entry has an
+// empty UID, or that lack a ConfigMap UID or resource version, are left
+// untouched and reported.
 func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Duration, now time.Time) (int, error) {
 	if !s.informer.HasSynced() {
 		return 0, fmt.Errorf("snapstore: informer in namespace %q has not synced", s.namespace)
@@ -760,6 +770,9 @@ func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Durat
 			continue
 		}
 		r, err := decode(cm, atespace, "")
+		if errors.Is(err, errNewerRecord) {
+			continue
+		}
 		if err != nil {
 			if cm.UID == "" || cm.ResourceVersion == "" {
 				errs = append(errs, fmt.Errorf("%w; it lacks uid or resourceVersion, and the sweep left it", err))
@@ -819,7 +832,9 @@ func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Durat
 
 // decode reads a Record from cm and retains unknown labels, unknown data keys,
 // and annotations so later schema additions stay readable and survive Update
-// during rolling upgrades.
+// during rolling upgrades. A non-empty state or origin value it does not know
+// returns an error wrapping both ErrInvalidRecord and errNewerRecord before any
+// other field is checked, since a newer release defines those fields for it.
 func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 	if cm == nil {
 		return Record{}, fmt.Errorf("%w: nil ConfigMap for %s/%s", ErrInvalidRecord, atespace, id)
@@ -855,8 +870,17 @@ func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 	if r.UID == "" {
 		return Record{}, fmt.Errorf("%w: object %s/%s has no tag uid", ErrInvalidRecord, cm.Namespace, cm.Name)
 	}
-	if r.Origin != OriginUser && r.Origin != OriginFork {
-		return Record{}, fmt.Errorf("%w: object %s/%s has unknown origin %q", ErrInvalidRecord, cm.Namespace, cm.Name, r.Origin)
+	switch state := cm.Labels[LabelState]; state {
+	case "", StateActive, StateDeleting, StateFailed:
+	default:
+		return Record{}, fmt.Errorf("%w: object %s/%s has unknown state %q, %w", ErrInvalidRecord, cm.Namespace, cm.Name, state, errNewerRecord)
+	}
+	switch r.Origin {
+	case OriginUser, OriginFork:
+	case "":
+		return Record{}, fmt.Errorf("%w: object %s/%s has no origin", ErrInvalidRecord, cm.Namespace, cm.Name)
+	default:
+		return Record{}, fmt.Errorf("%w: object %s/%s has unknown origin %q, %w", ErrInvalidRecord, cm.Namespace, cm.Name, r.Origin, errNewerRecord)
 	}
 	if raw := cm.Data[dataLabels]; raw != "" {
 		var parsed map[string]string
@@ -912,7 +936,7 @@ func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 			r.LastDeleteFailure = failTime
 		}
 	default:
-		return Record{}, fmt.Errorf("%w: object %s/%s has unknown state %q", ErrInvalidRecord, cm.Namespace, cm.Name, state)
+		return Record{}, fmt.Errorf("%w: object %s/%s has no state", ErrInvalidRecord, cm.Namespace, cm.Name)
 	}
 	for k, v := range cm.Labels {
 		if !isKnownLabel(k) {
