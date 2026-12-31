@@ -447,8 +447,8 @@ sets it.
    `-ateapi-ca-file` and `-ateapi-server-name`. Without the bundle, `-ateapi-skip-verify` (default
    `true`) decides, and the loader logs no warning. `bench measure -ate-endpoint` and
    `bench reap -ate-endpoint` take the same three flags and behave as the loader.
-5. Environment creation has no quota and no rate limit. The MCP server cache and the guest
-   connection pool grow with each environment.
+5. Environment creation has no quota and no rate limit. The guest connection pool of MCP grows
+   with each environment that it calls and this replica has not deleted.
 6. ate-env does not check the access control, the encryption or the retention of the snapshots
    bucket.
 7. Closed where the network plugin enforces NetworkPolicy, and only with `--network-policy`:
