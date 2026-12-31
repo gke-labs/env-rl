@@ -86,7 +86,9 @@ class SandboxSpec:
     """Backend-agnostic sandbox acquisition request (TX-35).
 
     ``env_vars`` and ``metadata`` are defensively copied into unaliased
-    ``dict`` instances in ``__post_init__`` so specs stay compatible with
+    ``dict`` instances in ``__post_init__`` (``metadata`` via
+    ``copy.deepcopy``, so ``metadata`` values must support ``copy.deepcopy``,
+    and ``pickle`` if specs are pickled) so specs stay compatible with
     ``pickle``, ``copy.deepcopy``, ``dataclasses.asdict``, and
     ``dataclasses.astuple``. ``env_vars`` is omitted from ``repr()`` so
     secrets are not printed in logs.
@@ -461,14 +463,19 @@ class SubstrateSandboxProvider:
         self._shared_deny_all_pool = effective_rollout_policy == _DENY_ALL_POLICY
         self._keep_finished = keep_finished
         self._warmer_cls = warmer_cls
-        # Lock order: always acquire _warmer_lock before _state_lock.
-        # _state_lock is a brief RLock never held across pool/driver I/O.
+        # Lock order: always acquire _warmer_lock -> _close_lock -> _state_lock.
+        # _close_lock serializes post-close warmer/handle cleanup and
+        # self._fleet.close() calls without holding _close_lock across
+        # _acquire_cv.wait(). _state_lock is a brief RLock never held across
+        # pool/driver I/O.
         self._warmer_lock = threading.Lock()
+        self._close_lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._acquire_cv = threading.Condition(self._state_lock)
         self._inflight_acquires: dict[int, int] = {}
         self._closed = False
         self._fleet_closed = False
+        self._closing_fleet_tid: int | None = None
         self._reclose_needed = False
         self._deferred_warmer_close = False
         self._rollout_warmer: Any | None = None
@@ -483,48 +490,83 @@ class SubstrateSandboxProvider:
             cnt for owner, cnt in self._inflight_acquires.items() if owner != tid
         )
 
+    def _close_fleet_serialized(self) -> None:
+        """Call self._fleet.close() serialized under _close_lock.
+
+        If the same thread is already inside self._fleet.close() (re-entrant
+        close()), skip the nested call and record _reclose_needed so the outer
+        close() performs a final pass.
+        """
+        tid = threading.get_ident()
+        with self._close_lock:
+            if self._closing_fleet_tid == tid:
+                with self._state_lock:
+                    self._reclose_needed = True
+                return
+            self._closing_fleet_tid = tid
+            try:
+                self._fleet.close()
+            finally:
+                self._closing_fleet_tid = None
+
     @staticmethod
     def _warmer_retains_step(warmer: Any, step_id: int) -> bool:
         if warmer is None:
             return False
         remaining = getattr(warmer, "remaining", None)
         if callable(remaining):
-            try:
-                if step_id in remaining():
-                    return True
-            except Exception:
-                pass
-        finished = getattr(warmer, "_finished", None)
-        if finished is not None:
-            try:
-                return step_id in finished
-            except Exception:
-                return False
+            return step_id in remaining()
         return False
 
-    def _finalize_warmer_op_locked(self, *, exc_propagating: bool) -> None:
+    @staticmethod
+    def _warmer_has_live_step(warmer: Any, step_id: int) -> bool:
+        if warmer is None:
+            return False
+        live = getattr(warmer, "_live", None)
+        if isinstance(live, Mapping):
+            return step_id in live
+        return False
+
+    def _finalize_warmer_op_locked(
+        self, *, exc_propagating: bool, raise_if_closed: bool = True
+    ) -> None:
         with self._state_lock:
             closed_now = self._closed
             deferred = self._deferred_warmer_close
             self._deferred_warmer_close = False
         if not (closed_now or deferred):
             return
-        try:
-            self._close_warmers_locked()
-        except Exception:
-            logger.warning(
-                "Failed to close warmers after concurrent provider.close()",
-                exc_info=True,
-            )
-        try:
-            self._fleet.close()
-        except Exception:
-            logger.warning(
-                "Failed to re-close fleet after concurrent warmer activity",
-                exc_info=True,
-            )
-        if not exc_propagating:
+        with self._close_lock:
+            try:
+                self._close_warmers_locked()
+            except Exception:
+                logger.warning(
+                    "Failed to close warmers after concurrent provider.close()",
+                    exc_info=True,
+                )
+            finally:
+                try:
+                    self._close_fleet_serialized()
+                except Exception:
+                    logger.warning(
+                        "Failed to re-close fleet after concurrent warmer activity",
+                        exc_info=True,
+                    )
+        if raise_if_closed and not exc_propagating:
             raise RuntimeError("SubstrateSandboxProvider is closed")
+
+    def _drain_deferred_warmer_close(
+        self, *, exc_propagating: bool, raise_if_closed: bool = True
+    ) -> None:
+        """Close warmers if close() set _deferred_warmer_close just before _warmer_lock release."""
+        with self._state_lock:
+            if not self._deferred_warmer_close:
+                return
+        with self._warmer_lock:
+            self._finalize_warmer_op_locked(
+                exc_propagating=exc_propagating,
+                raise_if_closed=raise_if_closed,
+            )
 
     def _egress_for_spec(self, spec: SandboxSpec) -> EgressPolicy | None:
         if _is_deny_all(spec.network_mode):
@@ -555,7 +597,7 @@ class SubstrateSandboxProvider:
         task = Task(
             id=spec.task_id,
             image=spec.primary.image,
-            metadata=dict(spec.metadata),
+            metadata=copy.deepcopy(spec.metadata),
             egress_policy=policy,
         )
         tid = threading.get_ident()
@@ -568,25 +610,27 @@ class SubstrateSandboxProvider:
             with self._state_lock:
                 closing = self._closed
             if closing:
-                try:
-                    self._fleet.release(handle)
-                except Exception:
-                    logger.warning(
-                        "Failed to release sandbox acquired concurrently with provider.close()",
-                        exc_info=True,
-                    )
-                with self._state_lock:
-                    reclose_now = self._fleet_closed
-                    if not reclose_now:
-                        self._reclose_needed = True
-                if reclose_now:
+                with self._close_lock:
                     try:
-                        self._fleet.close()
+                        self._fleet.release(handle)
                     except Exception:
                         logger.warning(
-                            "Failed to re-close fleet after late acquire release",
+                            "Failed to release sandbox acquired concurrently with provider.close()",
                             exc_info=True,
                         )
+                    finally:
+                        with self._state_lock:
+                            reclose_now = self._fleet_closed
+                            if not reclose_now:
+                                self._reclose_needed = True
+                        if reclose_now:
+                            try:
+                                self._close_fleet_serialized()
+                            except Exception:
+                                logger.warning(
+                                    "Failed to re-close fleet after late acquire release",
+                                    exc_info=True,
+                                )
                 raise RuntimeError("SubstrateSandboxProvider is closed")
             return SubstrateSandbox(
                 handle, spec, release_fn=self.release, _provider=self
@@ -647,161 +691,195 @@ class SubstrateSandboxProvider:
                 if include_grading_pool:
                     grading_counts[img] = grading_counts.get(img, 0) + 1
 
-        with self._warmer_lock:
-            with self._state_lock:
-                if self._closed:
-                    raise RuntimeError("SubstrateSandboxProvider is closed")
-            if (
-                step_id in self._live_steps
-                or step_id in self._finished_steps
-                or self._warmer_retains_step(self._rollout_warmer, step_id)
-                or self._warmer_retains_step(self._grading_warmer, step_id)
-            ):
-                raise ValueError(f"step {step_id} was already added")
+        exc_propagating = False
+        try:
+            with self._warmer_lock:
+                with self._state_lock:
+                    if self._closed:
+                        raise RuntimeError("SubstrateSandboxProvider is closed")
+                if (
+                    step_id in self._live_steps
+                    or step_id in self._finished_steps
+                    or self._warmer_retains_step(self._rollout_warmer, step_id)
+                    or self._warmer_retains_step(self._grading_warmer, step_id)
+                ):
+                    raise ValueError(f"step {step_id} was already added")
 
-            reports: dict[str, WarmReport] = {}
-            added_warmers: list[str] = []
-            exc_propagating = False
-            try:
-                if self._shared_deny_all_pool:
-                    shared_counts: dict[str, int] = dict(rollout_counts)
-                    for img, cnt in grading_counts.items():
-                        shared_counts[img] = shared_counts.get(img, 0) + cnt
-                    try:
-                        if shared_counts:
-                            warmer = self._ensure_grading_warmer_locked()
-                            reports["shared"] = warmer.add(
-                                step_id, shared_counts, wait=wait
-                            )
-                            added_warmers.append("shared")
-                        elif self._grading_warmer is not None:
-                            reports["shared"] = self._grading_warmer.add(
-                                step_id, {}, wait=wait
-                            )
-                            added_warmers.append("shared")
-                    except BaseException:
-                        exc_propagating = True
-                        if self._warmer_retains_step(self._grading_warmer, step_id):
-                            self._live_steps[step_id] = ("shared",)
-                        raise
-                else:
-                    try:
-                        if rollout_counts:
-                            warmer = self._ensure_rollout_warmer_locked()
-                            reports["rollout"] = warmer.add(
-                                step_id, rollout_counts, wait=wait
-                            )
-                            added_warmers.append("rollout")
-                        elif self._rollout_warmer is not None:
-                            reports["rollout"] = self._rollout_warmer.add(
-                                step_id, {}, wait=wait
-                            )
-                            added_warmers.append("rollout")
+                reports: dict[str, WarmReport] = {}
+                added_warmers: list[str] = []
+                try:
+                    if self._shared_deny_all_pool:
+                        shared_counts: dict[str, int] = dict(rollout_counts)
+                        for img, cnt in grading_counts.items():
+                            shared_counts[img] = shared_counts.get(img, 0) + cnt
+                        try:
+                            if shared_counts:
+                                warmer = self._ensure_grading_warmer_locked()
+                                reports["shared"] = warmer.add(
+                                    step_id, shared_counts, wait=wait
+                                )
+                                added_warmers.append("shared")
+                            elif self._grading_warmer is not None:
+                                reports["shared"] = self._grading_warmer.add(
+                                    step_id, {}, wait=wait
+                                )
+                                added_warmers.append("shared")
+                        except BaseException:
+                            exc_propagating = True
+                            if self._warmer_retains_step(self._grading_warmer, step_id):
+                                self._live_steps[step_id] = ("shared",)
+                            raise
+                    else:
+                        try:
+                            if rollout_counts:
+                                warmer = self._ensure_rollout_warmer_locked()
+                                reports["rollout"] = warmer.add(
+                                    step_id, rollout_counts, wait=wait
+                                )
+                                added_warmers.append("rollout")
+                            elif self._rollout_warmer is not None:
+                                reports["rollout"] = self._rollout_warmer.add(
+                                    step_id, {}, wait=wait
+                                )
+                                added_warmers.append("rollout")
 
-                        with self._state_lock:
-                            if self._closed:
-                                raise RuntimeError("SubstrateSandboxProvider is closed")
+                            with self._state_lock:
+                                if self._closed:
+                                    raise RuntimeError(
+                                        "SubstrateSandboxProvider is closed"
+                                    )
 
-                        if grading_counts:
-                            warmer = self._ensure_grading_warmer_locked()
-                            reports["grading"] = warmer.add(
-                                step_id, grading_counts, wait=wait
+                            if grading_counts:
+                                warmer = self._ensure_grading_warmer_locked()
+                                reports["grading"] = warmer.add(
+                                    step_id, grading_counts, wait=wait
+                                )
+                                added_warmers.append("grading")
+                            elif self._grading_warmer is not None:
+                                reports["grading"] = self._grading_warmer.add(
+                                    step_id, {}, wait=wait
+                                )
+                                added_warmers.append("grading")
+                        except BaseException:
+                            exc_propagating = True
+                            grading_live = self._warmer_retains_step(
+                                self._grading_warmer, step_id
                             )
-                            added_warmers.append("grading")
-                        elif self._grading_warmer is not None:
-                            reports["grading"] = self._grading_warmer.add(
-                                step_id, {}, wait=wait
-                            )
-                            added_warmers.append("grading")
-                    except BaseException:
-                        exc_propagating = True
-                        grading_live = self._warmer_retains_step(
-                            self._grading_warmer, step_id
-                        )
-                        rollout_live = (
-                            "rollout" in added_warmers
-                            or self._warmer_retains_step(self._rollout_warmer, step_id)
-                        )
-                        with self._state_lock:
-                            closing_now = self._closed
-                        if (
-                            not closing_now
-                            and "rollout" in added_warmers
-                            and not grading_live
-                            and self._keep_finished == 0
-                            and self._rollout_warmer is not None
-                        ):
-                            try:
-                                self._rollout_warmer.finish(step_id)
-                                rollout_live = self._warmer_retains_step(
+                            rollout_live = (
+                                "rollout" in added_warmers
+                                or self._warmer_retains_step(
                                     self._rollout_warmer, step_id
                                 )
-                            except BaseException:
-                                logger.warning(
-                                    "Failed to roll back rollout warmer step %s",
-                                    step_id,
-                                    exc_info=True,
-                                )
-                        live_keys: list[str] = []
-                        if rollout_live:
-                            live_keys.append("rollout")
-                        if grading_live:
-                            live_keys.append("grading")
-                        if live_keys:
-                            self._live_steps[step_id] = tuple(live_keys)
-                        raise
+                            )
+                            with self._state_lock:
+                                closing_now = self._closed
+                            if (
+                                not closing_now
+                                and "rollout" in added_warmers
+                                and not grading_live
+                                and self._keep_finished == 0
+                                and self._rollout_warmer is not None
+                            ):
+                                rolled_back = False
+                                try:
+                                    self._rollout_warmer.finish(step_id)
+                                    rolled_back = True
+                                except BaseException:
+                                    logger.warning(
+                                        "Failed to roll back rollout warmer step %s",
+                                        step_id,
+                                        exc_info=True,
+                                    )
+                                finally:
+                                    if callable(
+                                        getattr(self._rollout_warmer, "remaining", None)
+                                    ):
+                                        rollout_live = self._warmer_retains_step(
+                                            self._rollout_warmer, step_id
+                                        )
+                                    elif rolled_back:
+                                        rollout_live = False
+                            live_keys: list[str] = []
+                            if rollout_live:
+                                live_keys.append("rollout")
+                            if grading_live:
+                                live_keys.append("grading")
+                            if live_keys:
+                                self._live_steps[step_id] = tuple(live_keys)
+                            raise
 
-                self._live_steps[step_id] = tuple(added_warmers)
-            finally:
-                self._finalize_warmer_op_locked(exc_propagating=exc_propagating)
-            return reports
+                    self._live_steps[step_id] = tuple(added_warmers)
+                finally:
+                    self._finalize_warmer_op_locked(exc_propagating=exc_propagating)
+        except BaseException:
+            exc_propagating = True
+            raise
+        finally:
+            self._drain_deferred_warmer_close(exc_propagating=exc_propagating)
+        return reports
 
     def finish_step(self, step_id: int) -> dict[str, WarmReport]:
         """Mark ``step_id`` finished on the warmers that registered it (TX-38)."""
         _check_step_id(step_id)
-        with self._warmer_lock:
-            with self._state_lock:
-                if self._closed:
-                    raise RuntimeError("SubstrateSandboxProvider is closed")
-            if step_id not in self._live_steps:
-                raise ValueError(f"step {step_id} is not live")
-            warmer_keys = self._live_steps.pop(step_id)
-            self._finished_steps.append(step_id)
-            reports: dict[str, WarmReport] = {}
-            first_err: BaseException | None = None
-            try:
-                for key in warmer_keys:
-                    with self._state_lock:
-                        if self._closed:
+        exc_propagating = False
+        try:
+            with self._warmer_lock:
+                with self._state_lock:
+                    if self._closed:
+                        raise RuntimeError("SubstrateSandboxProvider is closed")
+                if step_id not in self._live_steps:
+                    raise ValueError(f"step {step_id} is not live")
+                warmer_keys = self._live_steps.pop(step_id)
+                reports: dict[str, WarmReport] = {}
+                retained_keys: list[str] = []
+                first_err: BaseException | None = None
+                try:
+                    for key in warmer_keys:
+                        with self._state_lock:
+                            if self._closed:
+                                if first_err is None:
+                                    first_err = RuntimeError(
+                                        "SubstrateSandboxProvider is closed"
+                                    )
+                                break
+                        warmer = (
+                            self._rollout_warmer
+                            if key == "rollout"
+                            else self._grading_warmer
+                        )
+                        if warmer is None:
+                            continue
+                        try:
+                            reports[key] = warmer.finish(step_id)
+                        except BaseException as exc:
+                            if self._warmer_has_live_step(warmer, step_id):
+                                retained_keys.append(key)
                             if first_err is None:
-                                first_err = RuntimeError(
-                                    "SubstrateSandboxProvider is closed"
+                                first_err = exc
+                            else:
+                                logger.warning(
+                                    "Failed to finish step %s on %s warmer after earlier finish error",
+                                    step_id,
+                                    key,
+                                    exc_info=True,
                                 )
-                            break
-                    warmer = (
-                        self._rollout_warmer
-                        if key == "rollout"
-                        else self._grading_warmer
+                    if retained_keys:
+                        self._live_steps[step_id] = tuple(retained_keys)
+                    else:
+                        self._finished_steps.append(step_id)
+                    if first_err is not None:
+                        exc_propagating = True
+                        raise first_err
+                finally:
+                    self._finalize_warmer_op_locked(
+                        exc_propagating=first_err is not None
                     )
-                    if warmer is None:
-                        continue
-                    try:
-                        reports[key] = warmer.finish(step_id)
-                    except BaseException as exc:
-                        if first_err is None:
-                            first_err = exc
-                        else:
-                            logger.warning(
-                                "Failed to finish step %s on %s warmer after earlier finish error",
-                                step_id,
-                                key,
-                                exc_info=True,
-                            )
-                if first_err is not None:
-                    raise first_err
-            finally:
-                self._finalize_warmer_op_locked(exc_propagating=first_err is not None)
-            return reports
+        except BaseException:
+            exc_propagating = True
+            raise
+        finally:
+            self._drain_deferred_warmer_close(exc_propagating=exc_propagating)
+        return reports
 
     def _close_warmers_locked(self) -> dict[str, WarmReport]:
         reports: dict[str, WarmReport] = {}
@@ -817,8 +895,14 @@ class SubstrateSandboxProvider:
         self._live_steps.clear()
         self._finished_steps.clear()
         for key, warmer in warmers:
+            with self._state_lock:
+                closed_now = self._closed
             try:
-                reports[key] = warmer.close()
+                if closed_now:
+                    with self._close_lock:
+                        reports[key] = warmer.close()
+                else:
+                    reports[key] = warmer.close()
             except BaseException as exc:
                 if first_err is None:
                     first_err = exc
@@ -834,8 +918,24 @@ class SubstrateSandboxProvider:
 
     def close_warmers(self) -> dict[str, WarmReport]:
         """Close all initialized warmers, preserving the first error (TX-38)."""
-        with self._warmer_lock:
-            return self._close_warmers_locked()
+        exc_propagating = False
+        try:
+            with self._warmer_lock:
+                try:
+                    return self._close_warmers_locked()
+                except BaseException:
+                    exc_propagating = True
+                    raise
+                finally:
+                    self._finalize_warmer_op_locked(
+                        exc_propagating=exc_propagating,
+                        raise_if_closed=False,
+                    )
+        finally:
+            self._drain_deferred_warmer_close(
+                exc_propagating=exc_propagating,
+                raise_if_closed=False,
+            )
 
     def close(self) -> None:
         """Close warmers and shut down the underlying fleet (TX-38)."""
@@ -843,19 +943,24 @@ class SubstrateSandboxProvider:
             self._closed = True
         first_err: BaseException | None = None
         try:
-            if self._warmer_lock.acquire(blocking=False):
+            acquired = self._warmer_lock.acquire(blocking=False)
+            if not acquired:
+                with self._state_lock:
+                    self._deferred_warmer_close = True
+                acquired = self._warmer_lock.acquire(blocking=False)
+                if acquired:
+                    with self._state_lock:
+                        self._deferred_warmer_close = False
+            if acquired:
                 try:
                     self._close_warmers_locked()
                 except BaseException as exc:
                     first_err = exc
                 finally:
                     self._warmer_lock.release()
-            else:
-                with self._state_lock:
-                    self._deferred_warmer_close = True
         finally:
             try:
-                self._fleet.close()
+                self._close_fleet_serialized()
             except BaseException as exc:
                 if first_err is None:
                     first_err = exc
@@ -864,29 +969,41 @@ class SubstrateSandboxProvider:
                         "Failed to close fleet after warmer close error",
                         exc_info=True,
                     )
-            with self._state_lock:
-                self._fleet_closed = True
-                tid = threading.get_ident()
-                deadline = time.monotonic() + _CLOSE_DRAIN_TIMEOUT_S
-                while self._other_inflight_locked(tid) > 0:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._acquire_cv.wait(timeout=remaining)
-                need_reclose = self._reclose_needed
+            wait_err: BaseException | None = None
+            try:
+                with self._state_lock:
+                    self._fleet_closed = True
+                    tid = threading.get_ident()
+                    deadline = time.monotonic() + _CLOSE_DRAIN_TIMEOUT_S
+                    while self._other_inflight_locked(tid) > 0:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._acquire_cv.wait(timeout=remaining)
+            except BaseException as exc:
+                wait_err = exc
+                if first_err is not None:
+                    logger.warning(
+                        "Prior close() error displaced while waiting for in-flight acquires: %r",
+                        first_err,
+                    )
+                raise
+            finally:
+                with self._state_lock:
+                    need_reclose = self._reclose_needed
+                    if need_reclose:
+                        self._reclose_needed = False
                 if need_reclose:
-                    self._reclose_needed = False
-            if need_reclose:
-                try:
-                    self._fleet.close()
-                except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
-                    else:
-                        logger.warning(
-                            "Failed to re-close fleet after late acquire release",
-                            exc_info=True,
-                        )
+                    try:
+                        self._close_fleet_serialized()
+                    except BaseException as exc:
+                        if wait_err is None and first_err is None:
+                            first_err = exc
+                        else:
+                            logger.warning(
+                                "Failed to re-close fleet after late acquire release",
+                                exc_info=True,
+                            )
         if first_err is not None:
             raise first_err
 

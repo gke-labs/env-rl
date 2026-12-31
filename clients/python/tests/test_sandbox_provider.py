@@ -24,6 +24,7 @@ import logging
 import pickle
 import threading
 import time
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -826,6 +827,7 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         th_warm.join(timeout=5.0)
     assert len(warm_err) == 1 and isinstance(warm_err[0], RuntimeError)
     assert ("resize", EgressPolicy()) not in nb_events
+    assert nb_events.count(("close", None)) >= 2
     assert p_nb._live_steps == {}
     assert drv_nb.idle(IMG_A, None) == 0
     assert drv_nb.idle(IMG_A, EgressPolicy()) == 0
@@ -876,7 +878,8 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
         pool_limiter_mod._SyncWaiter.wait = orig_sync_wait  # type: ignore[method-assign]
     del held_sbx
 
-    # Re-entrant close() on same thread during acquire() and during warm_step() does not deadlock.
+    # Re-entrant close() on same thread during acquire(), worker-thread close() during
+    # LookaheadWarmer resize_pool(), and same-thread close() inside custom warmer add() do not deadlock.
     class _ReentrantDriver(_PoolDriver):
         def __init__(self) -> None:
             super().__init__()
@@ -938,6 +941,33 @@ def test_tx38_warmer_step_lifecycle_locking_and_close() -> None:
     with pytest.raises(RuntimeError, match="closed"):
         p_re2.warm_step(0, [_spec("re-warm", IMG_A, "public")], wait=False)
     assert drv_re2.closed is True
+
+    # True same-thread re-entrant close() from inside custom warmer add().
+    same_thread_ids: list[int] = []
+
+    class _SameThreadCloseWarmer(LookaheadWarmer):
+        provider_ref: SubstrateSandboxProvider | None = None
+
+        def add(
+            self,
+            step: int,
+            counts: Mapping[str, int],
+            *,
+            wait: bool = False,
+        ) -> Any:
+            same_thread_ids.append(threading.get_ident())
+            if self.provider_ref is not None:
+                self.provider_ref.close()
+            return super().add(step, counts, wait=wait)
+
+    fleet_re3, drv_re3 = _make_fleet()
+    p_re3 = SubstrateSandboxProvider(fleet_re3, warmer_cls=_SameThreadCloseWarmer)
+    _SameThreadCloseWarmer.provider_ref = p_re3
+    caller_tid = threading.get_ident()
+    with pytest.raises(RuntimeError, match="closed"):
+        p_re3.warm_step(0, [_spec("re-same", IMG_A, "public")], wait=False)
+    assert same_thread_ids == [caller_tid]
+    assert drv_re3.closed is True
 
     # Concurrent warm_step creates only one warmer per policy and tracks both steps.
     fleet_c, driver_c = _make_fleet()
@@ -1634,3 +1664,664 @@ def test_tx42_release_rollout_before_grade_error_cleanup_and_preservation(
         ):
             pass
     assert good_grade in released
+
+
+def test_tx35_acquire_deep_copies_nested_metadata():
+    """TX-35/TX-37: acquire() deep-copies nested metadata so post-acquire mutations do not alias task.metadata."""
+    captured_tasks: list[Any] = []
+    fleet, _ = _make_fleet()
+    orig_acquire = fleet.acquire
+
+    def _capture_acquire(task: Any, *args: Any, **kwargs: Any) -> Any:
+        captured_tasks.append(task)
+        return orig_acquire(task, *args, **kwargs)
+
+    fleet.acquire = _capture_acquire  # type: ignore[method-assign]
+    provider = SubstrateSandboxProvider(fleet)
+    try:
+        spec = _spec("nested-meta", IMG_A, "public", metadata={"nested": ["a"]})
+        sbx = provider.acquire(spec)
+        spec.metadata["nested"].append("mutated")
+        assert captured_tasks[0].metadata["nested"] == ["a"]
+        provider.release(sbx)
+    finally:
+        provider.close()
+
+
+def test_tx38_shared_mode_keep_finished_empty_step_and_wait_forwarding():
+    """TX-38: shared deny-all mode forwards wait= and ages finished steps on empty warm_step()."""
+    wait_calls: list[bool] = []
+
+    class _WaitRecordingWarmer(LookaheadWarmer):
+        def add(
+            self,
+            step: int,
+            counts: Mapping[str, int],
+            *,
+            wait: bool = False,
+        ) -> Any:
+            wait_calls.append(wait)
+            return super().add(step, counts, wait=wait)
+
+    fleet, drv = _make_fleet(egress_policy=EgressPolicy())
+    p = SubstrateSandboxProvider(
+        fleet, keep_finished=1, warmer_cls=_WaitRecordingWarmer
+    )
+    try:
+        p.warm_step(0, [_spec("sh0", IMG_A, "public")], wait=True)
+        p.finish_step(0)
+        assert drv.idle(IMG_A, EgressPolicy()) == 1
+        # Empty step 1 still calls shared warmer.add(1, {}, wait=False), aging out finished step 0.
+        p.warm_step(1, [], wait=False)
+        assert wait_calls == [True, False]
+        p.finish_step(1)
+        assert drv.idle(IMG_A, EgressPolicy()) == 0
+    finally:
+        p.close()
+
+
+def test_tx38_warmer_rollback_finish_consistency_and_shutdown_interrupts(caplog):
+    """TX-38: error consistency on rollback/finish_step, KeyboardInterrupt re-close, and narrow lock window."""
+
+    # 1. warm_step() rollback where rollout.finish(0) raises AFTER popping _live leaves 0 out of _live_steps.
+    class _FailOnUnwarmDriver(_PoolDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_on_unwarm_once = False
+
+        def unwarm_pool(
+            self,
+            template_id: str,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            if self.fail_on_unwarm_once:
+                self.fail_on_unwarm_once = False
+                raise RuntimeError("rollback unwarm boom")
+            super().unwarm_pool(
+                template_id, rootfs_image=rootfs_image, egress_policy=egress_policy
+            )
+
+    class _GradingAddFailsEarlyWarmer(LookaheadWarmer):
+        fail_grading = True
+
+        def add(
+            self,
+            step: int,
+            counts: Mapping[str, int],
+            *,
+            wait: bool = False,
+        ) -> Any:
+            if self.fail_grading and self.egress_policy == EgressPolicy():
+                raise RuntimeError("grading add boom before _live")
+            return super().add(step, counts, wait=wait)
+
+    def _fail_fast_warmer(fleet_arg: Any, **kw: Any) -> LookaheadWarmer:
+        return _GradingAddFailsEarlyWarmer(fleet_arg, fail_fast=True, **kw)
+
+    drv1 = _FailOnUnwarmDriver()
+    drv1.fail_on_unwarm_once = True
+    fleet1, _ = _make_fleet(driver=drv1)
+    p1 = SubstrateSandboxProvider(fleet1, warmer_cls=_fail_fast_warmer)
+    try:
+        with pytest.raises(RuntimeError, match="grading add boom before _live"):
+            p1.warm_step(
+                0,
+                [_spec("rb0", IMG_A, "public")],
+                include_grading_pool=True,
+                wait=True,
+            )
+        # LookaheadWarmer popped step 0 from _live before _apply_sync() raised; provider matches it.
+        assert 0 not in p1._live_steps
+        assert p1._rollout_warmer is not None and 0 not in p1._rollout_warmer._live
+        _GradingAddFailsEarlyWarmer.fail_grading = False
+        # Step 0 can now be re-added cleanly without false ValueError.
+        p1.warm_step(
+            0, [_spec("rb0", IMG_A, "public")], include_grading_pool=True, wait=True
+        )
+        p1.finish_step(0)
+    finally:
+        _GradingAddFailsEarlyWarmer.fail_grading = True
+        p1.close()
+
+    # 2. finish_step(0) interrupted BEFORE _live.pop(0) keeps 0 in _live_steps so retry succeeds.
+    fleet2, drv2 = _make_fleet()
+    p2 = SubstrateSandboxProvider(fleet2)
+    try:
+        p2.warm_step(0, [_spec("fi0", IMG_A, "public")], wait=True)
+        orig_acq_count = fleet2.acquired_count
+        interrupted = [False]
+
+        def _interrupt_once(*args: Any, **kwargs: Any) -> int:
+            if not interrupted[0]:
+                interrupted[0] = True
+                raise KeyboardInterrupt("cancel during observe_claims")
+            return orig_acq_count(*args, **kwargs)
+
+        fleet2.acquired_count = _interrupt_once  # type: ignore[method-assign]
+        with pytest.raises(KeyboardInterrupt, match="cancel during observe_claims"):
+            p2.finish_step(0)
+        assert 0 in p2._live_steps
+        assert p2._rollout_warmer is not None and 0 in p2._rollout_warmer._live
+        # Retry finishes cleanly and unwarmes the pool.
+        p2.finish_step(0)
+        assert 0 not in p2._live_steps
+        assert drv2.idle(IMG_A, None) == 0
+    finally:
+        p2.close()
+
+    # 3. close() mid-finish_step() aborts remaining warmer and re-closes fleet.
+    in_finish = threading.Event()
+    resume_finish = threading.Event()
+    close_count = [0]
+
+    class _FinishRaceDriver(_PoolDriver):
+        def unwarm_pool(
+            self,
+            template_id: str,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> None:
+            if not in_finish.is_set():
+                in_finish.set()
+                assert resume_finish.wait(timeout=5.0)
+            super().unwarm_pool(
+                template_id, rootfs_image=rootfs_image, egress_policy=egress_policy
+            )
+
+        def close(self) -> None:
+            close_count[0] += 1
+            super().close()
+
+    fleet3, _ = _make_fleet(driver=_FinishRaceDriver())
+    p3 = SubstrateSandboxProvider(fleet3)
+    p3.warm_step(
+        0, [_spec("mf0", IMG_A, "public")], include_grading_pool=True, wait=True
+    )
+    grading_finish_calls = [0]
+    assert p3._grading_warmer is not None
+    orig_grading_finish = p3._grading_warmer.finish
+
+    def _spy_grading_finish(step: int) -> Any:
+        grading_finish_calls[0] += 1
+        return orig_grading_finish(step)
+
+    p3._grading_warmer.finish = _spy_grading_finish  # type: ignore[method-assign]
+    finish_err: list[BaseException] = []
+
+    def _run_finish() -> None:
+        try:
+            p3.finish_step(0)
+        except BaseException as exc:
+            finish_err.append(exc)
+
+    th_fin = threading.Thread(target=_run_finish)
+    th_fin.start()
+    try:
+        assert in_finish.wait(timeout=5.0)
+        p3.close()
+    finally:
+        resume_finish.set()
+        th_fin.join(timeout=5.0)
+    assert len(finish_err) == 1 and isinstance(finish_err[0], RuntimeError)
+    assert grading_finish_calls[0] == 0
+    assert close_count[0] >= 2
+
+    # 4. KeyboardInterrupt in deferred _close_warmers_locked() still re-closes fleet.
+    closes_4 = [0]
+
+    class _KIFleet:
+        config = None
+
+        def close(self) -> None:
+            closes_4[0] += 1
+
+    class _KIWarmer:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> Any:
+            raise KeyboardInterrupt("warmer close interrupted")
+
+    p4 = SubstrateSandboxProvider(_KIFleet(), warmer_cls=_KIWarmer)
+    p4._rollout_warmer = _KIWarmer()
+    p4._closed = True
+    p4._deferred_warmer_close = True
+    with pytest.raises(KeyboardInterrupt, match="warmer close interrupted"):
+        with p4._warmer_lock:
+            p4._finalize_warmer_op_locked(exc_propagating=False)
+    assert closes_4[0] == 1
+
+    # 5. KeyboardInterrupt in late fleet.release() still re-closes fleet.
+    closes_5 = [0]
+
+    class _LateReleaseKIFleet:
+        config = None
+
+        def acquire(self, task: Any) -> Any:
+            p5._closed = True
+            p5._fleet_closed = True
+            return SimpleNamespace(sandbox_id="late-ki")
+
+        def release(self, handle: Any) -> None:
+            raise KeyboardInterrupt("release interrupted")
+
+        def close(self) -> None:
+            closes_5[0] += 1
+
+    p5 = SubstrateSandboxProvider(_LateReleaseKIFleet())
+    with pytest.raises(KeyboardInterrupt, match="release interrupted"):
+        p5.acquire(_spec("late-ki", IMG_A, "public"))
+    assert closes_5[0] == 1
+
+    # 6. KeyboardInterrupt in _acquire_cv.wait() still runs need_reclose and logs displaced first_err.
+    closes_6 = [0]
+
+    class _WaitKIFleet:
+        config = None
+
+        def close(self) -> None:
+            closes_6[0] += 1
+
+    class _BoomWarmer:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> Any:
+            raise RuntimeError("warmer-boom")
+
+    p6 = SubstrateSandboxProvider(_WaitKIFleet(), warmer_cls=_BoomWarmer)
+    p6._rollout_warmer = _BoomWarmer()
+    p6._inflight_acquires[threading.get_ident() + 9999] = 1
+    p6._reclose_needed = True
+
+    class _FakeCV:
+        def wait(self, timeout: float | None = None) -> bool:
+            raise KeyboardInterrupt("wait interrupted")
+
+        def notify_all(self) -> None:
+            pass
+
+    p6._acquire_cv = _FakeCV()  # type: ignore[assignment]
+    with caplog.at_level(logging.WARNING, logger=sp_mod.__name__):
+        with pytest.raises(KeyboardInterrupt, match="wait interrupted"):
+            p6.close()
+    assert closes_6[0] == 2
+    assert p6._reclose_needed is False
+    assert any("warmer-boom" in r.message for r in caplog.records)
+
+    # 7. need_reclose in close() runs second fleet.close() when late acquire sets _reclose_needed.
+    closes_7 = [0]
+
+    class _RecloseFleet:
+        config = None
+
+        def close(self) -> None:
+            closes_7[0] += 1
+            if closes_7[0] == 1:
+                p7._reclose_needed = True
+
+    p7 = SubstrateSandboxProvider(_RecloseFleet())
+    p7.close()
+    assert closes_7[0] == 2
+
+    # 8. Narrow lock-release window: close() runs right after _finalize_warmer_op_locked()
+    #    before _warmer_lock releases -> _rollout_warmer is still closed to None.
+    fleet8, _ = _make_fleet()
+    p8 = SubstrateSandboxProvider(fleet8)
+    orig_finalize = p8._finalize_warmer_op_locked
+    after_finalize = threading.Event()
+    resume_after_finalize = threading.Event()
+    hooked = [False]
+
+    def _paused_finalize(*, exc_propagating: bool, raise_if_closed: bool = True) -> None:
+        orig_finalize(exc_propagating=exc_propagating, raise_if_closed=raise_if_closed)
+        if not hooked[0]:
+            hooked[0] = True
+            after_finalize.set()
+            assert resume_after_finalize.wait(timeout=5.0)
+
+    p8._finalize_warmer_op_locked = _paused_finalize  # type: ignore[method-assign]
+    warm8_err: list[BaseException] = []
+
+    def _run_warm8() -> None:
+        try:
+            p8.warm_step(0, [_spec("win0", IMG_A, "public")], wait=False)
+        except BaseException as exc:
+            warm8_err.append(exc)
+
+    th_w8 = threading.Thread(target=_run_warm8)
+    th_w8.start()
+    try:
+        assert after_finalize.wait(timeout=5.0)
+        p8.close()
+    finally:
+        resume_after_finalize.set()
+        th_w8.join(timeout=5.0)
+    assert p8._rollout_warmer is None
+    assert p8._deferred_warmer_close is False
+    assert len(warm8_err) == 1 and isinstance(warm8_err[0], RuntimeError)
+
+    # 9. Same-thread nested provider.close() inside fleet.close() skips nested fleet.close(),
+    #    sets _reclose_needed, runs outer re-close (max_depth == 1, calls == 2, _reclose_needed == False).
+    nested_depth = [0]
+    nested_max_depth = [0]
+    nested_calls = [0]
+    nested_triggered = [False]
+
+    class _NestedCloseFleet:
+        config = None
+
+        def close(self) -> None:
+            nested_depth[0] += 1
+            nested_max_depth[0] = max(nested_max_depth[0], nested_depth[0])
+            nested_calls[0] += 1
+            try:
+                if not nested_triggered[0]:
+                    nested_triggered[0] = True
+                    p9.close()
+            finally:
+                nested_depth[0] -= 1
+
+    p9 = SubstrateSandboxProvider(_NestedCloseFleet())
+    p9.close()
+    assert nested_max_depth[0] == 1
+    assert nested_calls[0] == 2
+    assert p9._reclose_needed is False
+
+    # 10. Competing threads calling provider.close() never overlap inside fleet.close() (max_concurrent == 1).
+    comp_in_close = threading.Event()
+    comp_release = threading.Event()
+    comp_mu = threading.Lock()
+    comp_active = [0]
+    comp_max_active = [0]
+    comp_calls = [0]
+
+    class _CompetingCloseFleet:
+        config = None
+
+        def close(self) -> None:
+            with comp_mu:
+                comp_active[0] += 1
+                comp_max_active[0] = max(comp_max_active[0], comp_active[0])
+                comp_calls[0] += 1
+                first = comp_calls[0] == 1
+            try:
+                if first:
+                    comp_in_close.set()
+                    assert comp_release.wait(timeout=5.0)
+            finally:
+                with comp_mu:
+                    comp_active[0] -= 1
+
+    p10 = SubstrateSandboxProvider(_CompetingCloseFleet())
+    t10_a = threading.Thread(target=p10.close)
+    t10_b = threading.Thread(target=p10.close)
+    t10_a.start()
+    try:
+        assert comp_in_close.wait(timeout=5.0)
+        t10_b.start()
+        # Give t10_b a moment to contend on _close_lock before releasing t10_a.
+        time.sleep(0.03)
+        assert comp_max_active[0] == 1
+        assert comp_calls[0] == 1
+    finally:
+        comp_release.set()
+        t10_a.join(timeout=5.0)
+        t10_b.join(timeout=5.0)
+    assert comp_max_active[0] == 1
+    assert comp_calls[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner(
+    fake_stack,
+):
+    """TX-38: close() racing with warm_step, finish_step, slow acquire, two late acquires, and close_warmers on SubstrateBackendDriver."""
+    from ate_env_rl.backend.substrate import SubstrateBackendDriver
+
+    client, fakes = fake_stack
+    endpoint = client.endpoint
+    test_loop = asyncio.get_running_loop()
+
+    def _make_provider() -> tuple[SubstrateSandboxProvider, SubstrateBackendDriver]:
+        drv = SubstrateBackendDriver(api_endpoint=endpoint, atespace="ate-env")
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=endpoint, template=T),
+            driver=drv,
+        )
+        return SubstrateSandboxProvider(fleet), drv
+
+    # (a) close() during warm_step()
+    def _case_warm_step() -> None:
+        p, drv = _make_provider()
+        entered = threading.Event()
+        release_gate = threading.Event()
+        orig_resize = drv.resize_pool
+
+        def _slow_resize(*args: Any, **kwargs: Any) -> Any:
+            if not entered.is_set():
+                entered.set()
+                release_gate.wait(timeout=5.0)
+            return orig_resize(*args, **kwargs)
+
+        drv.resize_pool = _slow_resize  # type: ignore[method-assign]
+        errs: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                p.warm_step(0, [_spec("sw0", IMG_A, "public")], wait=False)
+            except BaseException as exc:
+                errs.append(exc)
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            p.close()
+        finally:
+            release_gate.set()
+            th.join(timeout=5.0)
+        assert not th.is_alive()
+        assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
+        assert "closed" in str(errs[0])
+        assert drv._loop_runner is None
+
+    # (b) close() during finish_step()
+    def _case_finish_step() -> None:
+        p, drv = _make_provider()
+        p.warm_step(0, [_spec("sf0", IMG_A, "public")], wait=True)
+        entered = threading.Event()
+        release_gate = threading.Event()
+        orig_unwarm = drv.unwarm_pool
+
+        def _slow_unwarm(*args: Any, **kwargs: Any) -> Any:
+            if not entered.is_set():
+                entered.set()
+                release_gate.wait(timeout=5.0)
+            return orig_unwarm(*args, **kwargs)
+
+        drv.unwarm_pool = _slow_unwarm  # type: ignore[method-assign]
+        errs: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                p.finish_step(0)
+            except BaseException as exc:
+                errs.append(exc)
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            p.close()
+        finally:
+            release_gate.set()
+            th.join(timeout=5.0)
+        assert not th.is_alive()
+        assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
+        assert "closed" in str(errs[0])
+        assert drv._loop_runner is None
+
+    # (c) close() during slow CreateEnvironment RPC on fake_stack
+    def _case_slow_create_environment() -> None:
+        p, drv = _make_provider()
+        in_create = threading.Event()
+        release_create = asyncio.Event()
+        orig_check_auth = fakes.environments._check_auth
+        stalled_once = [False]
+
+        async def _stalled_check_auth(context: Any) -> Any:
+            if not stalled_once[0]:
+                stalled_once[0] = True
+                in_create.set()
+                try:
+                    await asyncio.wait_for(release_create.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+            return await orig_check_auth(context)
+
+        fakes.environments._check_auth = _stalled_check_auth  # type: ignore[method-assign]
+        acq_errs: list[BaseException] = []
+        close_errs: list[BaseException] = []
+
+        def _acq() -> None:
+            try:
+                p.acquire(_spec("slow-create", IMG_A, "public"))
+            except BaseException as exc:
+                acq_errs.append(exc)
+
+        def _do_close() -> None:
+            try:
+                p.close()
+            except BaseException as exc:
+                close_errs.append(exc)
+
+        th = threading.Thread(target=_acq)
+        th.start()
+        try:
+            assert in_create.wait(timeout=5.0)
+            close_th = threading.Thread(target=_do_close)
+            close_th.start()
+            close_th.join(timeout=10.0)
+            assert not close_th.is_alive()
+        finally:
+            test_loop.call_soon_threadsafe(release_create.set)
+            fakes.environments._check_auth = orig_check_auth  # type: ignore[method-assign]
+            th.join(timeout=5.0)
+        assert not th.is_alive()
+        assert close_errs == []
+        assert len(acq_errs) == 1
+        assert drv._loop_runner is None
+
+    # (d) close() racing with two late acquire() handles returning after first fleet.close()
+    def _case_two_late_acquires() -> None:
+        p, drv = _make_provider()
+        acquired_1 = threading.Event()
+        acquired_2 = threading.Event()
+        first_close_done = threading.Event()
+        orig_fleet_acquire = p._fleet.acquire
+        orig_fleet_close = p._fleet.close
+        acq_lock = threading.Lock()
+        count = [0]
+
+        def _late_fleet_acquire(*args: Any, **kwargs: Any) -> Any:
+            handle = orig_fleet_acquire(*args, **kwargs)
+            with acq_lock:
+                count[0] += 1
+                idx = count[0]
+            if idx == 1:
+                acquired_1.set()
+            else:
+                acquired_2.set()
+            assert first_close_done.wait(timeout=5.0)
+            return handle
+
+        def _tracking_fleet_close() -> None:
+            orig_fleet_close()
+            first_close_done.set()
+
+        p._fleet.acquire = _late_fleet_acquire  # type: ignore[method-assign]
+        p._fleet.close = _tracking_fleet_close  # type: ignore[method-assign]
+        errs: list[BaseException] = []
+        close_errs: list[BaseException] = []
+
+        def _acq(idx: int) -> None:
+            try:
+                p.acquire(_spec(f"la{idx}", IMG_A, "public"))
+            except BaseException as exc:
+                errs.append(exc)
+
+        def _do_close() -> None:
+            try:
+                p.close()
+            except BaseException as exc:
+                close_errs.append(exc)
+
+        t1 = threading.Thread(target=_acq, args=(1,))
+        t2 = threading.Thread(target=_acq, args=(2,))
+        t1.start()
+        t2.start()
+        try:
+            assert acquired_1.wait(timeout=5.0)
+            assert acquired_2.wait(timeout=5.0)
+            close_th = threading.Thread(target=_do_close)
+            close_th.start()
+            close_th.join(timeout=10.0)
+            assert not close_th.is_alive()
+        finally:
+            first_close_done.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert close_errs == []
+        assert len(errs) == 2
+        assert all(
+            isinstance(e, RuntimeError) and "closed" in str(e) for e in errs
+        ), errs
+        assert drv._loop_runner is None
+
+    # (e) close() racing with close_warmers()
+    def _case_close_warmers() -> None:
+        p, drv = _make_provider()
+        p.warm_step(0, [_spec("cw0", IMG_A, "public")], wait=True)
+        entered = threading.Event()
+        release_gate = threading.Event()
+        orig_unwarm = drv.unwarm_pool
+
+        def _slow_unwarm(*args: Any, **kwargs: Any) -> Any:
+            if not entered.is_set():
+                entered.set()
+                release_gate.wait(timeout=5.0)
+            return orig_unwarm(*args, **kwargs)
+
+        drv.unwarm_pool = _slow_unwarm  # type: ignore[method-assign]
+        cw_errs: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                p.close_warmers()
+            except BaseException as exc:
+                cw_errs.append(exc)
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            p.close()
+        finally:
+            release_gate.set()
+            th.join(timeout=5.0)
+        assert not th.is_alive()
+        assert cw_errs == []
+        assert p._deferred_warmer_close is False
+        assert drv._loop_runner is None
+
+    for case in (
+        _case_warm_step,
+        _case_finish_step,
+        _case_slow_create_environment,
+        _case_two_late_acquires,
+        _case_close_warmers,
+    ):
+        await asyncio.to_thread(case)
