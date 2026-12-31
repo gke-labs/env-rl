@@ -20,6 +20,7 @@ rules for criteria.
 | [`go-client-parity`](./go-client-parity/) | Go client parity with the Python client | tomergee | none |
 | [`guest-filesystem-confinement`](./guest-filesystem-confinement/) | Guest filesystem confinement and special files | sunnylovestiramisu | `GC` |
 | [`harbor`](./harbor/) | Harbor environment provider | tomergee | `HB` |
+| [`harbor-compose`](./harbor-compose/) | Docker Compose tasks without a Docker daemon | tomergee | `HC` |
 | [`interactive-attach`](./interactive-attach/) | Interactive attach over ate-env | sunnylovestiramisu | `AT` |
 | [`manifest-hardening`](./manifest-hardening/) | Manifest hardening | sunnylovestiramisu | `MH` |
 | [`nemo-gym`](./nemo-gym/) | NeMo Gym sandbox provider | tomergee | `NG` |
