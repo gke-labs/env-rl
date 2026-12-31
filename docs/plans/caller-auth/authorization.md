@@ -43,6 +43,12 @@ bindings:
   (`mtls:a*b`, `oidc:team-a*`, `oidc:*`), an atespace that is not a DNS label or `*`, an empty
   `members` or `atespaces`, and a file with no bindings each end the process before it serves
   (`CA-7`).
+- Each member names a principal that an authenticator returns (`CA-81`). An `mtls:` member is a
+  [`CA-5`](./acceptance-criteria.md) SPIFFE ID, or one cut after its trust domain or a path segment
+  and followed by `/*`. An `oidc:` member has a provider name of letters, digits, `.`, `-` and `_`,
+  and a subject with no control byte. Thus `mtls:spiffe://*` (every trust domain),
+  `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper case), `mtls:spiffe://td:*` and
+  `oidc:a b:x` end the process too.
 
 ### Default on upgrade
 
