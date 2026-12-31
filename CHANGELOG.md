@@ -2125,6 +2125,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-api`: a `ProcessService` or `FileSystemService` call whose `x-env-id` or
+  `x-env-atespace` is not a DNS label, or appears more than once, now gets `InvalidArgument` before
+  any wake or router dial, also without `-authz-policy-file` (`AE-47`, Ref #415). Before, only the
+  policy check validated them, so without a policy `x-env-atespace: a` with `x-env-id: b/c` and
+  `x-env-atespace: a/b` with `x-env-id: c` both sent `ate-target-actor: a/b/c`, and a repeated
+  header used its first value. A caller without a policy that sent an id or atespace with
+  uppercase letters, `_`, `.` or spaces (such as `Env_1`) now gets `InvalidArgument`: Substrate
+  names actors and atespaces with DNS labels, so such a call cannot name a real environment.
 - `ate-env-api`: `-authz-policy-file` refuses a member that names no principal an authenticator
   returns (`CA-81`, Ref #415). `mtls:spiffe://*` matched every mTLS principal of every trust domain,
   and `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper-case trust domain),
