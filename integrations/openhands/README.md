@@ -361,8 +361,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   raises typed `InfrastructureError` on failure (`httpx.get` applies the remaining budget per socket
   phase/read, and a late 2xx past `deadline` still raises `SandboxUnavailableError`; `timeout < 3 s`
   sits below the server's `DefaultProbeRunningBudget` of 3 s). It fails closed on `UNIMPLEMENTED`,
-  rejects non-`RUNNING` states with `SandboxUnavailableError` (call `resume()` first for
-  suspended/paused sandboxes), checks recorded `(uid, guest_boot_id)` mismatches (`SandboxLostError`)
+  raises `SandboxStartError` (`reason="crashed"`) on `CRASHED` and `SandboxUnavailableError` on
+  other non-`RUNNING` states (call `resume()` first for suspended/paused sandboxes), checks
+  recorded `(uid, guest_boot_id)` mismatches (`SandboxLostError`)
   and `GuestProbe.REACHABLE` (`SandboxLostError`), and enforces recorded startup identity when
   `require_identity=True` (raising `SandboxUnavailableError` on missing identity; passing
   `require_identity=False` skips missing-identity rejection while still raising `SandboxLostError`

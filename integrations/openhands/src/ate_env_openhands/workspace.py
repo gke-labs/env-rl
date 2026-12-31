@@ -213,6 +213,11 @@ class HealthTimeoutError(SandboxStartError, RuntimeError):
     ``reason=None`` so ``classify_fault`` maps it to ``create_timeout`` in
     ``before_episode`` (AC-26.2) and ``wake_resume_failure`` in
     ``during_episode``.
+
+    Note: ``__reduce__`` preserves ``__cause__`` across ``pickle`` and
+    ``copy``. Caller-attached ``__cause__`` values must therefore be picklable
+    and avoid embedding secret request headers (for example, prefer
+    ``TimeoutError`` or ``RpcError`` over raw ``httpx`` request exceptions).
     """
 
     def __init__(
@@ -1560,8 +1565,10 @@ class AteEnvWorkspace(RemoteWorkspace):
 
         Notes:
             - Callers must call ``resume()`` before ``assert_alive()`` on a
-              ``SUSPENDED`` or ``PAUSED`` workspace (non-``RUNNING`` states
-              raise ``SandboxUnavailableError`` naming ``result.status.name``).
+              ``SUSPENDED`` or ``PAUSED`` workspace (``CRASHED`` raises
+              ``SandboxStartError`` with ``reason="crashed"``, and other
+              non-``RUNNING`` states raise ``SandboxUnavailableError`` naming
+              ``result.status.name``).
             - ``timeout < 3 s`` sits below the server's
               ``DefaultProbeRunningBudget`` (3 s).
             - Older guests omitting ``guest_boot_id`` (AE-25) or a failed

@@ -408,6 +408,7 @@ def test_oh47_health_timeout_pickle_copy_and_classification():
         assert isinstance(copied, RuntimeError)
         assert copied.sandbox_id == "env-1"
         assert isinstance(copied.__cause__, TimeoutError)
+        assert str(copied.__cause__) == str(cause)
         assert classify_fault(copied, phase="before_episode") == (
             "tier1_before_episode",
             "create_timeout",
@@ -416,6 +417,19 @@ def test_oh47_health_timeout_pickle_copy_and_classification():
             format_fault_detail(copied, "tier1_before_episode")
             == "HealthTimeoutError(cause=TimeoutError)"
         )
+
+    rpc_cause = RpcError("probe deadline", code=grpc.StatusCode.DEADLINE_EXCEEDED)
+    rpc_err = HealthTimeoutError("agent-server timed out", sandbox_id="env-1")
+    rpc_err.__cause__ = rpc_cause
+    for rt_rpc in (
+        pickle.loads(pickle.dumps(rpc_err)),
+        copy.copy(rpc_err),
+        copy.deepcopy(rpc_err),
+    ):
+        assert type(rt_rpc) is HealthTimeoutError
+        assert isinstance(rt_rpc.__cause__, RpcError)
+        assert rt_rpc.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+        assert str(rt_rpc.__cause__) == str(rpc_cause)
 
     assert classify_fault(err, phase="before_episode") == (
         "tier1_before_episode",
@@ -849,6 +863,11 @@ def test_oh49_assert_alive_ordering_non_running_and_identity_flags(stack, tmp_pa
             with pytest.raises(SandboxLostError) as caught_no_req_repl:
                 ws_no_init.assert_alive(require_identity=False)
             assert caught_no_req_repl.value.reason == "replaced"
+            # uid_mismatch takes precedence over UNREACHABLE (raises reason="replaced", not "unreachable").
+            state.envs[ws_no_init.env_id]["guest_probe"] = int(GuestProbe.UNREACHABLE)
+            with pytest.raises(SandboxLostError) as caught_unreach_repl:
+                ws_no_init.ensure_alive_for_grading()
+            assert caught_unreach_repl.value.reason == "replaced"
             state.envs[ws_no_init.env_id] = dict(orig_env)
 
             # Missing current guest_boot_id (with recorded startup baseline) fails closed with status="missing_identity".
