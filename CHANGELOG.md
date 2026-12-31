@@ -944,6 +944,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `ate-env-api`: during a rolling upgrade, an older replica no longer deletes the snapshot records
+  of a newer release. `snapstore.Store.SweepOrphans` leaves a record with a tag `uid` and an
+  `ate-env.dev/snapshot-state` or `origin` value it does not know in place, whatever its tag, so
+  the newer release keeps its tombstones, labels and time to live, and its `fork-*` tags stay
+  collectable. Records with no state, origin or `uid` are still deleted after `OrphanGrace`
+  (`SN-22`, Ref #415).
 - Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
   repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
   plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.
