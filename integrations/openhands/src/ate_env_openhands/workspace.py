@@ -61,6 +61,7 @@ import re
 import secrets
 import shlex
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -162,7 +163,7 @@ _ATTACH_TRACE_MAX_ERR_BYTES = 4096
 # Serializes append writes to openhands-attach-<pid>.jsonl across threads in one process.
 _ATTACH_TRACE_LOCK = threading.Lock()
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
-_ILLEGAL_HEADER_VALUE_RE = re.compile(r"Illegal header value b(['\"]).*?\1")
+_ILLEGAL_HEADER_VALUE_RE = re.compile(r"Illegal header value b(['\"])(?:\\.|(?!\1).)*\1")
 
 # HTTP statuses that may come from either the proxy/router on a lost sandbox
 # or from the agent-server itself; text/plain answers (or empty 500s) are
@@ -372,38 +373,36 @@ def _new_env_id() -> str:
 
 
 def _validate_attach_trace_dir() -> str:
-    """Return stripped ATE_ENV_ATTACH_TRACE_DIR and reject overlap with ATE_ENV_TRACE_DIR."""
+    """Return resolved ATE_ENV_ATTACH_TRACE_DIR and reject overlap with ATE_ENV_TRACE_DIR."""
     attach_dir = os.environ.get("ATE_ENV_ATTACH_TRACE_DIR", "").strip()
     if not attach_dir:
         return ""
+    attach_real = os.path.realpath(attach_dir)
     trace_dir = os.environ.get("ATE_ENV_TRACE_DIR", "").strip()
     if trace_dir:
-        attach_real = os.path.realpath(attach_dir)
         trace_real = os.path.realpath(trace_dir)
         try:
             common = os.path.commonpath([attach_real, trace_real])
         except ValueError:
             common = ""
-        if common == trace_real:
+        if common in (trace_real, attach_real):
             raise ValueError(
-                "ATE_ENV_ATTACH_TRACE_DIR must not equal or sit inside ATE_ENV_TRACE_DIR "
+                "ATE_ENV_ATTACH_TRACE_DIR must not equal, sit inside, or contain ATE_ENV_TRACE_DIR "
                 f"({attach_dir!r} overlaps {trace_dir!r}); keep attach sidecar records in a "
                 "separate directory so traces/*.jsonl stays within schema.ValidTraceOps"
             )
-    return attach_dir
+    return attach_real
 
 
 def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str:
-    """Redact capabilities, bearer tokens, illegal header echoes, and explicit secrets."""
+    """Redact illegal header echoes, explicit secrets, capabilities, and bearer tokens."""
     if not text:
         return ""
-    out = _redact(text)
-    out = _ILLEGAL_HEADER_VALUE_RE.sub("Illegal header value ***", out)
-    out = _BEARER_TOKEN_RE.sub("Bearer ***", out)
+    out = _ILLEGAL_HEADER_VALUE_RE.sub("Illegal header value ***", text)
     candidates: list[str] = []
     seen: set[str] = set()
     for raw in secrets_to_redact:
-        if not raw:
+        if not raw or not raw.strip():
             continue
         for variant in (raw, raw.strip()):
             if variant and variant not in seen:
@@ -412,6 +411,8 @@ def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str
     candidates.sort(key=len, reverse=True)
     for secret in candidates:
         out = out.replace(secret, "***")
+    out = _redact(out)
+    out = _BEARER_TOKEN_RE.sub("Bearer ***", out)
     raw_bytes = out.encode("utf-8", errors="replace")
     if len(raw_bytes) > _ATTACH_TRACE_MAX_ERR_BYTES:
         suffix = "...[truncated]"
@@ -446,20 +447,14 @@ def _emit_attach_trace(
     skip_ensure_working_dir: bool = False,
     skip_version_check: bool = False,
     ts: str | None = None,
-    secrets_to_redact: tuple[str, ...] = (),
-    trace_dir: str | None = None,
+    trace_dir: str,
 ) -> None:
-    """Append a v1 JSONL attach sidecar record when ATE_ENV_ATTACH_TRACE_DIR is set (OH-43).
+    """Append a v1 JSONL attach sidecar record into a validated trace_dir (OH-43).
 
     Uses a dedicated sidecar directory rather than ATE_ENV_TRACE_DIR so
     ``traces/*.jsonl`` stays strictly within ``schema.ValidTraceOps``.
     """
-    resolved_dir = (
-        os.environ.get("ATE_ENV_ATTACH_TRACE_DIR", "").strip()
-        if trace_dir is None
-        else trace_dir
-    )
-    if not resolved_dir:
+    if not trace_dir:
         return
     tags: dict[str, str] = {
         "atespace": atespace,
@@ -482,17 +477,25 @@ def _emit_attach_trace(
         "op": "attach",
         "dur_ms": round(timings.get("total_s", 0.0) * 1000.0, 3),
         "ok": ok,
-        "err": _redact_trace_err(err, secrets_to_redact) if err else "",
+        "err": _redact_trace_err(err) if err else "",
         "tags": tags,
     }
     line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
-    path = os.path.join(resolved_dir, f"openhands-attach-{os.getpid()}.jsonl")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    path = os.path.join(trace_dir, f"openhands-attach-{os.getpid()}.jsonl")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         with _ATTACH_TRACE_LOCK:
-            os.makedirs(resolved_dir, exist_ok=True)
+            os.makedirs(trace_dir, exist_ok=True)
             fd = os.open(path, flags, 0o600)
             try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"attach trace target is not a regular file: {path}")
                 view = memoryview(line)
                 written = 0
                 while written < len(view):
@@ -1249,18 +1252,14 @@ class AteEnvWorkspace(RemoteWorkspace):
                     trace_dir=attach_trace_dir,
                 )
 
-    def _secret_values(self) -> tuple[str, ...]:
-        """Collect configured secret values for trace redaction without raising."""
+    def _secret_values(self, headers: Mapping[str, str]) -> tuple[str, ...]:
+        """Collect secret values sent in health-wait headers for error redaction."""
         values: list[str] = []
         if self.api_key:
             values.append(self.api_key)
-        if self._resolved_token:
-            values.append(self._resolved_token)
-        elif self._auth_token_source is not None:
-            try:
-                tok = self._auth_token_source()
-            except Exception:
-                tok = ""
+        auth = headers.get(ENV_AUTHORIZATION_HEADER, "")
+        if auth.startswith("Bearer "):
+            tok = auth[len("Bearer ") :]
             if tok:
                 values.append(tok)
         return tuple(values)
@@ -1804,7 +1803,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 except httpx.HTTPError as exc:
                     last = (
                         f"{type(exc).__name__}: "
-                        f"{_redact_trace_err(str(exc), self._secret_values())}"
+                        f"{_redact_trace_err(str(exc), self._secret_values(headers))}"
                     )
                     if _tls_failed(exc):
                         raise ConnectionError(

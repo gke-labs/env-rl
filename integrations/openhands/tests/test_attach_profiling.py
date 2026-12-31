@@ -20,6 +20,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import stat
 import time
 from types import SimpleNamespace
@@ -88,10 +89,12 @@ def test_oh43_attach_timings_and_trace_record(stack, tmp_path, monkeypatch):
     assert rec["tags"]["skip_ensure_working_dir"] == "false"
     assert rec["tags"]["skip_version_check"] == "false"
     for phase in _EXPECTED_PHASES:
-        assert f"phase_{phase}_ms" in rec["tags"]
+        val = rec["tags"][f"phase_{phase}_ms"]
+        assert isinstance(val, str) and re.fullmatch(r"\d+\.\d{3}", val), (phase, val)
     assert "phase_total_s_ms" not in rec["tags"]
 
-    # Unset and whitespace-only ATE_ENV_ATTACH_TRACE_DIR emit nothing.
+    # Unset and whitespace-only ATE_ENV_ATTACH_TRACE_DIR emit nothing and create no "   " dir.
+    monkeypatch.chdir(tmp_path)
     for val in (None, "   "):
         if val is None:
             monkeypatch.delenv("ATE_ENV_ATTACH_TRACE_DIR", raising=False)
@@ -99,6 +102,7 @@ def test_oh43_attach_timings_and_trace_record(stack, tmp_path, monkeypatch):
             monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", val)
         with make(api_url, state, tmp_path):
             pass
+    assert not (tmp_path / "   ").exists()
     assert len(files[0].read_text().splitlines()) == 1
 
 
@@ -122,7 +126,7 @@ def test_oh43_attach_trace_records_failure_and_ts_before_cleanup(
     monkeypatch.setattr(AteEnvWorkspace, "cleanup", slow_cleanup)
 
     with serve(FakeAteEnv()) as (api_url, state):
-        with pytest.raises(RuntimeError, match="did not answer /health"):
+        with pytest.raises(RuntimeError, match="did not answer /health") as exc_info:
             make(api_url, state, tmp_path, health_check_timeout=0.3)
         assert state.deletes == [state.creates[0]["id"]]
 
@@ -131,10 +135,13 @@ def test_oh43_attach_trace_records_failure_and_ts_before_cleanup(
     rec = json.loads(files[0].read_text().splitlines()[-1])
     assert rec["op"] == "attach"
     assert rec["ok"] is False
-    assert rec["err"]
+    assert rec["err"] == f"{type(exc_info.value).__name__} (wait_for_health)"
     assert "phase_get_or_create_ms" in rec["tags"]
     assert "phase_wait_for_health_ms" in rec["tags"]
-    assert cleanup_finished_ts and rec["ts"] < cleanup_finished_ts[0]
+    assert cleanup_finished_ts and (
+        datetime.datetime.fromisoformat(rec["ts"])
+        < datetime.datetime.fromisoformat(cleanup_finished_ts[0])
+    )
 
 
 def test_oh43_attach_mode_recorded_for_valid_and_failed_attach(
@@ -178,67 +185,99 @@ def test_oh43_attach_mode_recorded_for_valid_and_failed_attach(
 def test_oh43_attach_trace_dir_overlap_rejected_before_create(
     stack, tmp_path, monkeypatch
 ):
-    """OH-43: ATE_ENV_ATTACH_TRACE_DIR equal to, inside, or symlinked to ATE_ENV_TRACE_DIR fails fast."""
+    """OH-43: ATE_ENV_ATTACH_TRACE_DIR equal, nested, parent, or symlinked to ATE_ENV_TRACE_DIR fails fast."""
     api_url, state = stack
-    sdk_dir = tmp_path / "sdk_traces"
-    sdk_dir.mkdir()
+    traces_root = tmp_path / "traces_root"
+    sdk_dir = traces_root / "job1"
+    sdk_dir.mkdir(parents=True)
     nested = sdk_dir / "attach"
     link = tmp_path / "link_to_sdk"
     link.symlink_to(sdk_dir)
 
     monkeypatch.setenv("ATE_ENV_TRACE_DIR", str(sdk_dir))
-    for bad_dir in (sdk_dir, nested, link):
+    for bad_dir in (sdk_dir, nested, traces_root, link):
         monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(bad_dir))
         with pytest.raises(ValueError, match="ATE_ENV_ATTACH_TRACE_DIR"):
             make(api_url, state, tmp_path)
 
     assert state.creates == []
+    assert list(traces_root.rglob("openhands-attach-*.jsonl")) == []
+
+    # Relative ATE_ENV_ATTACH_TRACE_DIR is resolved before create so a concurrent chdir
+    # into ATE_ENV_TRACE_DIR cannot redirect the write into ATE_ENV_TRACE_DIR.
+    outside = tmp_path / "outside_cwd"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", "att")
+    real_wait = AteEnvWorkspace._wait_for_health
+
+    def chdir_during_wait(self, *, timeout):
+        os.chdir(sdk_dir)
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", chdir_during_wait)
+    with make(api_url, state, tmp_path):
+        pass
+    assert list((outside / "att").glob("openhands-attach-*.jsonl"))
     assert list(sdk_dir.rglob("openhands-attach-*.jsonl")) == []
 
 
 def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
     no_finalizer, tmp_path, monkeypatch
 ):
-    """OH-43: err redacts api_key, api_token, echoed Bearer tokens, capabilities, and caps size."""
+    """OH-43: disk err records only exception class and failing phase; _redact_trace_err masks secrets."""
     trace_dir = tmp_path / "attach_traces"
     monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(trace_dir))
 
-    # 1. api_key with newline causes h11 LocalProtocolError; secret must not leak.
+    # 1. api_key with newline and both quotes causes h11 LocalProtocolError; secret must not leak.
     with serve(FakeAteEnv()) as (api_url, state):
         with pytest.raises(RuntimeError) as exc_info:
             make(
                 api_url,
                 state,
                 tmp_path,
-                api_key="SUPERSECRET_KEY\n",
-                health_check_timeout=0.05,
+                api_key="a'b\"SECRET_TAIL\n",
+                health_check_timeout=0.2,
             )
-        assert "SUPERSECRET_KEY" not in str(exc_info.value)
+        assert "LocalProtocolError" in str(exc_info.value)
+        assert "SECRET_TAIL" not in str(exc_info.value)
+        assert state.deletes == [state.creates[0]["id"]]
+        rec1_type = type(exc_info.value).__name__
 
-    # 2. api_token with trailing space causes h11 LocalProtocolError; secret must not leak.
-    with serve(FakeAteEnv(api_token="TOK_SPACE ")) as (api_url, state):
+    # 2. api_token with trailing space and both quotes causes h11 LocalProtocolError; secret must not leak.
+    with serve(FakeAteEnv(api_token="a'b\"TOK_TAIL ")) as (api_url, state):
         with pytest.raises(RuntimeError) as exc_info:
             make(
                 api_url,
                 state,
                 tmp_path,
-                api_token="TOK_SPACE ",
-                health_check_timeout=0.05,
+                api_token="a'b\"TOK_TAIL ",
+                health_check_timeout=0.2,
             )
-        assert "TOK_SPACE" not in str(exc_info.value)
+        assert "LocalProtocolError" in str(exc_info.value)
+        assert "TOK_TAIL" not in str(exc_info.value)
+        assert state.deletes == [state.creates[0]["id"]]
+        rec2_type = type(exc_info.value).__name__
 
-    # 3. Direct helper redacts echoed 401 Bearer tokens, port capabilities, handles surrogates,
-    #    and truncates > 4 KiB.
+    # 3. Direct helper redacts explicit secrets (including inner spaces), echoed 401 Bearer tokens,
+    #    port capabilities, skips whitespace-only secrets, handles surrogates, and truncates > 4 KiB.
     cap_url = "https://ate-env-capability:v1.9999999999.deadbeef@proxy.example/v1"
     huge = "x" * 6000
     redacted = wsmod._redact_trace_err(
-        f"HTTP 401: invalid Bearer ECHOED_TOKEN_999 at {cap_url} detail={huge}",
-        secrets_to_redact=("MY_API_KEY\n", "MY_TOKEN "),
+        f"HTTP 401: invalid Bearer ECHOED_TOKEN_999 key=MY_API_KEY tok=MY_TOKEN at {cap_url} detail={huge}",
+        secrets_to_redact=("MY_API_KEY\n", "MY_TOKEN ", "   "),
     )
     assert "ECHOED_TOKEN_999" not in redacted
+    assert "MY_API_KEY" not in redacted
+    assert "MY_TOKEN" not in redacted
     assert "deadbeef" not in redacted
+    assert " " in redacted  # whitespace-only secret did not clobber spaces
     assert len(redacted.encode("utf-8")) <= wsmod._ATTACH_TRACE_MAX_ERR_BYTES
     assert redacted.endswith("...[truncated]")
+    bearer_spaced = wsmod._redact_trace_err(
+        "HTTP 401: Bearer PART1 PART2", secrets_to_redact=("PART1 PART2",)
+    )
+    assert bearer_spaced == "HTTP 401: Bearer ***"
     surrogate_safe = wsmod._redact_trace_err("diagnostic: \udcff")
     assert surrogate_safe.encode("utf-8") == b"diagnostic: ?"
 
@@ -255,6 +294,8 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
             mp.setattr(AteEnvWorkspace, "_wait_for_health", _break_file_and_fail)
             with pytest.raises(RuntimeError, match="boom"):
                 make(api_url, state, tmp_path, api_token_file=str(tok_file))
+        # Cleanup attempted delete, which could not authenticate after tok_file was unlinked.
+        assert state.deletes == []
 
     # 5. 401 echoing both configured api_key and api_token never writes either secret to disk.
     with serve(FakeAteEnv(api_token="EXPECTED_TOKEN_77")) as (api_url, state):
@@ -274,14 +315,22 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
                     api_token="ECHO_TOK_88",
                     api_key="ECHO_KEY_99",
                 )
+        assert state.deletes == [state.creates[0]["id"]]
 
     files = list(trace_dir.glob("openhands-attach-*.jsonl"))
     content = files[0].read_text()
-    assert "SUPERSECRET_KEY" not in content
-    assert "TOK_SPACE" not in content
+    assert "SECRET_TAIL" not in content
+    assert "TOK_TAIL" not in content
     assert "FILE_SECRET_42" not in content
     assert "ECHO_TOK_88" not in content
     assert "ECHO_KEY_99" not in content
+    records = [json.loads(line) for line in content.splitlines() if line.strip()]
+    assert [r["err"] for r in records] == [
+        f"{rec1_type} (wait_for_health)",
+        f"{rec2_type} (wait_for_health)",
+        "RuntimeError (wait_for_health)",
+        "PermissionError (wait_for_health)",
+    ]
 
 
 def test_oh43_attach_trace_warning_short_write_and_symlink(
@@ -321,7 +370,25 @@ def test_oh43_attach_trace_warning_short_write_and_symlink(
         for r in caplog.records
     )
 
-    # 3. Short os.write calls loop until the full JSONL line is written.
+    # 3. Pre-existing FIFO at target path fails non-blocking with a warning instead of hanging.
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_traces"
+        fifo_dir.mkdir()
+        fifo_target = fifo_dir / f"openhands-attach-{os.getpid()}.jsonl"
+        os.mkfifo(fifo_target)
+        monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(fifo_dir))
+        caplog.clear()
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            with make(api_url, state, tmp_path):
+                pass
+        assert time.monotonic() - t0 < 5.0
+        assert any(
+            "attach trace write skipped" in r.message and str(fifo_target) in r.message
+            for r in caplog.records
+        )
+
+    # 4. Short os.write calls loop until the full JSONL line is written.
     short_dir = tmp_path / "short_write_traces"
     monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(short_dir))
     real_write = os.write
@@ -363,7 +430,7 @@ def test_oh43_attach_trace_records_base_exception(
     rec = json.loads(files[0].read_text().strip())
     assert rec["ok"] is False
     assert rec["dur_ms"] > 0.0
-    assert "KeyboardInterrupt" in rec["err"]
+    assert rec["err"] == "KeyboardInterrupt (wait_for_health)"
     assert "phase_wait_for_health_ms" in rec["tags"]
 
 
@@ -407,14 +474,20 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
     monkeypatch.setattr(wsmod.httpx, "Client", _TrackingClient)
 
     with make(api_url, state, tmp_path, health_check_timeout=30) as ws:
-        # 503 with Retry-After honors numeric delay (capped at 1.0s) and clamps to remaining deadline.
-        retry_sleeps: list[float] = []
-        responses = [
-            httpx.Response(503, headers={"Retry-After": "1"}),
-            httpx.Response(503, headers={"Retry-After": "10"}),
-            httpx.Response(200),
-        ]
+        # Direct _parse_retry_after checks: invalid/non-positive/non-finite/HTTP-date -> None;
+        # valid numeric values pass through and cap at ATTACH_POLL_BACKOFF_S[-1].
+        for bad_ra in ("", "0", "-1", "nan", "inf", "-inf", "Wed, 21 Oct 2015 07:28:00 GMT"):
+            assert wsmod._parse_retry_after(
+                httpx.Response(503, headers={"Retry-After": bad_ra})
+            ) is None
+        assert wsmod._parse_retry_after(
+            httpx.Response(503, headers={"Retry-After": "0.001"})
+        ) == pytest.approx(0.001)
+        assert wsmod._parse_retry_after(
+            httpx.Response(503, headers={"Retry-After": "10"})
+        ) == pytest.approx(wsmod.ATTACH_POLL_BACKOFF_S[-1])
 
+        # Fresh 503s with Retry-After 1 and 10 BEFORE backoff saturates must raise sleep to 1.0s.
         class _RetryAfterClient:
             def __init__(self, *args, **kwargs):
                 self.is_closed = False
@@ -428,6 +501,39 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
             def get(self, url, *args, **kwargs):
                 return responses.pop(0)
 
+        fresh_retry_sleeps: list[float] = []
+        responses = [
+            httpx.Response(503, headers={"Retry-After": "1"}),
+            httpx.Response(503, headers={"Retry-After": "10"}),
+            httpx.Response(200),
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(wsmod.httpx, "Client", _RetryAfterClient)
+            mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
+            mp.setattr(
+                wsmod,
+                "time",
+                SimpleNamespace(
+                    monotonic=time.monotonic,
+                    sleep=lambda s: fresh_retry_sleeps.append(s),
+                ),
+            )
+            real_wait(ws, timeout=30.0)
+        assert fresh_retry_sleeps == [1.0, 1.0]
+
+        # 503 with sub-backoff or invalid Retry-After falls back to the backoff schedule.
+        retry_sleeps: list[float] = []
+        responses = [
+            httpx.Response(503, headers={"Retry-After": "0.001"}),  # sub-backoff -> 0.05
+            httpx.Response(503, headers={"Retry-After": "0"}),      # <= 0 -> 0.1
+            httpx.Response(503, headers={"Retry-After": "-1"}),     # <= 0 -> 0.25
+            httpx.Response(503, headers={"Retry-After": "nan"}),    # non-finite -> 0.5
+            httpx.Response(503, headers={"Retry-After": "inf"}),    # non-finite -> 1.0
+            httpx.Response(
+                503, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}
+            ),  # HTTP-date -> 1.0
+            httpx.Response(200),
+        ]
         with monkeypatch.context() as mp:
             mp.setattr(wsmod.httpx, "Client", _RetryAfterClient)
             mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
@@ -439,34 +545,37 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
                 ),
             )
             real_wait(ws, timeout=30.0)
-        assert retry_sleeps == [1.0, 1.0]
+        assert retry_sleeps == [0.05, 0.1, 0.25, 0.5, 1.0, 1.0]
 
-        # Clamp sleep_for to remaining deadline when remaining < backoff.
-        clamp_sleeps: list[float] = []
-        now = [100.0]
+        # Clamp sleep_for to remaining deadline: timeout=0.02 (< backoff 0.05) without Retry-After,
+        # and timeout=0.2 (> backoff 0.05, < Retry-After 1.0) with Retry-After: 1.
+        for retry_hdr, timeout_s in ((None, 0.02), ("1", 0.2)):
+            clamp_sleeps: list[float] = []
+            now = [100.0]
 
-        def fake_monotonic():
-            return now[0]
+            def fake_monotonic():
+                return now[0]
 
-        def fake_sleep(s):
-            clamp_sleeps.append(s)
-            now[0] += s
+            def fake_sleep(s):
+                clamp_sleeps.append(s)
+                now[0] += s
 
-        class _Always503Client(_RetryAfterClient):
-            def get(self, url, *args, **kwargs):
-                return httpx.Response(503)
+            class _Always503Client(_RetryAfterClient):
+                def get(self, url, *args, **kwargs):
+                    hdrs = {"Retry-After": retry_hdr} if retry_hdr is not None else {}
+                    return httpx.Response(503, headers=hdrs)
 
-        with monkeypatch.context() as mp:
-            mp.setattr(wsmod.httpx, "Client", _Always503Client)
-            mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
-            mp.setattr(
-                wsmod,
-                "time",
-                SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep),
-            )
-            with pytest.raises(RuntimeError, match="did not answer /health"):
-                real_wait(ws, timeout=0.02)
-        assert clamp_sleeps == [pytest.approx(0.02)]
+            with monkeypatch.context() as mp:
+                mp.setattr(wsmod.httpx, "Client", _Always503Client)
+                mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
+                mp.setattr(
+                    wsmod,
+                    "time",
+                    SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep),
+                )
+                with pytest.raises(RuntimeError, match="did not answer /health"):
+                    real_wait(ws, timeout=timeout_s)
+            assert clamp_sleeps == [pytest.approx(timeout_s)]
 
     assert sleeps == [0.05, 0.1, 0.25, 0.5, 1.0, 1.0]
     health_clients = [c for c in created_clients if int(c["health_gets"]) > 0]

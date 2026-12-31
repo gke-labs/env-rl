@@ -334,9 +334,11 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
     string-valued `tags["phase_<phase>_ms"]` formatted to 3 decimal places) per startup to
     `$ATE_ENV_ATTACH_TRACE_DIR/openhands-attach-<pid>.jsonl` (mode `0o600`, `O_NOFOLLOW`, best-effort
     warning on write failure). `run_id` and `job` are read from `ATE_BENCH_RUN_ID` and
-    `ATE_BENCH_JOB_NAME`. Keep `ATE_ENV_ATTACH_TRACE_DIR` outside `ATE_ENV_TRACE_DIR` and
-    `<bundle>/traces/` (overlapping paths are rejected with `ValueError` before creating or
-    attaching). Because filenames are keyed by PID (`openhands-attach-<pid>.jsonl`), separate pods
+    `ATE_BENCH_JOB_NAME`. When `ATE_ENV_TRACE_DIR` is set, paths equal to, inside, or containing
+    `ATE_ENV_TRACE_DIR` (including symlinked equivalents) are rejected with `ValueError` before
+    creating or attaching; operators must still keep `ATE_ENV_ATTACH_TRACE_DIR` outside
+    `<bundle>/traces/` and `<bundle>/results/traces/` manually (including siblings of
+    `<bundle>/traces/<job>`). Because filenames are keyed by PID (`openhands-attach-<pid>.jsonl`), separate pods
     or containers sharing one directory should use distinct subdirectories to avoid PID collisions.
 - The health wait stops at once on an answer that waiting cannot change: 401 or 403 from the proxy
   (`PermissionError`: a missing or wrong `api_token`, or a refused origin), 400 (`ValueError`: the
