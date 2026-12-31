@@ -221,7 +221,9 @@ exact `envstore.Verbs` (`list`, `watch`, `create`, `update`, `delete`) on Config
 
 The Substrate `Tag` remains the source of truth. A `snapstore` ConfigMap whose tag is absent from
 Substrate or carries a different UID is an orphan and removed by `SweepOrphans` after the orphan
-grace period.
+grace period. A ConfigMap whose `ate-env.dev/snapshot-state` or `origin` holds a value this release
+does not know was written by a newer release during a rolling upgrade, so `SweepOrphans` and
+`SweepSnapshots` leave it to the replicas that can read it (`SN-22`).
 
 ### Opt-in and quota
 
