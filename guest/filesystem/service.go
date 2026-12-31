@@ -68,6 +68,8 @@ type Service struct {
 	ateenvv1alpha.UnimplementedFileSystemServiceServer
 	rootDir        string
 	readBufferSize int
+	// procStatusPath is the file applyProcessUmask reads the umask from.
+	procStatusPath string
 }
 
 // NewService creates a new FileSystemServiceServer instance.
@@ -92,6 +94,7 @@ func NewService(configs ...Config) *Service {
 	return &Service{
 		rootDir:        cleanedRoot,
 		readBufferSize: cfg.ReadBufferSize,
+		procStatusPath: "/proc/self/status",
 	}
 }
 
@@ -189,36 +192,24 @@ func lstatAt(root *os.Root, name string) (os.FileInfo, error) {
 	return os.Lstat(name)
 }
 
-func renameAt(root *os.Root, oldname, newname string) error {
+// openDirAt opens the directory name as an *os.Root, through root when it is non-nil.
+func openDirAt(root *os.Root, name string) (*os.Root, error) {
 	if root != nil {
-		return root.Rename(oldname, newname)
+		return root.OpenRoot(name)
 	}
-	return os.Rename(oldname, newname)
+	return os.OpenRoot(name)
 }
 
-func removeAt(root *os.Root, name string) error {
-	if root != nil {
-		return root.Remove(name)
-	}
-	return os.Remove(name)
-}
-
-func createTempAt(root *os.Root, dir, prefix string) (*os.File, string, error) {
+// createTempIn creates a 0600 file named prefix plus a random suffix in dir and
+// returns the file and its name in dir.
+func createTempIn(dir *os.Root, prefix string) (*os.File, string, error) {
 	var randBuf [8]byte
 	for range 16 {
 		if _, err := rand.Read(randBuf[:]); err != nil {
 			return nil, "", fmt.Errorf("generate temporary file name: %w", err)
 		}
-		name := filepath.Join(dir, prefix+hex.EncodeToString(randBuf[:]))
-		var (
-			f   *os.File
-			err error
-		)
-		if root != nil {
-			f, err = root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-		} else {
-			f, err = os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-		}
+		name := prefix + hex.EncodeToString(randBuf[:])
+		f, err := dir.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
@@ -331,25 +322,30 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 	var (
 		f                      *os.File
 		stagedRoot             *os.Root
+		tempDir                *os.Root
 		totalBytes             int64
 		filePath               string
 		reqPath                string
 		expectedSHA256         string
 		staged                 bool
-		tempPath               string
+		tempName               string
 		reqMode                uint32
 		existingRegularMode    os.FileMode
 		hasExistingRegularMode bool
 	)
 	h := sha256.New()
 
+	// A staged write creates, renames, and removes its temp file through
+	// tempDir, a handle on the target's parent opened once, so a later swap of
+	// a path component for a symlink neither redirects nor blocks them.
 	defer func() {
 		if f != nil {
 			_ = f.Close()
 		}
-		if tempPath != "" {
-			_ = removeAt(stagedRoot, tempPath)
+		if tempName != "" {
+			_ = tempDir.Remove(tempName)
 		}
+		closeRoot(tempDir)
 		closeRoot(stagedRoot)
 	}()
 
@@ -383,11 +379,8 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 						finalMode = os.FileMode(reqMode).Perm()
 					}
 					var umaskErr error
-					finalMode, umaskErr = applyProcessUmask(stagedRoot, filepath.Dir(tempPath), finalMode)
+					finalMode, umaskErr = applyProcessUmask(s.procStatusPath, tempDir, finalMode)
 					if umaskErr != nil {
-						if isPathEscape(umaskErr) {
-							return s.deniedPath(reqPath)
-						}
 						return status.Errorf(codes.Internal, "failed to chmod file %q: %v", reqPath, umaskErr)
 					}
 				}
@@ -400,13 +393,10 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 				}
 				f = nil
 
-				if err := renameAt(stagedRoot, tempPath, filePath); err != nil {
-					if isPathEscape(err) {
-						return s.deniedPath(reqPath)
-					}
+				if err := tempDir.Rename(tempName, filepath.Base(filePath)); err != nil {
 					return status.Errorf(codes.Internal, "failed to rename file %q: %v", reqPath, err)
 				}
-				tempPath = ""
+				tempName = ""
 			} else {
 				if err := f.Close(); err != nil {
 					f = nil
@@ -491,11 +481,18 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 					}
 				}
 
-				f, tempPath, err = createTempAt(stagedRoot, dir, ".sha256-")
+				tempDir, err = openDirAt(stagedRoot, dir)
 				if err != nil {
 					if isPathEscape(err) {
 						return s.deniedPath(reqPath)
 					}
+					if errors.Is(err, os.ErrPermission) {
+						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
+					}
+					return status.Errorf(codes.Internal, "failed to open parent directory of %q: %v", reqPath, err)
+				}
+				f, tempName, err = createTempIn(tempDir, ".sha256-")
+				if err != nil {
 					if errors.Is(err, os.ErrPermission) {
 						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
 					}

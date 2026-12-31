@@ -597,7 +597,7 @@ func TestSH5WriteFileExpectedSHA256MatchAtomicRename(t *testing.T) {
 			{0755, wantMode0755},
 			{0644, wantMode0644},
 		} {
-			got, err := probeModeWithUmask(root, ".", tc.requested)
+			got, err := probeModeWithUmask(root, tc.requested)
 			if err != nil {
 				t.Fatalf("probeModeWithUmask(root, %04o): %v", tc.requested, err)
 			}

@@ -19,8 +19,8 @@ package filesystem
 import "os"
 
 // applyProcessUmask masks requested with the current process umask without
-// mutating process-wide umask state by using an empty O_EXCL same-directory
-// probe file (confined through root when non-nil).
-func applyProcessUmask(root *os.Root, dir string, requested os.FileMode) (os.FileMode, error) {
-	return probeModeWithUmask(root, dir, requested)
+// mutating process-wide umask state by using an empty O_EXCL probe file in
+// dir. It ignores procStatus.
+func applyProcessUmask(_ string, dir *os.Root, requested os.FileMode) (os.FileMode, error) {
+	return probeModeWithUmask(dir, requested)
 }
