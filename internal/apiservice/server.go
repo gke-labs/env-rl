@@ -123,7 +123,7 @@ type Server struct {
 	WakeRunningBudget time.Duration
 	// ProbeRunningBudget bounds how long ProbeEnvironment retries Unavailable
 	// answers while the environment is RUNNING. Zero or less means
-	// DefaultProbeRunningBudget (3 s). No flag exposes this field.
+	// DefaultProbeRunningBudget (3 s). Exposed via -probe-running-budget.
 	ProbeRunningBudget time.Duration
 	// WakeNoCapacityGrace, when positive, fails a guest call with
 	// ResourceExhausted once the router has said for this long that no
