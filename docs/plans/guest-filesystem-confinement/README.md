@@ -1,7 +1,8 @@
 # Plan: guest filesystem confinement and special files
 
 Status: describes `main` at `2813c7a3`. The criteria are rows `GC-1` to `GC-6` of
-[acceptance-criteria.md](./acceptance-criteria.md), all open. Issue: #415.
+[acceptance-criteria.md](./acceptance-criteria.md). `GC-1` to `GC-4` are open, and an open pull
+request meets `GC-5` and `GC-6`. Issue: #415.
 
 ## Goal
 
@@ -114,7 +115,9 @@ The fix PR chooses between opening with `O_NONBLOCK`, checking with `f.Stat()`, 
 `O_NONBLOCK` on a regular file, or a `Lstat`/`Stat` check before the open plus an `f.Stat()` check
 after it. `O_NONBLOCK` on a FIFO opened for writing with no reader fails with `ENXIO`, which also
 maps to `FailedPrecondition`. The open must not create, truncate, or write the target before the
-type check rejects it. The test must fail on `2813c7a3` before the fix lands.
+type check rejects it. The test must fail on `2813c7a3` before the fix lands. A check of the path
+before a blocking open loses a race with a rename that puts a FIFO in place, so the type check must
+run on the open file. `TestGC5SwapToFIFOFailsFast` runs that race.
 
 Behavior change: without a root, `ReadFile` and `WriteFile` on a device path such as `/dev/null`
 return `FailedPrecondition` after the fix. `/proc` and `/sys` files are regular files and keep
