@@ -30,6 +30,7 @@ rules for criteria.
 | [`sandbox-fleet-site`](./sandbox-fleet-site/) | Sandbox fleet site | tomergee | `FS` |
 | [`swebench-loader`](./swebench-loader/) | swebench-loader benchmark driver | vicentefb | `SL` |
 | [`telemetry`](./telemetry/) | Telemetry and the OpenTelemetry adapter | tomergee | `AC` |
+| [`trellis-benchmark`](./trellis-benchmark/) | trellis-benchmark: multi-arm benchmark bundle verifier and publish gate | vicentefb | `TB` |
 | [`tunix`](./tunix/) | Tunix integration | Edwinhr716 | `TX` |
 | [`uni-agent`](./uni-agent/) | uni-agent provider | Edwinhr716 | `UA` |
 | [`verl-integration`](./verl-integration/) | Ray and verl integration, and a framework-agnostic benchmarking job | vicentefb | `VL` |

@@ -72,18 +72,22 @@ python3 benchmarking/trellis/verify.py \
     exits `0` after local checks pass (with `publish_gate_status: "PUBLISH_GATE_BLOCKED"`) so pass 1
     can emit `ssot.json` and `ssot_core_sha256` for the Gate 3 auditor. Omitted optional gates
     reported as `SKIPPED` are exit-`0` neutral.
-  - `1`: any invoked verification check fails, including missing `--bundle-dir`, missing required
-    bundle artifacts (`report.json`, `system_description.json`, cache snapshots, etc.), non-regular
-    files (symlinks, FIFOs, or directories where a regular file is expected), truncated or
-    unterminated JSONL lines (missing trailing `\n`), schema/semantic/reconciliation failures,
-    `FAIL`/`INCONCLUSIVE`/`BLOCKED` on an invoked gate, or `--gate3-audit` supplied while
-    `publish_gate_status` remains `PUBLISH_GATE_BLOCKED`.
-  - `2`: CLI argument errors (including `--diagnostic-json` in `standard` profile and NUL bytes in
-    CLI path arguments), missing optional CLI input files (`--attempts-json`, `--diagnostic-json`,
-    `--paired-json`, `--gcs-receipt`, `--report-md`, `--gate3-audit`), unreadable files / `OSError`
-    on any reader, invalid UTF-8, malformed JSON (in JSON or JSONL files), non-finite JSON tokens
-    (`NaN`, `Infinity`, `-Infinity`, or overflowing floats such as `1e400`), or duplicate keys in
-    any JSON object (`object_pairs_hook` rejects duplicate keys).
+  - `1`: any invoked verification check fails, including missing `--bundle-dir`, invalid or
+    duplicate `--expected-arm` values (`TB-1:arms`, except NUL bytes in CLI path arguments which
+    exit `2`), missing required bundle artifacts (`report.json`, `system_description.json`, cache
+    snapshots, etc.), non-regular bundle input files (symlinks, FIFOs, or directories where a
+    regular file is expected), truncated or unterminated JSONL lines (missing trailing `\n`, checked
+    before JSON decoding), schema/semantic/reconciliation failures, `FAIL`/`INCONCLUSIVE`/`BLOCKED`
+    on an invoked gate, or `--gate3-audit` supplied while `publish_gate_status` remains
+    `PUBLISH_GATE_BLOCKED`.
+  - `2`: CLI argument errors (including `--diagnostic-json` in `standard` profile, NUL bytes in CLI
+    path arguments, and `--ssot-out` rejections: resolving inside `--bundle-dir`, aliasing any input
+    file, or targeting a symlink, FIFO, or other non-regular file), missing optional CLI input files
+    (`--attempts-json`, `--diagnostic-json`, `--paired-json`, `--gcs-receipt`, `--report-md`,
+    `--gate3-audit`), unreadable files / `OSError` on any reader, invalid UTF-8, malformed JSON (in
+    JSON files or newline-terminated JSONL lines), non-finite JSON tokens (`NaN`, `Infinity`,
+    `-Infinity`, or overflowing floats such as `1e400`), or duplicate keys in any JSON object
+    (`object_pairs_hook` rejects duplicate keys).
 
 ## 3. Bundle Layout, `report.json`, and `system_description.json` (`TB-1`)
 
@@ -119,15 +123,18 @@ python3 benchmarking/trellis/verify.py \
   - Every arm must have a non-empty `report.json` `run` value that is unique across all arms (and
     every shard entry in `report.runs`, when present, must remain disjoint across arms).
   - `TB-1` keeps `measurements.json`, `run_window.json`, and `report.md` optional per arm so minimal
-    `bench report -dest` bundles pass without them. When `run_window.json` or `measurements.json` is
-    present, `verify.py` validates its timestamps (`RFC3339Nano`, with `end_ts >= start_ts` on
-    `run_window.json`) and checks its `run_id`: for single-shard arms it must equal `report.run`;
-    for multi-shard arms (such as `run-r2e-swebench.sh` shards `<prefix>-r2e` and `<prefix>-swe`,
-    where `bundle-telemetry.sh` passes `<prefix>` to `bench measure -k8s -run-id` and
-    `bench reap -prefix`), `measurements.json`, `run_window.json`, and `events/reap.jsonl` may carry
-    either an entry in `report.runs` or the exact shared `<prefix>` common to all `report.runs`
-    entries (rejecting shorter ancestor prefixes such as `bkl` for `bkl-a1-r2e`/`bkl-a1-swe`, and
-    requiring multi-shard arms to emit `event: "run"` rows so `report.runs` is populated).
+    `swebench-loader report -json` bundles (which omit all three) and `bench report -dest` bundles
+    (which write `report.md` and `run_window.json`, omitting only `measurements.json` when no
+    measurement file or snapshots exist) pass without them. When `run_window.json` or
+    `measurements.json` is present, `verify.py` validates its timestamps (`RFC3339Nano`, with
+    `end_ts >= start_ts` on `run_window.json`) and checks its `run_id`: for single-shard arms it
+    must equal `report.run`; for multi-shard arms (such as `run-r2e-swebench.sh` shards
+    `<prefix>-r2e` and `<prefix>-swe`, where `bundle-telemetry.sh` passes `<prefix>` to
+    `bench measure -k8s -run-id` and `<prefix>-` (trimmed to `<prefix>`) to `bench reap -prefix`),
+    `measurements.json`, `run_window.json`, and `events/reap.jsonl` may carry either an entry in
+    `report.runs` or the exact shared `<prefix>` common to all `report.runs` entries (rejecting
+    shorter ancestor prefixes such as `bkl` for `bkl-a1-r2e`/`bkl-a1-swe`, and requiring multi-shard
+    arms to emit `event: "run"` rows so `report.runs` is populated).
 - **`system_description.json`**: validated with `validate_schema.py` against
   [`internal/benchmarking/schema/v1/system_description.schema.json`](../../../internal/benchmarking/schema/v1/system_description.schema.json)
   and checked for the required [`ValidateArtifactBundle`](../../../cmd/benchmarking/bench/bundle.go)
@@ -206,8 +213,9 @@ python3 benchmarking/trellis/verify.py \
 - **Arm trace requirement**:
   - An arm is marked traced if `report.json` `trace_captured == true` (`bool`, rejecting non-bool),
     `run_window.json` `metadata.trace_captured == "true"` (string `"true"` per
-    `v1/run_window.schema.json` `additionalProperties: string`, `validate.go:479`
-    `strconv.FormatBool`, and `bundle.go:69`), or any trace file contains at least one record.
+    `v1/run_window.schema.json` `additionalProperties: string`, `(*Report).TraceMetadata`
+    `strconv.FormatBool`, and `bundleTraceEvidence`), or any trace file contains at least one
+    record.
   - Empty trace sets are permitted only on untraced Go OTLP arms: arm directory name is `go` or
     starts with `go-` and the arm is not marked traced. Any non-`go`/`go-*` Python or fleet arm with
     an empty trace set (even with `trace_captured: false`) fails `TB-4`.
@@ -235,9 +243,10 @@ python3 benchmarking/trellis/verify.py \
   - `Event` streams are validated against `event.go` + `validate_schema.py` (`v1/event.schema.json`)
     after normalizing `source: "cold_start"` and optional `schema_version`, allowing signed finite
     `prefetch_lead_margin_ms` and `release_overlap_ms`, paired with a `ValidTraceOps` parity test.
-  - Stricter than `bench report -dest`: any truncated trailing JSONL line or missing trailing
-    newline fails verification (exit `1`), invalid JSON or invalid UTF-8 exits `2`, and
-    `report.json` `trace_truncated_lines > 0` fails verification (exit `1`).
+  - Stricter than `bench report -dest`: `verify.py` checks for the trailing `\n` before JSON
+    decoding, so any JSONL line missing a trailing newline (truncated/unterminated) fails
+    verification (exit `1`), whereas malformed JSON on a newline-terminated line or invalid UTF-8
+    exits `2`; `report.json` `trace_truncated_lines > 0` also fails verification (exit `1`).
 - **Join and reconciliation**:
   - Whenever an arm has traces (`trace_count > 0`) or traces are required, every terminal `task`
     event carrying non-empty `(env, instance)` must join to at least one `TraceEvent` with matching
@@ -251,12 +260,15 @@ python3 benchmarking/trellis/verify.py \
     `tier1_dropped + tier2_policy + tier3_dropped == raw_failed`,
     `infra_dropped == tier1_dropped + tier3_dropped`, `infra_fault_rate` within `1e-6` of
     `infra_dropped / all_rollouts` (`0` when `all_rollouts == 0`),
-    `meets_target == (all_rollouts > 0 and exact_rate < target_rate)`, and `categories` sums against
-    tier totals. Failed-create `task` events lacking `env` are counted in `raw_failed` and
-    reconciled through `fault_classification` without failing the `(env, instance)` trace join.
-  - Logical-event reporting in `ssot.json` excludes synthesized `events/verl.jsonl` rows when
-    non-`verl.jsonl` event files also exist in the arm. On trace-only arms where `events/verl.jsonl`
-    is the sole event file, its rows stay in `logical_tasks` and `logical_failed`.
+    `meets_target == (all_rollouts > 0 and exact_rate < target_rate)`, and `categories[].dropped`
+    sums against tier totals (requiring `categories` to be present whenever `raw_failed > 0`).
+    Failed-create `task` events lacking `env` are counted in `raw_failed` and reconciled through
+    `fault_classification` without failing the `(env, instance)` trace join.
+  - Logical-event reporting in `ssot.json` excludes synthesized `events/verl.jsonl` rows only when
+    another scanned event file in the arm contains `task` events. On trace-only arms (including arms
+    that also carry non-task event files such as `events/reap.jsonl`, `events/prewarm.jsonl`, or
+    `events/substrate_lifecycle.jsonl`), `events/verl.jsonl` rows stay in `logical_tasks` and
+    `logical_failed`.
 
 ## 6. Organic T5 Fault-Rate Accounting (`TB-6`)
 
@@ -358,33 +370,36 @@ python3 benchmarking/trellis/verify.py \
   - `metrics` exports flat float64 keys (gates compare unrounded floats before 6-decimal rounding
     with `-0.0` normalized to `0.0`, raising `ValueError` on non-finite values):
     - From `--attempts-json` (when `n > 0`): `t5_infra_fault_rate`, `t5_wilson_upper_95`.
-    - From `--paired-json`: `t4_ratio`, `t4_ratio_upper_95`; `t6_ratio`, `t6_ratio_upper_95`;
-      `h3_first_cmd_ratio`, `h3_first_cmd_ratio_upper_95`, `h3_attach_ratio`,
-      `h3_attach_ratio_upper_95`, `h3_tool_calls_ratio`, `h3_tool_calls_ratio_upper_95`,
-      `h3_task_total_ratio`, `h3_task_total_ratio_upper_95`, `h3_wall_clock_ratio`,
-      `h3_wall_clock_ratio_upper_95`; `h4_disk_savings_gib_per_node`,
-      `h4_disk_savings_gib_per_node_lower_95`.
+    - From `--paired-json` (point-estimate keys emitted when `n >= 1`; `*_upper_95` and `*_lower_95`
+      Student-`t` bound keys emitted only when `n >= 2`, since `df = n - 1 = 0` at `n == 1`):
+      `t4_ratio`, `t4_ratio_upper_95`; `t6_ratio`, `t6_ratio_upper_95`; `h3_first_cmd_ratio`,
+      `h3_first_cmd_ratio_upper_95`, `h3_attach_ratio`, `h3_attach_ratio_upper_95`,
+      `h3_tool_calls_ratio`, `h3_tool_calls_ratio_upper_95`, `h3_task_total_ratio`,
+      `h3_task_total_ratio_upper_95`, `h3_wall_clock_ratio`, `h3_wall_clock_ratio_upper_95`;
+      `h4_disk_savings_gib_per_node`, `h4_disk_savings_gib_per_node_lower_95`.
   - `external_inputs` maps each supplied optional local gate input (`attempts_json`,
     `diagnostic_json`, `paired_json`) to its raw-byte lowercase SHA-256 hex digest (default `{}`).
   - Serialized with `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`,
     zero wall-clock timestamps, and zero secrets or raw error strings. `--ssot-out` must not resolve
-    inside `--bundle-dir`, alias any input file (even when the input path is missing), overwrite a
-    non-regular file (such as a FIFO), or write when `--bundle-dir` contains symlinks.
+    inside `--bundle-dir`, alias any input file (even when the input path is missing), or target a
+    symlink, FIFO, or other non-regular file (all rejected with exit `2`); writing is also skipped
+    when `--bundle-dir` contains symlinks (which fail bundle verification with exit `1`).
 - **Offline GCS receipt verification (`TB-11`)**:
   - Offline verification only: `verify.py` verifies `gcs_verification_receipt.json` (produced
     externally to `bench upload`) against local files under `--bundle-dir` without querying GCS or
     verifying remote retention locks.
   - Schema:
     `{"schema_version": "trellis-gcs-receipt-v1", "bucket": "<name>", "prefix": "<folder>", "objects": [{"path": "<rel>", "gcs_uri": "gs://<bucket>/<prefix>/<rel>", "size_bytes": <int>, "sha256": "<64-hex>", "md5_base64": "<b64>", "generation": "<[1-9][0-9]*>"}]}`.
-  - `prefix` must be a single folder segment (no `/`, control bytes, whitespace, or `.` segments)
-    satisfying `schema.CheckFolderName` (anchored with `\A...\Z` and `re.ASCII`). For multi-arm
-    staged bundles, `verify.py` treats `_traced` as required if any staged arm has trace evidence
-    (non-empty trace files, `report.trace_captured == true`, or
-    `run_window.metadata.trace_captured == "true"`), noting that `bench upload` checks only the
-    bundle root.
+  - `prefix` must be a single folder segment (no `/`, control bytes, or whitespace, and not `.` or
+    `..`) satisfying `schema.CheckFolderName` (anchored with `\A...\Z` and `re.ASCII`). For
+    multi-arm staged bundles, `verify.py` treats `_traced` as required if and only if any staged arm
+    has trace evidence (non-empty trace files, `report.trace_captured == true`, or
+    `run_window.metadata.trace_captured == "true"`), rejecting `_traced` on untraced bundles and
+    noting that `bench upload` checks only the bundle root.
   - Manifest paths must be canonical, unique, relative (no `..` or leading `/`), cover every regular
     file under `--bundle-dir` except top-level dot-entries (both dotfiles and dot-directories,
-    matching `gcloudUploadArgs` in `cmd/benchmarking/bench/bundle.go`) and
+    matching `gcloudUploadArgs` in
+    [`cmd/benchmarking/bench/bundle.go`](../../../cmd/benchmarking/bench/bundle.go)) and
     `gcs_verification_receipt.json` when `--gcs-receipt` points inside `--bundle-dir`, reject any
     symlink (file, directory, broken, or escaping) anywhere in `--bundle-dir`, and match local file
     size, bounded-chunk (1 MiB) SHA-256, and base64 MD5.
@@ -393,9 +408,10 @@ python3 benchmarking/trellis/verify.py \
 
 - **Report linting (`TB-12`)**:
   - Normalizes CRLF to LF; rejects empty visible reports or duplicate check keys.
-  - Ignores fenced code blocks (` ``` ` and `~~~`), inline code, hidden HTML (`display:none`,
-    `hidden`, `<template>`, `<script>`), reference-link comments (`[//]: # (...)`), and non-SSOT
-    HTML comments.
+  - Ignores fenced code blocks (` ``` ` and `~~~`), indented code blocks, hidden HTML
+    (`display:none`, `hidden`, `<template>`, `<script>`, `<style>`), reference-link comments
+    (`[//]: # (...)`), and non-SSOT HTML comments. Ignores SSOT tags inside inline code while
+    keeping plain backtick-formatted run IDs and numbers visible.
   - Scans visible Markdown for SSOT metric tags `<!-- ssot:<metric_key>=<value> -->`. Each rendered
     number must appear immediately before its tag on the same line (horizontal whitespace and
     matched Markdown emphasis only, with no intervening unit words between the number and tag).
