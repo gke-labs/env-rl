@@ -17,10 +17,15 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
 
 ## Workflow
 
-- Before changing behavior, read the owning plan's `docs/plans/<name>/acceptance-criteria.md`. If
-  none owns it, land the criteria first in their own PR with the four-column table (`ID`,
-  `Criterion`, `Status`, `Tests`, as in `ate-env-api`, `nemo-gym`, `port-proxy`) and a status line
-  naming the commit it describes.
+- Before changing behavior, read the owning plan's `docs/plans/<name>/acceptance-criteria.md`
+  ([docs/plans/README.md](./docs/plans/README.md) lists the plans and their ID prefixes). If none
+  owns it, land the criteria first in their own PR with the four-column table (`ID`, `Criterion`,
+  `Status`, `Tests`, as in `ate-env-api`, `nemo-gym`, `port-proxy`) and a status line naming the
+  commit it describes.
+- A new plan directory needs a `plan.toml` (`title`, `owner`, `prefixes`). After a change to a
+  `plan.toml`, or a merge conflict in the index, run `hack/verify/plans.py --update`.
+  `make verify-plans` also fails a criteria ID that is there twice or whose prefix its plan does not
+  own.
 - Update criteria rows before code (one observable input/output behavior, stable plan-prefixed ID,
   and test names). Tests must name the ID in their name or doc comment.
 - List criteria under `## Criteria` (`AE-4 met`, `NG-12 partial`, `PP-2 added`, or `None: <reason>`
@@ -117,7 +122,7 @@ dirs by `hack/verify/layers.py`, per [docs/dev/code-layout.md](./docs/dev/code-l
 Run before opening a pull request:
 
 ```bash
-make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers verify-dafny-drift vet test
+make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers verify-plans verify-dafny-drift vet test
 make python-test nemo-gym-test harbor-test e2b-test
 make ci-dafny   # when touching docs/plans/telemetry/verify or modelled code
 python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests examples/gpu-rl-eval/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py hack/ci/test_lib.py
