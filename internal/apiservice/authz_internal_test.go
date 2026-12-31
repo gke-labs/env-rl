@@ -380,36 +380,80 @@ func newAuthzServer(t *testing.T, a *Authorizer) *authzServer {
 	t.Helper()
 	controlAddr, control := countingListener(t)
 	routerAddr, router := countingListener(t)
+	srv, conn, _ := serveAuthz(t, a, controlAddr, routerAddr)
+	return &authzServer{srv: srv, conn: conn, control: control, router: router}
+}
+
+// cleanupTB is a testing.T or a rapid.T.
+type cleanupTB interface {
+	Helper()
+	Fatal(args ...any)
+	Cleanup(func())
+}
+
+// serveAuthz serves a Server on the control plane and the router at the
+// given addresses, behind the test principal interceptor and a's
+// interceptors, and returns it, a client connection to it and the count of
+// calls that a's interceptors passed to the handler: each unary call, and
+// each stream whose handler received its first message. tb's cleanup stops
+// them.
+func serveAuthz(tb cleanupTB, a *Authorizer, controlAddr, routerAddr string) (*Server, *grpc.ClientConn, *atomic.Int64) {
+	tb.Helper()
 	client, err := ate.New(ate.Options{ControlAddr: controlAddr, RouterAddr: routerAddr, SkipVerify: true})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	t.Cleanup(func() { client.Close() })
+	tb.Cleanup(func() { client.Close() })
 	srv := New(client, routerAddr, "")
 	srv.WakeBudget = 200 * time.Millisecond
 	srv.WakeRunningBudget = 200 * time.Millisecond
-	t.Cleanup(srv.Close)
+	tb.Cleanup(srv.Close)
+	var handled atomic.Int64
 	gs := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 			return h(injectPrincipal(ctx), req)
-		}, a.UnaryInterceptor()),
+		}, a.UnaryInterceptor(), func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			handled.Add(1)
+			return h(ctx, req)
+		}),
 		grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
 			return h(srv, &principalStream{ServerStream: ss, ctx: injectPrincipal(ss.Context())})
-		}, a.StreamInterceptor()),
+		}, a.StreamInterceptor(), func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+			return h(srv, &handledStream{ServerStream: ss, handled: &handled})
+		}),
 	)
 	srv.Register(gs)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	go gs.Serve(lis)
-	t.Cleanup(gs.Stop)
+	tb.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
-	return &authzServer{srv: srv, conn: conn, control: control, router: router}
+	tb.Cleanup(func() { conn.Close() })
+	return srv, conn, &handled
+}
+
+// handledStream counts its stream once, when the handler receives the first
+// message. An EnvironmentService stream is authorized on that message.
+type handledStream struct {
+	grpc.ServerStream
+	handled *atomic.Int64
+	counted bool
+}
+
+func (s *handledStream) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if !s.counted {
+		s.counted = true
+		s.handled.Add(1)
+	}
+	return nil
 }
 
 func principalCtx(t *testing.T, principal string, kv ...string) context.Context {

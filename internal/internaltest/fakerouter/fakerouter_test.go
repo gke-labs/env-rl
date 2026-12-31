@@ -17,6 +17,7 @@ package fakerouter
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -53,6 +54,32 @@ func TestServeHTTPTargetActorHeader(t *testing.T) {
 				t.Errorf("status = %d, want %d (body %q)", rec.Code, tc.want, rec.Body.String())
 			}
 		})
+	}
+}
+
+// Requests logs each request with its ate-target-actor values, refused
+// ones included.
+func TestRequestsLogTargetActor(t *testing.T) {
+	r := New()
+	r.Register("a", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, values := range [][]string{{"ns/a"}, {"ns/a", "other/a"}, nil} {
+		req := httptest.NewRequest(http.MethodPost, "http://router.test/svc/Method", nil)
+		for _, v := range values {
+			req.Header.Add(ate.TargetActorHeader, v)
+		}
+		r.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	got := r.Requests()
+	want := [][]string{{"ns/a"}, {"ns/a", "other/a"}, nil}
+	if len(got) != len(want) {
+		t.Fatalf("Requests() = %v, want %d requests", got, len(want))
+	}
+	for i, g := range got {
+		if g.Method != http.MethodPost || g.Path != "/svc/Method" || !slices.Equal(g.TargetActor, want[i]) {
+			t.Errorf("Requests()[%d] = %+v, want POST /svc/Method with %v", i, g, want[i])
+		}
 	}
 }
 
