@@ -205,7 +205,8 @@ func checkExactAuthzKeys(data []byte) error {
 // parseAuthzMember checks one member. A member that ends in "*" matches
 // each principal that starts with the rest, which ends in ":" or "/" after
 // a non-empty mtls: or oidc: body. token:<name> names a named token and
-// matches exactly (CA-48).
+// matches exactly (CA-48). An mtls: or oidc: member names at least one
+// principal that mtlsPrincipal or the OIDC subject checks accept (CA-81).
 func parseAuthzMember(m string) (prefix string, isPrefix bool, err error) {
 	if m == PrincipalStaticToken || m == PrincipalAnonymous {
 		return "", false, nil
@@ -220,7 +221,7 @@ func parseAuthzMember(m string) (prefix string, isPrefix bool, err error) {
 	switch {
 	case strings.HasPrefix(m, mtlsPrincipalPrefix):
 		body = m[len(mtlsPrincipalPrefix):]
-		if !strings.HasPrefix(body, spiffeSchemePrefix) || len(body) == len(spiffeSchemePrefix) || body[len(spiffeSchemePrefix)] == '/' {
+		if !strings.HasPrefix(body, spiffeSchemePrefix) {
 			return "", false, fmt.Errorf("member %q must name a spiffe:// URI after mtls:", m)
 		}
 	case strings.HasPrefix(m, oidcPrincipalPrefix):
@@ -236,11 +237,25 @@ func parseAuthzMember(m string) (prefix string, isPrefix bool, err error) {
 		return "", false, fmt.Errorf("member %q has an empty body", m)
 	}
 	star := strings.IndexByte(body, '*')
+	if star >= 0 && (star != len(body)-1 || star == 0 || (body[star-1] != ':' && body[star-1] != '/')) {
+		return "", false, fmt.Errorf("member %q: * must be the last character and follow a : or / of the body", m)
+	}
+	// The member must name a principal that an authenticator returns
+	// (CA-81). For a prefix member, check the principal that replaces "*"
+	// by one byte.
+	named := body
+	if star >= 0 {
+		named = body[:star] + "x"
+	}
+	if strings.HasPrefix(m, mtlsPrincipalPrefix) {
+		if !validSPIFFEID(named) {
+			return "", false, fmt.Errorf("member %q must name a SPIFFE ID (CA-5), or end in / and * after its trust domain or a path segment", m)
+		}
+	} else if name, sub, _ := strings.Cut(named, ":"); !validOIDCProviderName(name) || !validOIDCSubject(sub) {
+		return "", false, fmt.Errorf("member %q must have the form oidc:<provider>:<sub> with a valid provider name and subject", m)
+	}
 	if star < 0 {
 		return "", false, nil
-	}
-	if star != len(body)-1 || star == 0 || (body[star-1] != ':' && body[star-1] != '/') {
-		return "", false, fmt.Errorf("member %q: * must be the last character and follow a : or / of the body", m)
 	}
 	return m[:len(m)-1], true, nil
 }

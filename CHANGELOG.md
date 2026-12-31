@@ -2104,6 +2104,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-api`: `-authz-policy-file` refuses a member that names no principal an authenticator
+  returns (`CA-81`, Ref #415). `mtls:spiffe://*` matched every mTLS principal of every trust domain,
+  and `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper-case trust domain),
+  `mtls:spiffe://td:*` and `oidc:a b:x` (bad provider name) matched none. Such a policy now ends the
+  process before it serves, and the reload of such a file keeps the last valid policy.
 - `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
   non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
   #415).
