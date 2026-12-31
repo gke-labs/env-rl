@@ -1,7 +1,8 @@
 # Plan: guest filesystem confinement and special files
 
 Status: describes `main` at `2813c7a3`. The criteria are rows `GC-1` to `GC-6` of
-[acceptance-criteria.md](./acceptance-criteria.md), all open. Issue: #415.
+[acceptance-criteria.md](./acceptance-criteria.md). #431 meets `GC-1` to `GC-3`, and `GC-4` to
+`GC-6` are open. Issue: #415.
 
 ## Goal
 
@@ -90,6 +91,12 @@ still under the root, where `GC-4` looks. A swap at a chosen message index goes 
 `scriptedWriteStream.onRecv` (`sha256_test.go:365`) and places the swap between any two steps of a
 staged write. The rows leave out final content because concurrent plain writes may interleave.
 `SH-16`, if added, owns staged-write content.
+
+The scripted swap covers every point between two messages. A swap between two path walks inside one
+message (after `MkdirAll` and before the open or temp file creation) comes only from the loop, and
+lands there rarely: a mutant that creates the staged temp file by path survives 100 cases and is
+caught in some runs of 1000. Covering those points deterministically needs a hook in `service.go`
+between the steps. The `GC-4` fix changes those steps and can add it.
 
 The `GC-4` fix removes the temp file and the probe file through a handle on the directory that
 created them, so a later swap of the path does not redirect or block the remove. The fix PR also
