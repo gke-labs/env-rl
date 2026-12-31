@@ -21,11 +21,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/guest/filesystem"
-	"github.com/agent-substrate/env/guest/network"
-	"github.com/agent-substrate/env/guest/process"
-	"github.com/agent-substrate/env/internal/unknownfields"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/guest/filesystem"
+	"github.com/gke-labs/env-rl/guest/network"
+	"github.com/gke-labs/env-rl/guest/process"
+	"github.com/gke-labs/env-rl/internal/unknownfields"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 )
@@ -55,6 +55,16 @@ type Config struct {
 	// OnProcessExit, if set, is called once per process after it exits with
 	// its run time and exit class (process.ExitClassZero and siblings).
 	OnProcessExit func(d time.Duration, exitClass string)
+	// OnProcessOutputDetached, if set, is called once for each output
+	// stream of a process whose copy the guest stopped before the end of
+	// file, with the reason (process.OutputDetachGrace and siblings).
+	OnProcessOutputDetached func(reason string)
+	// ProcessOutputExitGrace is how long the guest waits, after a process
+	// started without a PTY exited, for a descendant that still holds its
+	// stdout or stderr, before it reports the exit
+	// (process.TrackerConfig.OutputExitGrace). Zero means 250 ms, and
+	// NewServer refuses a negative value.
+	ProcessOutputExitGrace time.Duration
 }
 
 // DefaultConfig returns the default configuration with all services enabled.
@@ -106,6 +116,8 @@ func NewServer(cfg Config) (*grpc.Server, func(), error) {
 			trackerCfg.Workspace = cfg.Workspace
 		}
 		trackerCfg.OnExit = cfg.OnProcessExit
+		trackerCfg.OnOutputDetached = cfg.OnProcessOutputDetached
+		trackerCfg.OutputExitGrace = cfg.ProcessOutputExitGrace
 		tracker, err := process.NewTracker(trackerCfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initializing process tracker: %w", err)

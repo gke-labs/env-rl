@@ -192,6 +192,12 @@ if [[ "${RUNNER}" == "docker" ]]; then
         -e "RS32_ROUTE_TIMEOUT=${RS32_ROUTE_TIMEOUT}"
       )
     fi
+    # ci-e2e enables template GC and runs TG-39 only with TG39_TEMPLATE_GC=1 (hack/ci/e2e.py).
+    if [[ -n "${TG39_TEMPLATE_GC:-}" ]]; then
+      DOCKER_RUN_ARGS+=(
+        -e "TG39_TEMPLATE_GC=${TG39_TEMPLATE_GC}"
+      )
+    fi
   fi
   if [[ "${DOCKER_SOCKET}" -eq 1 || "${HOST_NETWORK}" -eq 1 ]]; then
     DOCKER_RUN_ARGS+=(

@@ -176,7 +176,9 @@ What stays open:
 - Without a policy file, `token:static` or `anonymous` reads the server info and the worker pools of
   the whole cluster, as on `main`.
 - A stream that is open when its binding is removed stays open until it ends (`CA-38`, `CA-39`). To
-  end such streams at once, the operator restarts `ate-env-api`.
+  end such streams, the operator restarts `ate-env-api`. A pod that shuts down waits up to 20 s for
+  its open gRPC and HTTP streams and then closes them (`AE-41`). A port-proxy WebSocket ends when
+  the process exits, at most about 25 s after `SIGTERM`.
 - An OIDC token stays valid until its `exp`, because the server verifies it offline. Removing the
   principal's bindings denies its next request. Against a stolen token, the operator also keeps
   token lifetimes short, for example a projected ServiceAccount token's `expirationSeconds`.
@@ -212,7 +214,9 @@ Proposed, to be decided in the review:
 - **CA-L:** Every gRPC method has an entry in the check table, and a missing entry denies. Each
   entry reuses the handler's atespace resolver.
 - **CA-M:** The policy reloads on change. An invalid file keeps the last valid policy.
-- **CA-N:** A port capability is authorized as `token:static` on every use.
+- **CA-N:** A `v1` port capability is authorized as `token:static` on every use. A `v2` capability
+  is authorized as the principal it carries (`CA-63`,
+  [port-capabilities.md](./port-capabilities.md)).
 
 ## Testing
 
@@ -223,9 +227,9 @@ Proposed, to be decided in the review:
   fake router, and assert `403` before any dial or wake.
 - `CA-21` deploys a policy in the Kind E2E job that binds a test pod's OIDC principal to one
   atespace, and checks that a create in another atespace gets `PermissionDenied`. The job's last
-  phase redeploys `ate-env-api` over TLS with the OIDC provider and the policy, and without the
-  NetworkPolicy of `MH-13`, which `--api-oidc-config-file` refuses. The checks of `MH-13` run before
-  it.
+  phase redeploys `ate-env-api` over TLS with the OIDC provider, the policy, and `--network-policy`
+  with `--network-policy-kube-api` for the cluster API server endpoints. The checks of `MH-13` run
+  before it.
 
 ## Pull requests
 

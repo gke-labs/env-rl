@@ -34,7 +34,7 @@ import (
 	"testing"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -624,6 +624,113 @@ func TestStreamProcessOutputReadsAfterExit(t *testing.T) {
 			}
 			if _, ok := stream.got[len(stream.got)-1].GetOutput().(*ateenvv1alpha.ProcessOutput_Exit); !ok {
 				t.Errorf("the stream did not end with an exit message")
+			}
+		})
+	}
+}
+
+// TestRS48StreamProcessOutputPrunedDuringStream prunes an exited process
+// during the first Send of a stream that has more than 2 MiB left to read,
+// on stdout or on stderr. Both a follow stream and a follow=false stream fail
+// with NotFound, as a new stream after the prune does, and send no exit
+// message (RS-48, #244).
+func TestRS48StreamProcessOutputPrunedDuringStream(t *testing.T) {
+	for _, tc := range []struct {
+		follow bool
+		spool  string // the spool that the process writes: "stdout" or "stderr"
+	}{{true, "stdout"}, {false, "stdout"}, {true, "stderr"}, {false, "stderr"}} {
+		follow := tc.follow
+		t.Run(fmt.Sprintf("follow=%v/%s", follow, tc.spool), func(t *testing.T) {
+			cfg := DefaultConfig(t.TempDir())
+			cfg.RetentionPeriod = time.Nanosecond
+			tracker, err := NewTracker(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tracker.Close)
+			size := 2*maxSpoolRead + 1000
+			state, err := tracker.Start(StartOptions{Command: []string{
+				"sh", "-c", fmt.Sprintf("head -c %d /dev/zero >&%d", size, map[string]int{"stdout": 1, "stderr": 2}[tc.spool]),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-state.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("the process did not exit in 10 s")
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stream := &hookStream{ctx: ctx}
+			stream.onSend = func() {
+				if len(stream.got) == 1 {
+					tracker.pruneExpired()
+				}
+			}
+			err = NewService(tracker).StreamProcessOutput(&ateenvv1alpha.StreamProcessOutputRequest{ProcessId: state.ProcessID, Follow: follow}, stream)
+			if status.Code(err) != codes.NotFound {
+				t.Errorf("got %v, want NotFound", err)
+			}
+			var got int
+			for _, msg := range stream.got {
+				switch out := msg.GetOutput().(type) {
+				case *ateenvv1alpha.ProcessOutput_Stdout:
+					got += len(out.Stdout)
+				case *ateenvv1alpha.ProcessOutput_Stderr:
+					got += len(out.Stderr)
+				case *ateenvv1alpha.ProcessOutput_Exit:
+					t.Errorf("exit message after %d of %d %s bytes", got, size, tc.spool)
+				}
+			}
+			if _, err := NewService(tracker).GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{ProcessId: state.ProcessID}); status.Code(err) != codes.NotFound {
+				t.Errorf("GetProcess after the prune: got %v, want NotFound", err)
+			}
+		})
+	}
+}
+
+// TestRS48StreamProcessOutputPrunedAfterAllRead prunes an exited process
+// during the Send of its last output. The stream has read the whole spool, so
+// both a follow stream and a follow=false stream still end with the exit
+// message (RS-48).
+func TestRS48StreamProcessOutputPrunedAfterAllRead(t *testing.T) {
+	for _, follow := range []bool{true, false} {
+		t.Run(fmt.Sprintf("follow=%v", follow), func(t *testing.T) {
+			cfg := DefaultConfig(t.TempDir())
+			cfg.RetentionPeriod = time.Nanosecond
+			tracker, err := NewTracker(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tracker.Close)
+			state, err := tracker.Start(StartOptions{Command: []string{"printf", "hello"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-state.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("the process did not exit in 10 s")
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stream := &hookStream{ctx: ctx}
+			stream.onSend = func() {
+				if len(stream.got) == 1 {
+					tracker.pruneExpired()
+				}
+			}
+			if err := NewService(tracker).StreamProcessOutput(&ateenvv1alpha.StreamProcessOutputRequest{ProcessId: state.ProcessID, Follow: follow}, stream); err != nil {
+				t.Fatal(err)
+			}
+			if len(stream.got) != 2 || string(stream.got[0].GetStdout()) != "hello" || stream.got[1].GetExit() == nil {
+				t.Errorf("got %v, want stdout %q and then the exit message", stream.got, "hello")
+			}
+			if _, err := tracker.Get(state.ProcessID); !errors.Is(err, ErrNotFound) {
+				t.Errorf("Get after the prune: got %v, want ErrNotFound", err)
 			}
 		})
 	}
@@ -1762,11 +1869,13 @@ time.sleep(30)
 
 // TestSignalAndWriteInputWhileDescendantHoldsOutput covers a process that is
 // gone while reap has not recorded its exit: its child moved to its own
-// session and still holds the output pipes, so cmd.Wait in reap does not
-// return. Neither call may report ErrExited. Signal returns the caller's
-// context error at once, or nil after reapWaitTimeout, since nothing is left
-// to signal. WriteInput returns ErrStdinClosed. Both match GetProcess, which
-// still reports the process as running (WF-14, #25).
+// session and still holds the output pipes, and reap waits for that output
+// for outputGrace, which the test raises above reapWaitTimeout. Neither
+// call may report ErrExited. Signal returns the caller's context error at
+// once, or nil after reapWaitTimeout, since nothing is left to signal.
+// WriteInput returns ErrStdinClosed. Both match GetProcess, which still
+// reports the process as running (WF-14, #25). With the grace as shipped,
+// reap records the exit within it (WF-22, #43).
 func TestSignalAndWriteInputWhileDescendantHoldsOutput(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -1777,6 +1886,7 @@ func TestSignalAndWriteInputWhileDescendantHoldsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(tracker.Close)
+	tracker.outputGrace = time.Minute
 
 	proc, err := tracker.Start(StartOptions{Stdin: true, Command: []string{python, "-c", `
 import os, time
@@ -1811,7 +1921,7 @@ print(child, flush=True)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Wait until cmd.Wait has reaped the process itself.
+	// Wait until reap has reaped the process itself.
 	for !errors.Is(proc.proc.Signal(syscall.Signal(0)), os.ErrProcessDone) {
 		if time.Now().After(deadline) {
 			t.Fatal("the process did not exit")
@@ -1857,7 +1967,8 @@ print(child, flush=True)
 // redirected outlives the command: the command's exit is reported at once,
 // and the timeout of the command, which kills the process group, does not
 // fire after the command ended. NeMo Gym's preserve_background_services
-// relies on this (docs/plans/nemo-gym, NG-19).
+// relies on this (docs/plans/nemo-gym, NG-19). WF-24 is the same for a
+// service that keeps the output of the command.
 func TestBackgroundServiceOutlivesItsCommand(t *testing.T) {
 	client := setupTestServer(t)
 	started := time.Now()

@@ -47,13 +47,28 @@ class RuntimeGuestHook(ABC):
 
     @abstractmethod
     def exec(self, command: str | list[str], cwd: str = "",
-             env: dict[str, str] | None = None, timeout_s: float = 120.0) -> ExecResult:
+             env: dict[str, str] | None = None, timeout_s: float = 120.0,
+             *, wait_for_output_eof: bool = False) -> ExecResult:
         """Execute command inside the guest container/actor.
 
         Returns an ExecResult only if the guest ran the command and it either
         exited or was killed at ``timeout_s`` (``timed_out=True``). Raises an
         ``InfrastructureError`` subclass for every other outcome; transport or
         HTTP/gRPC statuses are never encoded as exit codes.
+
+        When ``wait_for_output_eof=True``, asks the guest to wait until stdout
+        and stderr reach EOF before reporting exit (bounded by ``timeout_s`` and
+        floored at the guest's output exit grace). Note that
+        ``SandboxHandle.exec`` replaces ``timeout_s=None`` with
+        ``default_timeout_s`` and ``SubstrateEnvClientRuntime.exec_async`` stops
+        every call at ``timeout_s + 5.0`` s (``RS-26``); callers that need the
+        guest default timeout or an unbounded wait should use
+        ``Env.start_process`` or ``Env.shell``. On EOF wait
+        timeout expiry, ``timed_out`` stays ``False`` and surviving children are
+        not killed. Older servers or guest snapshots reject this flag with
+        ``SandboxProtocolError`` (non-retryable ``INVALID_ARGUMENT``). Older
+        custom ``RuntimeGuestHook`` subclasses that omit this parameter stay
+        compatible when ``False`` and raise ``TypeError`` when ``True``.
         """
 
     @abstractmethod
@@ -70,9 +85,23 @@ class RuntimeGuestHook(ABC):
         """Read binary file content from the guest filesystem."""
 
     async def exec_async(self, command: str | list[str], cwd: str = "",
-                         env: dict[str, str] | None = None, timeout_s: float = 120.0) -> ExecResult:
-        """Asynchronously execute command inside the guest container/actor."""
+                         env: dict[str, str] | None = None, timeout_s: float = 120.0,
+                         *, wait_for_output_eof: bool = False) -> ExecResult:
+        """Asynchronously execute command inside the guest container/actor.
+
+        See ``exec`` for ``wait_for_output_eof`` semantics and subclass
+        compatibility.
+        """
         import asyncio
+        if wait_for_output_eof:
+            return await asyncio.to_thread(
+                self.exec,
+                command,
+                cwd=cwd,
+                env=env,
+                timeout_s=timeout_s,
+                wait_for_output_eof=True,
+            )
         return await asyncio.to_thread(self.exec, command, cwd=cwd, env=env, timeout_s=timeout_s)
 
     async def write_file_async(self, path: str, content: bytes | str) -> None:
@@ -126,6 +155,18 @@ class RuntimeGuestHook(ABC):
         """Asynchronously resolve hostnames from inside the environment."""
         import asyncio
         return await asyncio.to_thread(self.check_egress, hostnames, timeout=timeout)
+
+    def is_alive(self, timeout: float | timedelta | None = None) -> bool:
+        """Return whether the sandbox is still usable without running a command (FL-89).
+
+        Defaults to True so a runtime without a liveness check does not read as dead.
+        """
+        return True
+
+    async def is_alive_async(self, timeout: float | timedelta | None = None) -> bool:
+        """Asynchronously return whether the sandbox is still usable (FL-89)."""
+        import asyncio
+        return await asyncio.to_thread(self.is_alive, timeout=timeout)
 
     def close(self) -> None:
         """Release client-side resources (connections, channels). Idempotent."""

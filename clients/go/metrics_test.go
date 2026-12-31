@@ -26,8 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/clients/go"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"

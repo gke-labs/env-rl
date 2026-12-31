@@ -86,6 +86,7 @@ async def test_fl1_preflight_returns_a_report(fake_stack):
         f"image:{IMG_A}": "ok",
         f"image:{IMG_B}": "failed",
         "placement": "ok",
+        "disk:pool-d0": "skipped",
     }
     assert "golden=READY" in report.check(f"image:{IMG_A}").detail
     assert "bake timed out" in report.check(f"image:{IMG_B}").detail
@@ -189,6 +190,7 @@ async def test_fl1_pending_golden_is_ok_and_unrouted_images_are_skipped(fake_sta
         "image:python:3.12": "skipped",
         f"image:{IMG_B}": "skipped",
         "placement": "ok",
+        "disk:pool-d0": "skipped",
     }
     assert "golden=PENDING" in report.check(f"image:{IMG_A}").detail
 
@@ -208,6 +210,7 @@ async def test_fl1_missing_base_template_fails_the_image_checks(fake_stack):
         f"image:{IMG_A}": "ok",
         f"image:{IMG_B}": "failed",
         "placement": "failed",
+        "disk": "skipped",
     }
     assert "exists=True" in report.check(f"image:{IMG_A}").detail
     assert f"the base template '{BASE}' does not exist" in report.check(f"image:{IMG_B}").detail
@@ -236,7 +239,8 @@ async def test_fl1_image_status_calls_are_bounded(fake_stack, monkeypatch):
     monkeypatch.setattr(Client, "image_status", counted)
     tasks = [Task(id=str(i), image=image) for i, image in enumerate(images)]
     report = await asyncio.to_thread(_sync_report, client, tasks=tasks)
-    assert [c.name for c in report.checks[1:-1]] == [f"image:{i}" for i in images]
+    assert [c.name for c in report.checks[1:-2]] == [f"image:{i}" for i in images]
+    assert [c.name for c in report.checks[-2:]] == ["placement", "disk:pool-d0"]
     # The bound is the module's constant: this checks that one applies, not
     # its value.
     assert 1 < peak <= _PREFLIGHT_STATUS_CONCURRENCY
@@ -304,7 +308,12 @@ def test_fl2_failed_connectivity_is_reported_and_still_fails_setup():
     fleet.backend.fail_preflight = True
     fleet.load_tasks([Task(id="a", image=IMG_A)])
     report = fleet.preflight_report()
-    assert _statuses(report) == {"connectivity": "failed", f"image:{IMG_A}": "skipped", "placement": "skipped"}
+    assert _statuses(report) == {
+        "connectivity": "failed",
+        f"image:{IMG_A}": "skipped",
+        "placement": "skipped",
+        "disk": "skipped",
+    }
     with pytest.raises(PreflightError, match="connectivity"):
         fleet.preflight_report(strict=True)
     with pytest.raises(RuntimeError, match="cluster unreachable"):
@@ -343,6 +352,7 @@ async def test_fl3_preflight_unimplemented_is_skipped(fake_stack, monkeypatch):
         f"image:{IMG_A}": "skipped",
         f"image:{IMG_B}": "skipped",
         "placement": "skipped",
+        "disk": "skipped",
     }
     assert report.ok
 
@@ -369,7 +379,12 @@ async def test_fl4_async_failed_connectivity_matches_sync():
     fleet.backend.fail_preflight = True
     fleet.load_tasks([Task(id="a", image=IMG_A)])
     report = await fleet.preflight_report()
-    assert _statuses(report) == {"connectivity": "failed", f"image:{IMG_A}": "skipped", "placement": "skipped"}
+    assert _statuses(report) == {
+        "connectivity": "failed",
+        f"image:{IMG_A}": "skipped",
+        "placement": "skipped",
+        "disk": "skipped",
+    }
     with pytest.raises(PreflightError, match="connectivity"):
         await fleet.preflight_report(strict=True)
 
@@ -389,7 +404,12 @@ async def test_fl4_async_dead_endpoint_matches_sync():
             fleet.close()
 
     sync = await asyncio.to_thread(sync_report)
-    assert _statuses(sync) == {"connectivity": "failed", f"image:{IMG_A}": "skipped", "placement": "skipped"}
+    assert _statuses(sync) == {
+        "connectivity": "failed",
+        f"image:{IMG_A}": "skipped",
+        "placement": "skipped",
+        "disk": "skipped",
+    }
     fleet = AsyncSandboxFleet(cfg)
     try:
         fleet.load_tasks(tasks)

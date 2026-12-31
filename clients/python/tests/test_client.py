@@ -14,7 +14,10 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import math
+from dataclasses import FrozenInstanceError
+from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 
 import grpc.aio
 import pytest
@@ -32,7 +35,10 @@ from ate_env_rl import (
     HttpsRule,
     InvalidArgumentError,
     NotFoundError,
+    PortCapability,
     Ports,
+    PullCheckResult,
+    PullCheckStatus,
     RpcError,
     ServerInfo,
     SuspendMode,
@@ -40,7 +46,9 @@ from ate_env_rl import (
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
 from ate_env_rl.client import (
     _MAX_GRPC_RECV_BYTES,
+    _MAX_TIMEOUT_S,
     _auth_interceptors,
+    _grpc_timeout,
     _normalize_target,
 )
 
@@ -63,6 +71,11 @@ def test_enum_values_match_proto():
         assert env_pb2.EnvironmentStatus.Value(f"ENVIRONMENT_STATUS_{member.name}") == member
     for member in SuspendMode:
         assert env_pb2.SuspendMode.Value(f"SUSPEND_MODE_{member.name}") == member
+    for member in PullCheckStatus:
+        assert env_pb2.PullCheckStatus.Value(f"PULL_CHECK_STATUS_{member.name}") == member
+    assert {
+        name.removeprefix("PULL_CHECK_STATUS_") for name in env_pb2.PullCheckStatus.keys()
+    } == {member.name for member in PullCheckStatus}
 
 
 async def test_create_uses_server_defaults(fake_stack):
@@ -255,6 +268,76 @@ async def test_server_info_unimplemented_on_an_older_server():
     finally:
         await client.close()
         await server.stop(None)
+
+
+async def test_ca73_mint_port_capability(fake_stack):
+    """CA-73: Client.mint_port_capability and Env.mint_port_capability send the
+    id, the atespace (default ate-env), the port and the ttl as given (unset
+    when not given), return the capability and its expiry, and map the
+    server's INVALID_ARGUMENT for a fractional or sub-60 s ttl."""
+    client, fakes = fake_stack
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    got = await client.mint_port_capability("env1", 8000)
+    assert isinstance(got, PortCapability)
+    assert got.capability.startswith("v2.")
+    assert before + timedelta(hours=1) <= got.expire_time <= datetime.now(timezone.utc) + timedelta(hours=1)
+    await client.mint_port_capability("env1", 8001, atespace="team-a", ttl=120)
+    await client.mint_port_capability("env1", 8002, ttl=timedelta(minutes=2))
+    await client.env("env2", atespace="team-b").mint_port_capability(8003, ttl=600)
+    await client.env("env3").mint_port_capability(8004)
+    for ttl in (90.5, 59, timedelta(seconds=60, microseconds=1)):
+        with pytest.raises(InvalidArgumentError):
+            await client.mint_port_capability("env1", 8000, ttl=ttl)
+
+    assert [(r.id, r.atespace, r.port) for r in fakes.environments.mint_requests] == [
+        ("env1", "ate-env", 8000),
+        ("env1", "team-a", 8001),
+        ("env1", "ate-env", 8002),
+        ("env2", "team-b", 8003),
+        ("env3", "ate-env", 8004),
+        ("env1", "ate-env", 8000),
+        ("env1", "ate-env", 8000),
+        ("env1", "ate-env", 8000),
+    ]
+    ttls = [
+        (r.time_to_live.seconds, r.time_to_live.nanos) if r.HasField("time_to_live") else None
+        for r in fakes.environments.mint_requests
+    ]
+    assert ttls == [
+        None,
+        (120, 0),
+        (120, 0),
+        (600, 0),
+        None,
+        (90, 500_000_000),
+        (59, 0),
+        (60, 1_000),
+    ]
+
+async def test_ca73_mint_port_capability_span(fake_stack, spans):
+    """CA-73/CA-77: the mint_port_capability span names the environment and
+    atespace and carries no capability or MAC on success or error."""
+    from ate_env_rl import TracerConfig
+    from ate_env_rl.telemetry import tracing
+
+    client, _ = fake_stack
+    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    await client.mint_port_capability("env1", 8000)
+    await client.env("env2", atespace="team-b").mint_port_capability(8003, ttl=600)
+    with pytest.raises(InvalidArgumentError):
+        await client.mint_port_capability("env1", 8000, ttl=59)
+
+    minted = [s for s in spans.get_finished_spans() if s.name == "ate_env_client.mint_port_capability"]
+    assert len(minted) == 3
+    assert dict(minted[0].attributes)["ate.actor.name"] == "env1"
+    assert dict(minted[0].attributes)["ate.atespace"] == "ate-env"
+    assert dict(minted[1].attributes)["ate.actor.name"] == "env2"
+    assert dict(minted[1].attributes)["ate.atespace"] == "team-b"
+    for span in minted:
+        values = [str(v) for v in span.attributes.values()]
+        values += [str(v) for e in span.events for v in e.attributes.values()]
+        values.append(span.status.description or "")
+        assert not any(v.startswith("v2.") or f"{port:064x}" in v for v in values for port in (8000, 8003))
 
 
 async def test_env_factory_makes_no_rpc(fake_stack):
@@ -587,8 +670,9 @@ async def test_eg16_egress_policy(fake_stack):
     with pytest.raises(NotFoundError):
         await client.set_egress_policy("absent", EgressPolicy())
     await client.create("plain")
+    assert await client.get_egress_policy("plain") == EgressPolicy()
     with pytest.raises(NotFoundError):
-        await client.get_egress_policy("plain")
+        await client.get_egress_policy("absent")
 
 
 async def test_eg46_check_egress(fake_stack):
@@ -689,8 +773,9 @@ async def test_eg46_timeout_is_the_grpc_deadline(fake_stack):
 
 async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
     """EG-46, timeout= values: a timedelta is sent as its seconds. A value of
-    another type is TypeError, and a negative or NaN one ValueError, both
-    naming timeout and raised before any RPC."""
+    another type is TypeError. A negative, NaN or infinite one, a number too
+    large for a float, or one above 100 years is ValueError. Both errors name
+    timeout and are raised before any RPC."""
     client, fakes = fake_stack
     server = fakes.environments
     env = await client.create("dev1")
@@ -705,6 +790,13 @@ async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
         (True, TypeError),
         (-1, ValueError),
         (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+        (10**400, ValueError),
+        (_MAX_TIMEOUT_S + 1, ValueError),
+        (1e12, ValueError),
+        (1e308, ValueError),
+        (timedelta.max, ValueError),
         (timedelta(seconds=-1), ValueError),
     ]
     for bad, error in bad_values:
@@ -714,6 +806,157 @@ async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
             await client.check_egress("dev1", ["pypi.org"], timeout=bad)
     assert len(server.egress_deadlines) == 2
     assert server.egress_waits == [False]
+
+
+def test_eg46_grpc_timeout_accepted_values():
+    """EG-46: None sets no deadline. A number of seconds or a timedelta from
+    zero to 100 years (3,153,600,000 s), both ends included, comes back as
+    float seconds."""
+    assert _MAX_TIMEOUT_S == 3_153_600_000
+    assert _grpc_timeout(None) is None
+    accepted = [
+        (0, 0.0),
+        (1.5, 1.5),
+        (30, 30.0),
+        (Fraction(1, 4), 0.25),
+        (timedelta(0), 0.0),
+        (timedelta(seconds=2), 2.0),
+        (timedelta(milliseconds=1500), 1.5),
+        (3_153_600_000, 3_153_600_000.0),
+        (3_153_600_000.0, 3_153_600_000.0),
+        (math.nextafter(3_153_600_000.0, 0.0), 3_153_599_999.9999995),
+        (timedelta(days=36500), 3_153_600_000.0),
+    ]
+    for value, seconds in accepted:
+        got = _grpc_timeout(value)
+        assert isinstance(got, float) and got == seconds, value
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        10**400,
+        -(10**400),
+        Fraction(10**400),
+        10**5000,
+        -(10**5000),
+        -1,
+        -0.5,
+        Fraction(-1, 10**400),
+        Fraction(-1, 10**5000),
+        timedelta(seconds=-1),
+    ],
+    ids=[
+        "inf",
+        "-inf",
+        "nan",
+        "10**400",
+        "-10**400",
+        "Fraction(10**400)",
+        "10**5000",
+        "-10**5000",
+        "-1",
+        "-0.5",
+        "Fraction(-1, 10**400)",
+        "Fraction(-1, 10**5000)",
+        "-1s",
+    ],
+)
+def test_eg46_grpc_timeout_rejected_values(bad):
+    """EG-46: a negative, NaN or infinite timeout, or a number too large for a
+    float, is ValueError with the message of the other timeout errors. A
+    negative number that a float rounds to -0.0 is refused too. The message
+    is short: it does not print a number of hundreds of digits (10**400), or
+    one above the 4300-digit limit of int to str (10**5000)."""
+    message = "^ate_env_rl: timeout must be a finite number of seconds, zero or more, not .{1,60}$"
+    with pytest.raises(ValueError, match=message):
+        _grpc_timeout(bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        3_153_600_001,
+        math.nextafter(3_153_600_000.0, math.inf),
+        1e12,
+        1e308,
+        10**300,
+        Fraction(10**5000 + 1, 10**4990),
+        timedelta(days=36500, microseconds=1),
+        timedelta.max,
+    ],
+    ids=[
+        "100y+1s",
+        "next float above 100y",
+        "1e12",
+        "1e308",
+        "10**300",
+        "Fraction of 5000 digits",
+        "100y+1us",
+        "timedelta.max",
+    ],
+)
+def test_eg46_grpc_timeout_rejects_above_100_years(bad):
+    """EG-46: a finite timeout above 100 years (3,153,600,000 s), as a number
+    or a timedelta, is ValueError. The message names the bound and prints the
+    value as float seconds, so it stays short for a number of many digits."""
+    with pytest.raises(ValueError) as excinfo:
+        _grpc_timeout(bad)
+    message = str(excinfo.value)
+    assert message.startswith(
+        "ate_env_rl: timeout must be at most 3153600000 seconds (100 years), not "
+    )
+    assert len(message) < 120
+
+
+async def test_eg46_timeout_of_100_years_reaches_the_server(fake_stack):
+    """EG-46: a call with the largest accepted timeout, 100 years, reaches the
+    server with a deadline that has not expired. grpc fails a call with
+    DEADLINE_EXCEEDED, and does not send it, when the deadline is after 11
+    April 2262, so this test also holds the bound below that limit."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("dev1")
+
+    await client.check_egress("dev1", ["pypi.org"], timeout=_MAX_TIMEOUT_S)
+    await env.set_egress_policy(EgressPolicy(), wait=True, timeout=timedelta(days=36500))
+    await env.probe(timeout=3_153_600_000.0)
+    assert len(server.egress_deadlines) == 2 and server.probe_calls == 1
+    for remaining in (*server.egress_deadlines, *server.probe_deadlines):
+        assert remaining > 3600
+
+
+async def test_eg46_timeout_above_100_years_sends_no_rpc(fake_stack):
+    """EG-46: every Client call that takes timeout refuses one above 100 years
+    with ValueError and sends nothing."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("dev1")
+    info_calls = server.server_info_calls
+
+    for bad in (_MAX_TIMEOUT_S + 1, 1e12, 1e308, timedelta.max):
+        calls = [
+            lambda: client.list_environments(timeout=bad),
+            lambda: client.delete("dev1", timeout=bad),
+            lambda: client.set_egress_policy("dev1", EgressPolicy(), wait=True, timeout=bad),
+            lambda: client.check_egress("dev1", ["pypi.org"], timeout=bad),
+            lambda: client.probe("dev1", timeout=bad),
+            lambda: client.server_info(timeout=bad),
+            lambda: env.set_egress_policy(EgressPolicy(), timeout=bad),
+            lambda: env.check_egress(["pypi.org"], timeout=bad),
+            lambda: env.probe(timeout=bad),
+            lambda: env.is_alive(timeout=bad),
+        ]
+        for call in calls:
+            with pytest.raises(ValueError, match="timeout must be at most 3153600000 seconds"):
+                await call()
+    assert server.egress_deadlines == [] and server.egress_waits == []
+    assert server.probe_calls == 0 and server.server_info_calls == info_calls
+    assert server.list_timeouts == [] and server.deleted_call_ids == []
+    assert ("ate-env", "dev1") in server.environments
 
 
 async def test_eg16_empty_egress_policy_is_sent(fake_stack):
@@ -861,3 +1104,165 @@ async def test_round_robin_spreads_calls_across_servers():
     finally:
         for srv in servers:
             await srv.stop(None)
+
+
+async def test_ae37_check_image_pull_result(fake_stack):
+    client, fakes = fake_stack
+    img = "us-central1-docker.pkg.dev/proj/repo/img@sha256:" + "0123456789abcdef" * 4
+
+    # Default OK response plus request field forwarding (float probe_timeout).
+    res = await client.check_image_pull(
+        img,
+        template_name="custom",
+        template_atespace="t-space",
+        atespace="run-space",
+        worker_selector={"ate-env/domain": "d0"},
+        probe_timeout=45.5,
+    )
+    assert isinstance(res, PullCheckResult)
+    assert res.status is PullCheckStatus.OK
+    assert res.node == "node-1"
+    assert res.detail == ""
+    assert res.duration == pytest.approx(0.05)
+    assert res.undeleted_actor == ""
+    assert res.undeleted_template == ""
+    assert hash(res) == hash(
+        PullCheckResult(
+            status=PullCheckStatus.OK,
+            node="node-1",
+            duration=res.duration,
+        )
+    )
+    with pytest.raises(FrozenInstanceError):
+        res.node = "mutated"  # type: ignore[misc]
+
+    req = fakes.environments.pull_requests[-1]
+    assert req.rootfs_image == img
+    assert req.template.name == "custom"
+    assert req.template.atespace == "t-space"
+    assert req.atespace == "run-space"
+    assert dict(req.worker_selector) == {"ate-env/domain": "d0"}
+    assert req.probe_timeout.ToTimedelta() == timedelta(seconds=45.5)
+
+    # Failure statuses (DENIED, NOT_FOUND, ERROR), timedelta probe_timeout, and leftover fields.
+    for pb_status, want_status in (
+        (env_pb2.PULL_CHECK_STATUS_DENIED, PullCheckStatus.DENIED),
+        (env_pb2.PULL_CHECK_STATUS_NOT_FOUND, PullCheckStatus.NOT_FOUND),
+        (env_pb2.PULL_CHECK_STATUS_ERROR, PullCheckStatus.ERROR),
+    ):
+        pb_resp = env_pb2.CheckImagePullResponse(
+            status=pb_status,
+            detail=f"detail for {want_status.name}",
+            node="node-x",
+            undeleted_actor="pull-probe-0123456789abcdef",
+            undeleted_template="pull-probe-0123456789abcdef",
+        )
+        pb_resp.duration.FromTimedelta(timedelta(milliseconds=1250))
+        fakes.environments.pull_responses[img] = pb_resp
+        got = await client.check_image_pull(img, probe_timeout=timedelta(seconds=30))
+        assert got.status is want_status
+        assert got.detail == f"detail for {want_status.name}"
+        assert got.node == "node-x"
+        assert got.duration == pytest.approx(1.25)
+        assert got.undeleted_actor == "pull-probe-0123456789abcdef"
+        assert got.undeleted_template == "pull-probe-0123456789abcdef"
+        assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == timedelta(seconds=30)
+
+    # Non-positive probe_timeout values are sent on the wire so the server rejects them (matching Go).
+    for non_positive, want_delta in (
+        (0, timedelta(0)),
+        (-1, timedelta(seconds=-1)),
+        (timedelta(0), timedelta(0)),
+        (timedelta(seconds=-1), timedelta(seconds=-1)),
+    ):
+        await client.check_image_pull(img, probe_timeout=non_positive)
+        assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == want_delta
+
+    # Invalid probe_timeout values are rejected locally before any RPC.
+    before = len(fakes.environments.pull_requests)
+    for bad, exc_type in (
+        (True, TypeError),
+        (False, TypeError),
+        ("10", TypeError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+        (float("nan"), ValueError),
+        (1e20, ValueError),
+        (-1e20, ValueError),
+        (1e308, ValueError),
+        (10**400, ValueError),
+        (-(10**400), ValueError),
+        (1e-9, ValueError),
+        (-1e-9, ValueError),
+        (Fraction(1, 10**400), ValueError),
+        (Fraction(-1, 10**400), ValueError),
+    ):
+        with pytest.raises(exc_type, match="probe_timeout"):
+            await client.check_image_pull(img, probe_timeout=bad)  # type: ignore[arg-type]
+    assert len(fakes.environments.pull_requests) == before
+
+    # gRPC error mapping (InvalidArgument, FailedPrecondition).
+    fakes.environments.pull_fail = (grpc.StatusCode.INVALID_ARGUMENT, "bad image")
+    with pytest.raises(InvalidArgumentError, match="bad image"):
+        await client.check_image_pull(img)
+    fakes.environments.pull_fail = (grpc.StatusCode.FAILED_PRECONDITION, "no active worker")
+    with pytest.raises(FailedPreconditionError, match="no active worker"):
+        await client.check_image_pull(img)
+    fakes.environments.pull_fail = None
+
+
+async def test_ae37_check_image_pull_timeout(fake_stack):
+    client, fakes = fake_stack
+    img = "docker.io/library/python@sha256:" + "0123456789abcdef" * 4
+
+    # Invalid timeout types/values fail before any RPC.
+    for bad, exc_type in (
+        (-1.0, ValueError),
+        (timedelta(seconds=-1), ValueError),
+        (float("nan"), ValueError),
+        (True, TypeError),
+        ("10", TypeError),
+    ):
+        with pytest.raises(exc_type):
+            await client.check_image_pull(img, timeout=bad)  # type: ignore[arg-type]
+    assert fakes.environments.pull_requests == []
+
+    # Valid float and timedelta timeouts are passed as gRPC call deadlines.
+    await client.check_image_pull(img, timeout=15.0)
+    assert fakes.environments.pull_deadlines[-1] is not None
+    assert 10 < fakes.environments.pull_deadlines[-1] < 16
+
+    await client.check_image_pull(img, timeout=timedelta(seconds=20))
+    assert fakes.environments.pull_deadlines[-1] is not None
+    assert 15 < fakes.environments.pull_deadlines[-1] < 21
+
+    # None leaves no deadline on the call.
+    await client.check_image_pull(img, timeout=None)
+    assert fakes.environments.pull_deadlines[-1] is None
+
+
+async def test_ae37_check_image_pull_unimplemented(fake_stack):
+    client, fakes = fake_stack
+    img = "docker.io/library/python@sha256:" + "0123456789abcdef" * 4
+
+    # Simulated older server via fake hook.
+    fakes.environments.pull_unimplemented = True
+    with pytest.raises(RpcError) as exc_info:
+        await client.check_image_pull(img)
+    assert exc_info.value.code == grpc.StatusCode.UNIMPLEMENTED
+
+    # Bare generated servicer without CheckImagePull implemented.
+    server = grpc.aio.server()
+    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(
+        env_pb2_grpc.EnvironmentServiceServicer(), server
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    old_client = Client(f"127.0.0.1:{port}")
+    try:
+        with pytest.raises(RpcError) as bare_exc:
+            await old_client.check_image_pull(img)
+        assert bare_exc.value.code == grpc.StatusCode.UNIMPLEMENTED
+    finally:
+        await old_client.close()
+        await server.stop(None)

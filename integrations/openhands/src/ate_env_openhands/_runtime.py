@@ -16,7 +16,7 @@
 
 The OpenHands workspace API is synchronous and ``ate_env_rl.Client`` is asyncio
 gRPC. A fleet of workspaces shares one loop thread and one channel per
-(endpoint, token, SUBSTRATE_ENV_TLS_*) instead of a thread and a channel each.
+(endpoint, token, token_file, SUBSTRATE_ENV_TLS_*) instead of a thread and a channel each.
 ``close_all``, registered with ``atexit``, closes the channels and stops the thread.
 """
 
@@ -38,7 +38,7 @@ _TLS_ENVS = (
     "SUBSTRATE_ENV_TLS_SERVER_NAME",
     "SUBSTRATE_ENV_TLS_CLIENT_CERT",
 )
-_ClientKey = tuple[str, str | None, tuple[str, str, str]]
+_ClientKey = tuple[str, str | None, str | None, tuple[str, str, str]]
 
 _lock = threading.Lock()
 _runner: LoopRunner | None = None
@@ -97,18 +97,24 @@ def run[T](coro: Coroutine[Any, Any, T], timeout: float | None = None) -> T:
         raise TimeoutError(f"ate-env call did not finish within {timeout}s") from None
 
 
-def _client_key(endpoint: str, token: str | None) -> _ClientKey:
+def _client_key(
+    endpoint: str, token: str | None, token_file: str | None = None
+) -> _ClientKey:
     tls_env = (
         os.environ.get(_TLS_ENVS[0], "").strip(),
         os.environ.get(_TLS_ENVS[1], "").strip(),
         os.environ.get(_TLS_ENVS[2], "").strip(),
     )
-    return (endpoint, token, tls_env)
+    return (endpoint, token, token_file, tls_env)
 
 
-def client(endpoint: str, token: str | None) -> Client:
-    """The shared client for an ate-env-api endpoint, bearer token and TLS env."""
-    key = _client_key(endpoint, token)
+def client(
+    endpoint: str, token: str | None, token_file: str | None = None
+) -> Client:
+    """The shared client for an ate-env-api endpoint, bearer auth, and TLS env."""
+    if token is not None and token_file is not None:
+        raise ValueError("ate_env_openhands: pass either token or token_file, not both")
+    key = _client_key(endpoint, token, token_file)
     with _lock:
         existing = _clients.get(key)
         if existing is not None:
@@ -117,7 +123,9 @@ def client(endpoint: str, token: str | None) -> Client:
         return existing
 
     async def make() -> Client:
-        # "" keeps a client cached under token None from reading SUBSTRATE_ENV_AUTH_TOKEN.
+        if token_file is not None:
+            return Client(endpoint, auth_token_file=token_file)
+        # "" keeps a client cached under token None from reading SUBSTRATE_ENV_AUTH_TOKEN*.
         return Client(endpoint, auth_token=token or "")
 
     made = run(make())  # the channel binds to the shared loop

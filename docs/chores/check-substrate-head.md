@@ -8,13 +8,13 @@ Automated tools like Dependabot are configured in [`.github/dependabot.yml`](../
 
 ## Bump procedure
 
-`go.mod` currently tracks Agent Substrate's `release-1.0` branch (`v1.0.x` tags and `release-1.0` backports). Because `v1.0.0` was tagged on `release-1.0`, commits on `release-1.0` resolve to `v1.0.x` tags or `v1.0.1-0.<timestamp>-<sha>` pseudo-versions that sort above `v1.0.0` in Go module selection. Future `sandboxenv-rl` releases are not locked to `release-1.0` permanently and may advance to a newer release branch or `main` when upstream Substrate APIs require it. New Substrate API fields land on `main`; test them on demand with `make check-substrate-head ARGS=main` (until Substrate tags a release on or after `main`, `go list -m` resolves `main` commits below `v1.0.0`, so pinning a `main` commit steps `go.mod` down to a pre-`v1.0.0` pseudo-version).
+`go.mod` currently tracks Agent Substrate's `release-1.1` branch (`v1.1.x` tags and `release-1.1` backports). Because `v1.1.0` was tagged on `release-1.1`, commits on `release-1.1` resolve to `v1.1.x` tags or `v1.1.1-0.<timestamp>-<sha>` pseudo-versions that sort above `v1.1.0` in Go module selection. Future `sandboxenv-rl` releases are not locked to `release-1.1` permanently and may advance to a newer release branch or `main` when upstream Substrate APIs require it. New Substrate API fields land on `main`; test them on demand with `make check-substrate-head ARGS=main` (until Substrate tags a release on or after `main`, `go list -m` resolves `main` commits below `v1.1.0`, so pinning a `main` commit steps `go.mod` down to a pre-`v1.1.0` pseudo-version).
 
 Follow these numbered steps to upgrade `go.ate.dev/substrate`:
 
-1. Preview compatibility against `substrate@release-1.0` or a specific ref:
+1. Preview compatibility against `substrate@release-1.1` or a specific ref:
    ```bash
-   # Test against remote substrate@release-1.0 (default)
+   # Test against remote substrate@release-1.1 (default)
    make check-substrate-head
 
    # Preview against remote substrate@main (prints the version go list -m resolves)
@@ -23,7 +23,7 @@ Follow these numbered steps to upgrade `go.ate.dev/substrate`:
    # Or test against a local substrate repository checkout
    make check-substrate-head ARGS=../substrate
    ```
-   [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up [`go.mod`](../../go.mod), [`go.sum`](../../go.sum), and any active workspace files to a temporary directory, registers an `EXIT` trap guaranteeing they are restored even on failure or abort, initializes a temporary `go.work` for local checkout paths or updates `go.mod` via `go get` for remote refs (defaulting to `release-1.0`), and runs `go build ./...`, `go vet ./...`, and `go test -race ./...`. For day-to-day multi-repo development against a local Substrate checkout, use `go work init . ../substrate` (see [Developing against a local Substrate checkout](../dev/local-ci.md#developing-against-a-local-substrate-checkout); `go.work` and `go.work.sum` are gitignored).
+   [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up [`go.mod`](../../go.mod), [`go.sum`](../../go.sum), and any active workspace files to a temporary directory, registers an `EXIT` trap guaranteeing they are restored even on failure or abort, initializes a temporary `go.work` for local checkout paths or updates `go.mod` via `go get` for remote refs (defaulting to `release-1.1`), and runs `go build ./...`, `go vet ./...`, and `go test -race ./...`. For day-to-day multi-repo development against a local Substrate checkout, use `go work init . ../substrate` (see [Developing against a local Substrate checkout](../dev/local-ci.md#developing-against-a-local-substrate-checkout); `go.work` and `go.work.sum` are gitignored).
 
 2. Inspect Substrate release notes and git log for breaking changes:
    Review changes between the current pin and target version. Watch for:
@@ -32,9 +32,9 @@ Follow these numbered steps to upgrade `go.ate.dev/substrate`:
    - Ingress and networking authentication (e.g. v0.6.0 dropped plaintext HTTP router listeners, requiring TLS and client certificates authorized via `ATE_INGRESS_ALLOWED_SPIFFE_IDS`).
    - Resource limit units (e.g. converting Kubernetes quantity strings to integer millicores and bytes in `ResourceRequirements`).
 
-3. Bump the Go module dependency (prefer a `v1.0.x` tag or `release-1.0` commit):
+3. Bump the Go module dependency (prefer a `v1.1.x` tag or `release-1.1` commit):
    ```bash
-   go get go.ate.dev/substrate@release-1.0   # or go.ate.dev/substrate@v1.0.x once tagged
+   go get go.ate.dev/substrate@release-1.1   # or go.ate.dev/substrate@v1.1.x once tagged
    go mod tidy
    ```
 
@@ -83,7 +83,9 @@ Automated E2E coverage breakdown:
 - [`clients/go/e2e_test.go`](../../clients/go/e2e_test.go) (`TestE2EFullStack`): exercises the Go `Client` across the same five full-stack client cases (missing environment lookup, lifecycle with file/process/signal/suspend/delete, rootfs image validation, derived template reuse, port-proxy HTTP/WebSocket capability routing, and wake-on-request), and `TestEG17E2EEgressPolicyDNS`, `TestEG18E2ESetEgressPolicyLive`, `TestEG29E2EDefaultEgressPolicyDNS` and `TestEG47E2EWaitThenCheckDNS` (DNS under an egress policy, after a change of it, under the server's default, and after a change with `WaitForEnforcement`).
 - [`integrations/nemo-gym/tests/test_e2e.py`](../../integrations/nemo-gym/tests/test_e2e.py): exercises NeMo Gym provider live end-to-end lifecycle.
 - [`cmd/benchmarking/swebench-loader`](../../cmd/benchmarking/swebench-loader): runs live smoke evaluation and report generation against an in-sandbox command task.
-- [`integrations/harbor/tests/test_e2e.py`](../../integrations/harbor/tests/test_e2e.py): runs Harbor provider oracle trial live test against ate-env-api.
+- [`integrations/harbor/tests/test_e2e.py`](../../integrations/harbor/tests/test_e2e.py): runs
+  Harbor provider oracle trial live tests against ate-env-api (the echo task and the `HB-47`
+  allowlist-to-no-network task).
 
 Areas not covered by standard CI that should be manually verified:
 - Multi-node and `AsyncSandboxFleet` scale runs: `SandboxFleet` warm-pool lifecycle runs in `e2e-kind`, but high-concurrency multi-node stress tests and `AsyncSandboxFleet` require manual cluster verification.

@@ -55,8 +55,9 @@ const (
 	AttrTimedOut          = attribute.Key("ate_env.timed_out")
 	AttrFilePath          = attribute.Key("ate_env.file.path")
 	AttrFileSize          = attribute.Key("ate_env.file.size")
-	// AttrOutputResumes is how many times Run reopened the output stream
-	// after a failure, set on the exec span when above zero.
+	// AttrOutputResumes is how many times Run or Process.Attach reopened the
+	// output stream after a failure, set on the exec or attach span when
+	// above zero.
 	AttrOutputResumes = attribute.Key("ate_env.output_resumes")
 )
 
@@ -69,11 +70,18 @@ const (
 	opDeleteEnvironment          = "delete_environment"
 	opSetEnvironmentTimeToLive   = "set_environment_time_to_live"
 	opForkEnvironment            = "fork_environment"
+	opCreateSnapshot             = "create_snapshot"
+	opGetSnapshot                = "get_snapshot"
+	opListSnapshots              = "list_snapshots"
+	opDeleteSnapshot             = "delete_snapshot"
+	opSetSnapshotTimeToLive      = "set_snapshot_time_to_live"
 	opSetEnvironmentEgressPolicy = "set_environment_egress_policy"
 	opGetEnvironmentEgressPolicy = "get_environment_egress_policy"
 	opCheckEnvironmentEgress     = "check_environment_egress"
+	opProbeEnvironment           = "probe_environment"
 	opStartProcess               = "start_process"
 	opExec                       = "exec"
+	opAttach                     = "attach"
 	opReadFile                   = "read_file"
 	opWriteFile                  = "write_file"
 	opGetServerInfo              = "get_server_info"
@@ -81,6 +89,8 @@ const (
 	opEnsureImageTemplate        = "ensure_image_template"
 	opListPlacementDomains       = "list_placement_domains"
 	opWarmImage                  = "warm_image"
+	opCheckImagePull             = "check_image_pull"
+	opMintPortCapability         = "mint_port_capability"
 )
 
 // tracePropagator is the only propagator the client uses: W3C Trace

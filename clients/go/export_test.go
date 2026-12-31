@@ -16,9 +16,11 @@ package env
 
 import (
 	"context"
+	"io"
 	"testing"
 	"time"
 
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/metadata"
 )
@@ -37,11 +39,21 @@ const PollRetries = pollRetries
 // deliver no message before a follow of the output fails.
 const OutputAttempts = outputAttempts
 
-// SetOutputWindowForTest sets how long a follow stream of c stays open
-// before the client ends it and reopens it, so a test of the window runs
-// fast.
+// SetOutputWindowForTest sets how long a follow stream of c stays open before
+// the client ends it and reopens it, and the age at which a Process.Attach
+// input stream rotates before the next read, so a test of the window runs fast.
 func SetOutputWindowForTest(c *Client, window time.Duration) {
 	c.outputWindow = window
+}
+
+// FollowOutputForTest follows p's output from offset 0 into stdout and
+// stderr, calling reconnected after each stream reopened following a
+// failure delivers its headers or its first message, and returns the exit
+// message and the count of reopens after a failure.
+func FollowOutputForTest(ctx context.Context, p *Process, stdout, stderr io.Writer, reconnected func()) (*ateenvv1alpha.Process, int, error) {
+	out := followedOutput{stdout: stdout, stderr: stderr, reconnected: reconnected}
+	err := p.followOutput(ctx, true, 0, &out)
+	return out.exit, out.resumes, err
 }
 
 // JitteredForTest is the backoff jitter of an output reopen.
@@ -72,6 +84,27 @@ func MarkStartFailureForTest(ctx context.Context, err error, reason string) erro
 
 var NonEmptyForTest = nonEmpty
 
+// NewProbeEnvForTest builds an Env backed by an in-memory EnvironmentServiceClient
+// so property tests can run Env.Probe and Env.IsAlive without a network socket.
+func NewProbeEnvForTest(atespace, id string, svc ateenvv1alpha.EnvironmentServiceClient) *Env {
+	return &Env{
+		id:       id,
+		atespace: atespace,
+		client:   &Client{},
+		conn:     &conn{env: svc},
+	}
+}
+
+// EnvIdentityForTest returns e's latched (uid, guestBootID) under e.identityMu.
+func EnvIdentityForTest(e *Env) (string, string) {
+	e.identityMu.Lock()
+	defer e.identityMu.Unlock()
+	return e.uid, e.guestBootID
+}
+
+// SpanOperationsForTest lists the span operations shared with the Python
+// client in proto/testdata/client-parity/spans.json. opAttach stays out until
+// the Python client adds attach.
 var SpanOperationsForTest = []string{
 	opCreateEnvironment,
 	opGetEnvironment,
@@ -80,9 +113,15 @@ var SpanOperationsForTest = []string{
 	opDeleteEnvironment,
 	opSetEnvironmentTimeToLive,
 	opForkEnvironment,
+	opCreateSnapshot,
+	opGetSnapshot,
+	opListSnapshots,
+	opDeleteSnapshot,
+	opSetSnapshotTimeToLive,
 	opSetEnvironmentEgressPolicy,
 	opGetEnvironmentEgressPolicy,
 	opCheckEnvironmentEgress,
+	opProbeEnvironment,
 	opStartProcess,
 	opExec,
 	opReadFile,
@@ -92,4 +131,6 @@ var SpanOperationsForTest = []string{
 	opEnsureImageTemplate,
 	opListPlacementDomains,
 	opWarmImage,
+	opCheckImagePull,
+	opMintPortCapability,
 }

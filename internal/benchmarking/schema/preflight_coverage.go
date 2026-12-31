@@ -48,8 +48,9 @@ type PreflightCoverage struct {
 // GoldenRecord is one image's derived template and golden snapshot after the
 // pre-flight.
 type GoldenRecord struct {
-	Image    string `json:"image"`
-	Template string `json:"template,omitempty"`
+	Image        string `json:"image"`
+	BaseTemplate string `json:"base_template,omitempty"`
+	Template     string `json:"template,omitempty"`
 	// State is ready, none (goldens are disabled on the base template),
 	// failed, or pending: the golden was still baking when the pre-flight
 	// gave up waiting, or the pre-flight did not wait for it (the skip
@@ -75,7 +76,8 @@ type DomainCoverage struct {
 
 // ImageCoverage is one image's coverage inside one domain.
 type ImageCoverage struct {
-	Image string `json:"image"`
+	Image        string `json:"image"`
+	BaseTemplate string `json:"base_template,omitempty"`
 	// Nodes is every node a probe of the image landed on in the domain, sorted.
 	Nodes []string `json:"nodes"`
 	// Wanted is the domain's node count; Complete when len(Nodes) >= Wanted.
@@ -112,11 +114,21 @@ func (c PreflightCoverage) Validate() error {
 	if c.FinishedAt.Before(c.StartedAt) {
 		return errors.New("preflight_coverage: finished_at is before started_at")
 	}
+	type covKey struct{ baseTemplate, image string }
+	goldenKeys := make(map[covKey]bool, len(c.Goldens))
 	goldensOK := true
 	for i, g := range c.Goldens {
 		if g.Image == "" || g.State == "" {
 			return fmt.Errorf("preflight_coverage goldens[%d]: image and state are required", i)
 		}
+		gk := covKey{baseTemplate: g.BaseTemplate, image: g.Image}
+		if goldenKeys[gk] {
+			if g.BaseTemplate != "" {
+				return fmt.Errorf("preflight_coverage goldens[%d]: duplicate (base_template %q, image %q)", i, g.BaseTemplate, g.Image)
+			}
+			return fmt.Errorf("preflight_coverage goldens[%d]: duplicate image %q", i, g.Image)
+		}
+		goldenKeys[gk] = true
 		if !goldenStates[g.State] {
 			return fmt.Errorf("preflight_coverage goldens[%d] (%s): state %q is not one of none, pending, ready, failed", i, g.Image, g.State)
 		}
@@ -140,16 +152,20 @@ func (c PreflightCoverage) Validate() error {
 		if d.Nodes < 1 {
 			return fmt.Errorf("preflight_coverage domains[%d] (%s): nodes must be >= 1", i, d.Name)
 		}
-		images := make(map[string]bool, len(d.Images))
+		images := make(map[covKey]bool, len(d.Images))
 		allImages := true
 		for j, img := range d.Images {
 			if img.Image == "" {
 				return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d]: image is required", i, d.Name, j)
 			}
-			if images[img.Image] {
+			ck := covKey{baseTemplate: img.BaseTemplate, image: img.Image}
+			if images[ck] {
+				if img.BaseTemplate != "" {
+					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d]: duplicate (base_template %q, image %q)", i, d.Name, j, img.BaseTemplate, img.Image)
+				}
 				return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d]: duplicate image %q", i, d.Name, j, img.Image)
 			}
-			images[img.Image] = true
+			images[ck] = true
 			if img.Wanted < 1 || img.Probes < 0 || img.Failed < 0 || img.Rounds < 0 {
 				return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): wanted must be >= 1 and counts >= 0", i, d.Name, j, img.Image)
 			}

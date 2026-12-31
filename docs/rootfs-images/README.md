@@ -94,7 +94,14 @@ What happens on the server:
 2. `ate-env-api` looks for a template named `<base>-<first 12 hex digits of the
    digest>` next to the base. If it exists and runs an image with the same
    `@sha256:...` digest, even under another repository path, it is reused as is,
-   keeping the existing template's image reference.
+   keeping the existing template's image reference. If its golden snapshot
+   failed and no active environment uses it, a request naming the same digest
+   from another repository (without tag or digest) that has not already failed
+   within the 10-minute backoff (shared across replicas when `--environment-store=configmaps` is
+   enabled, or per replica otherwise) recreates it at once under the requested reference. If Substrate has marked the derived template for
+   deletion (`delete_time` set), the server waits up to 30 s for it to go away
+   or be replaced, then creates or reuses it, or returns `Unavailable` naming
+   the template.
 3. Otherwise the server derives it from the base and creates it: same worker
    selector, snapshot and sandbox settings, env and readiness; the rootfs image as
    the container; the base's guest image as a volume at `/ate`; the command
@@ -134,6 +141,9 @@ runnable example in [`examples/runtime-layers`](../../examples/runtime-layers).
 | `InvalidArgument: image ... is not pinned by digest` | Pass `repo@sha256:<64 hex>`; tags are rejected before anything is created |
 | `FailedPrecondition: base actor template ... not found` | Register the base in the environment's atespace first (`ate-env manifest template`) |
 | `FailedPrecondition: actor template ... exists but runs ...` | The derived name is taken by a template whose image has a different digest; delete it or use another base name |
+| `Unavailable: derived template ... is being deleted; try again` | Substrate marked the derived template for deletion (`delete_time` set), or the template GC sweep held a fresh `gc=deleting` mark on it, and it stayed past 30 s. Retry once the delete finishes, or run `kubectl-ate delete actor-template` if a delete stopped partway |
+| `FailedPrecondition: derived template ... could not be deleted after 5 tries` | The template GC sweep marked the template's record `gc=failed` after 5 counted delete refusals or 60 s timeouts; delete the template with `kubectl-ate delete actor-template` or delete its `ate-env-tmpl.<atespace>.<template>` ConfigMap |
+| `ResourceExhausted: atespace ... has ... derived templates` | The atespace reached `--derived-templates-per-atespace` (no `ate-env-start-failure` trailer); enable `--template-gc-idle`, delete unused derived templates with `kubectl-ate delete actor-template`, or raise the limit |
 | `InvalidArgument: ... cannot re-root command ...` | The base's command is not an absolute path to the guest (a shell wrapper); fix the base template |
 | `InvalidArgument: base template ... overlaps the guest mount` or `... the guest must be mounted at` | Another volume is mounted at or under `/ate`, or the base mounts the guest somewhere other than once at `/ate`; fix the base template |
 | `InvalidArgument: base template ... does not start the guest from its mount` or `... has no command` | The base mounts the guest at `/ate` but its command is not `/ate/ko-app/ate-env-guest ...` (for example `/ko-app/ate-env-guest`, a shell, or none); fix the base template |
@@ -143,7 +153,17 @@ runnable example in [`examples/runtime-layers`](../../examples/runtime-layers).
 
 - Derived templates are not deleted when environments are. They are small
   control-plane records plus one golden snapshot in object storage each; remove
-  them with `kubectl-ate delete actor-template` when an image is retired.
+  them with `kubectl-ate delete actor-template` when an image is retired. Set
+  `--derived-templates-per-atespace=N` on `ate-env-api` (or
+  `ate-env manifest --api-derived-templates-per-atespace=N`) to enforce a soft
+  per-atespace cap on new derived templates (default `0`, no limit; cached 10 s
+  per atespace). Set `--template-gc-idle=D` (at least `1h`, with
+  `--environment-store=configmaps`, or
+  `ate-env manifest --environment-metadata --api-template-gc-idle=D`) to sweep unused derived
+  templates and their golden actors and tags automatically, with `--template-gc-failed-idle`
+  (default `1h`, at least `20m`) for failed or stuck bakes and `--template-gc-dry-run` to log
+  and count without deleting; see [deployment.md](../deployment.md) for
+  permissions, rollout, and sizing notes.
 - Bumping the guest means a new base template (templates are immutable), and a
   new base name yields new derived names. Existing derived templates keep the
   guest they were built with.

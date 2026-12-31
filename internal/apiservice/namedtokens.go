@@ -24,7 +24,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 )
 
 // tokenPrincipalPrefix is the prefix of the static token's principal and of
@@ -203,6 +203,18 @@ func (n *NamedTokens) logReloadErr(err error) {
 		n.lastErr = msg
 		n.logf("apiservice: -auth-tokens-file: %v; keeping the last %d tokens", err, len(n.tokens))
 	}
+}
+
+// digestOf returns the SHA-256 of the current token of principal,
+// "token:<name>", for the token binding of a v2 port capability (CA-71,
+// CA-78).
+func (n *NamedTokens) digestOf(principal string) ([sha256.Size]byte, bool) {
+	for _, t := range n.current() {
+		if t.principal == principal {
+			return t.digest, true
+		}
+	}
+	return [sha256.Size]byte{}, false
 }
 
 // lookup returns the principal of token. It compares the SHA-256 of token

@@ -14,14 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Verifies sandboxenv-rl build, vet, and race tests against substrate@release-1.0 or a custom ref/dir.
+# Verifies sandboxenv-rl build, vet, and race tests against substrate@release-1.1 or a custom ref/dir.
 #
 # What it does:
 #   1. Backs up go.mod, go.sum, and any active go.work to a temporary directory.
 #   2. Installs an EXIT trap ensuring original module and workspace files are restored on exit.
 #   3. For local directories: initializes a temporary go.work pointing to the local checkout.
 #   4. For remote references: updates go.mod via `go get go.ate.dev/substrate@<ref>` (with GOWORK=off),
-#      defaulting to `release-1.0` to match the v1.0.x release branch tracked in go.mod.
+#      defaulting to `release-1.1` to match the v1.1.x release branch tracked in go.mod.
 #   5. Executes `go build ./...`, `go vet ./...`, and `go test -race ./...`.
 #   6. Restores original go.mod, go.sum, and workspace state cleanly.
 #
@@ -30,12 +30,12 @@
 #   and flake app `nix run .#check-substrate-head`.
 #
 # How to run:
-#   - `make check-substrate-head` (preferred; auto-selects Nix or Docker, defaults to release-1.0)
+#   - `make check-substrate-head` (preferred; auto-selects Nix or Docker, defaults to release-1.1)
 #   - `nix run .#check-substrate-head -- [args]`
 #   - Direct: `./hack/ci/check-substrate-head.sh [PATH_OR_REF]`
 #   Examples:
 #     make check-substrate-head
-#     make check-substrate-head ARGS=release-1.0
+#     make check-substrate-head ARGS=release-1.1
 #     make check-substrate-head ARGS=main
 #     make check-substrate-head ARGS=../substrate
 #     ./hack/ci/check-substrate-head.sh /path/to/substrate
@@ -61,9 +61,9 @@
 
 set -euo pipefail
 
-# Currently tracks Agent Substrate's release-1.0 branch (v1.0.x tags and backports);
-# future sandboxenv-rl releases are not locked to release-1.0 and may move ahead if needed.
-DEFAULT_SUBSTRATE_REF="release-1.0"
+# Currently tracks Agent Substrate's release-1.1 branch (v1.1.x tags and backports);
+# future sandboxenv-rl releases are not locked to release-1.1 and may move ahead if needed.
+DEFAULT_SUBSTRATE_REF="release-1.1"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   echo "Usage: $0 [PATH_OR_REF]"

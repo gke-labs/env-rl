@@ -1,28 +1,24 @@
-# Go client: package `env` (`github.com/agent-substrate/env/clients/go`)
+# Go client: package `env` (`github.com/gke-labs/env-rl/clients/go`)
 
 The Go client library for the Agent Substrate Environment API provides a programmatic interface to
 lifecycle and guest operations.
 
 ## Install
 
-The module path is a separate decision (README D8 of the Go client parity plan). Until it is made,
-`github.com/agent-substrate/env` on the public proxy resolves to the previous repository, so point
-the module at this repository with a `replace` directive.
-
 `github.com/gke-labs/env-rl` is a public repository, so `go` resolves it through `proxy.golang.org`
 like any other module (Go 1.27 or later):
 
 ```bash
-go mod edit -replace github.com/agent-substrate/env=github.com/gke-labs/env-rl@main
-go mod tidy
+go get github.com/gke-labs/env-rl/clients/go
 ```
 
-Check the pseudo-version that `go mod tidy` writes in the `replace` line against the current `main`.
-A `GOPRIVATE=github.com/ai-on-gke/*` setting from the previous private repository
-(`ai-on-gke/sandboxenv-rl`) is no longer needed.
+`go get` takes the latest release tag. Tags up to v0.3.0 declare the old module path (below), so
+until the next release use `@main`, which `go` pins to a pseudo-version. To build against a local
+clone instead, use `go mod edit -replace github.com/gke-labs/env-rl=/path/to/env-rl`.
 
-`go mod tidy` pins `@main` to a pseudo-version. To build against a local clone instead, use
-`go mod edit -replace github.com/agent-substrate/env=/path/to/env-rl`.
+The module path was `github.com/agent-substrate/env` before #118. Code that imports it, with a
+`replace github.com/agent-substrate/env => github.com/gke-labs/env-rl` line, rewrites its import
+paths to `github.com/gke-labs/env-rl` and drops the `replace` (see the CHANGELOG).
 
 ## Connect
 
@@ -30,8 +26,8 @@ The snippets below use these two imports:
 
 ```go
 import (
-	envclient "github.com/agent-substrate/env/clients/go"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	envclient "github.com/gke-labs/env-rl/clients/go"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 )
 ```
 
@@ -66,14 +62,17 @@ defer client.Close()
 ## Create an environment
 
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
-`Env` handle. The `Env` struct exposes `ID`, `Info`, and `Atespace` methods. Other lifecycle
-operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`, `GetEgressPolicy`,
-`CheckEgress`, `ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
-`Environment.GetCrashReason()` returns the control-plane crash message when `Status` is
-`ENVIRONMENT_STATUS_CRASHED`, and an empty string otherwise. `NewClient` sets a 32 MiB per-message
-gRPC max receive size for every RPC on dialed connections (including streams) so a full 1,000-item
-`List` page of crashed environments succeeds; a caller-supplied `GRPCConn` keeps its own receive
-limit (4 MiB by default in gRPC).
+`Env` handle. The `Env` struct exposes `ID`, `Info`, `Probe`, `IsAlive`, and `Atespace` methods.
+Other lifecycle operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `ForkWithSnapshot`,
+`CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, `SetSnapshotTimeToLive`,
+`SetEgressPolicy`, `GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`,
+`ListPlacementDomains`, `WarmImage`, `CheckImagePull`, and `MintPortCapability`. `Env.Probe` and
+`Env.IsAlive` check liveness without waking a suspended environment and track the first non-empty
+actor `uid` and `guest_boot_id` seen on the handle. `Environment.GetCrashReason()` returns the
+control-plane crash message when `Status` is `ENVIRONMENT_STATUS_CRASHED`, and an empty string
+otherwise. `NewClient` sets a 32 MiB per-message gRPC max receive size for every RPC on dialed
+connections (including streams) so a full 1,000-item `List` page of crashed environments succeeds; a
+caller-supplied `GRPCConn` keeps its own receive limit (4 MiB by default in gRPC).
 
 ```go
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev1"})
@@ -98,21 +97,31 @@ fmt.Println(status.GetGolden())
 ## Run shell commands
 
 The `Shell` method executes a shell command. The `Run` method accepts a `ShellRequest` with options
-like `Poll`. The response includes `Duration` and `TimedOut`.
+like `Poll` and `WaitForOutputEOF`. The response includes `Duration` and `TimedOut`. Set
+`WaitForOutputEOF: true` (or `StartProcessRequest.WaitForOutputEof` on `StartProcess`) to wait until
+stdout and stderr reach EOF before reporting exit on a non-PTY process instead of stopping after the
+guest's output exit grace (250 ms by default). The EOF wait is bounded by `Timeout` (or the guest's
+default process timeout when zero), floored at the output exit grace after the leader exits, and
+unbounded when both timeouts are zero. While waiting, the process keeps its concurrency slot and a
+background child holding stdout or stderr open delays return until it closes them or the timeout
+expires; on timeout detach, `TimedOut` stays `false`, `ExitCode` keeps the leader's exit code, and
+surviving children stay alive. Older `ate-env-api` servers and older guest snapshots reject
+`WaitForOutputEOF: true` with non-retryable `ErrInvalidArgument` (`Retryable` returns `false`).
 
 When the output stream breaks while the command runs (the router's five-minute route timeout, a
 suspend and resume, an `ate-env-api` restart), `Run` reopens it from the bytes it has received, so
 the output has no gap and no repeated byte. It retries `Unavailable`, `DeadlineExceeded`,
 `Internal`, `Aborted`, `Canceled` and `Unknown` up to 11 attempts in a row that deliver no message,
 waiting 50 ms doubling to 2 s with ±20% jitter, and ends each stream itself 4 minutes after the
-open, once its response headers have arrived. Until `ate-env-api` sends response headers on open, a
-silent stream has no headers and no 4-minute window, so a silent command (or `Process.Wait`) fails
-after 11 route timeouts (55 minutes by default). `ShellRequest.Poll` has no such limit. It never
-resumes a `StartError`, a closed `Client` or your own cancel or deadline, and never resends
-`StartProcess`. A reopen wakes a suspended environment, so cancel the `Run` before you suspend on
-purpose, and bound the call with a context deadline. If the guest no longer has the process (a cold
-boot on resume, or the retention of exited processes ran out), `Run` returns a `*ProcessLostError`
-that matches `ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
+open, once its response headers have arrived. `ate-env-api` sends them once the guest stream opens.
+An `ate-env-api` from v0.3.0 or earlier sends them with the first message, so there a silent stream
+has no 4-minute window, and a silent command (or `Process.Wait` or `Process.Attach`) fails after 11
+route timeouts (55 minutes by default). `ShellRequest.Poll` has no such limit. It never resumes a
+`StartError`, a closed `Client` or your own cancel or deadline, and never resends `StartProcess`. A
+reopen wakes a suspended environment, so cancel the `Run` before you suspend on purpose, and bound
+the call with a context deadline. If the guest no longer has the process (a cold boot on resume, or
+the retention of exited processes ran out), `Run` returns a `*ProcessLostError` that matches
+`ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
 `ate_env.output_resumes`.
 
 ```go
@@ -126,11 +135,12 @@ fmt.Println(resp.Stdout)
 ## Run background processes and stream output
 
 You can start a background process with `StartProcess`. `Env.Process` and `Env.FindProcess` retrieve
-an existing process. The `Process` handle exposes `Wait`, `Info`, `Kill`, `Signal`, `Resize`,
-`Output`, and `Stdin`. `Wait`, and `Kill` through it, resume a broken stream as `Run` does. `Output`
-returns every failure to you: pass the bytes you received as the offsets of a new call to resume it.
-For a PTY, set `Tty` in the `StartProcessRequest` (an `&ateenvv1alpha.TTY{Rows: 24, Cols: 80}` gives
-the initial size), then call `Resize` when the terminal changes size.
+an existing process. The `Process` handle exposes `Wait`, `Attach`, `Info`, `Kill`, `Signal`,
+`Resize`, `Output`, and `Stdin`. `Wait`, `Kill` through it, and `Attach` resume a broken stream as
+`Run` does. `Output` returns every failure to you: pass the bytes you received as the offsets of a
+new call to resume it. For a PTY, set `Tty` in the `StartProcessRequest` (an
+`&ateenvv1alpha.TTY{Rows: 24, Cols: 80}` gives the initial size), then call `Resize` when the
+terminal changes size, or drive the session with `Attach`.
 
 ```go
 proc, err := env.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
@@ -145,6 +155,46 @@ if err != nil {
 	panic(err)
 }
 fmt.Println(p.GetExitCode())
+```
+
+`Process.Attach` runs an interactive session with `AttachOptions` (`Stdin`, `Stdout`, `Stderr`, and
+`Resize` of `TerminalSize`) until the process exits, and returns the exit `Process`. It follows
+output from offset 0 with the same resume loop, 4-minute window, and 11-attempt budget as `Run`. For
+a process without a TTY, `Stderr` receives stderr and resumes from its own offset. A nil `Stdout` or
+`Stderr` discards that stream while still advancing its offset. A write error on `Stdout` or a
+non-nil `Stderr` stops `Attach` without reopening and returns that error. `Attach` opens
+`WriteProcessInput` lazily on the first read, rotates it with `CloseAndRecv` before the next read
+once the 4-minute window has passed, and drops any open input stream on a resumable output failure.
+Input is sent at most once: a failed send drops that stream without resending its bytes, and the
+next read opens a new stream. When an idle input stream is cut and the window has passed before the
+next read, rotation opens a new stream and delivers that read. When a stream is cut inside the
+window without a resumable output failure, reads sent before the window passes can be lost until a
+failed send drops the stream. At `io.EOF` from `Stdin`, `Attach` sends `close` (retrying a
+close-only message on resumable failures and disconnect drops within the 11-attempt budget, without
+resending data bytes) and keeps following output. A non-EOF read error stops reading `Stdin` and
+closes any open input stream without sending `close`. Each `TerminalSize` from `Resize` is clamped
+to 65535. A resumable output failure cancels any in-flight `ResizeProcess`. After a stream reopened
+following a resumable failure delivers its response headers or first message, `Attach` cancels any
+`ResizeProcess` still in flight and resends the latest size. Input and resize errors alone never end
+`Attach`. Cancelling `ctx` stops all three pumps and returns the context error. Writes to `Stdout`
+and `Stderr` are synchronous, so a blocked `Write` delays return until the caller unblocks the
+writer. If that `Write` returns an error, `Attach` returns the write error. A blocked `Read` on
+`Stdin` can outlive `Attach`, and bytes returned after `Attach` ends are discarded. Serialize
+`Attach` per process: two concurrent calls on the same process are undefined behavior. `Attach`
+opens a Go-only `attach` span that records `ate.actor.name`, `ate.atespace`, `ate_env.exit_code` on
+exit, `ate_env.timed_out` when the guest reports it, and `ate_env.output_resumes` when above zero.
+
+```go
+resize := make(chan envclient.TerminalSize, 1)
+exit, err := proc.Attach(ctx, envclient.AttachOptions{
+	Stdin:  os.Stdin,
+	Stdout: os.Stdout,
+	Resize: resize,
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println(exit.GetExitCode())
 ```
 
 ## Feed stdin and send signals
@@ -320,6 +370,21 @@ leaves that copy). Copies get no labels and no deadline from the source. Each co
 the source's egress policy; a source with no policy gives copies with none, and Substrate denies all
 their egress. With `Connections` above one, each copy gets its own connection, round robin, as from
 `Client.Env`. Check `ServerInfo` for the feature `fork_environment` first.
+
+When `ServerInfo` lists `snapshots`, `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and
+`DeleteSnapshot` manage named snapshots in an atespace. `Create` accepts `SourceSnapshot` (mutually
+exclusive with `Template` and `RootfsImage`). `Fork` and `ForkWithSnapshot` accept `SourceSnapshot`
+to fork directly from a saved snapshot without suspending or tagging a source (copies get the
+server's default egress policy when configured, or deny-all otherwise), or `SnapshotId` with `Id` to
+keep the created tag under a chosen name. `ForkWithSnapshot` returns a `*ForkResult` with both
+`Environments` and `SourceTag`. Without `Force`, `DeleteSnapshot` refuses a borrowed snapshot when
+the server's environment store is off, and marks the snapshot `SNAPSHOT_STATUS_DELETING` for
+deferred cleanup after a 60 s grace window once borrowers drain when
+`--environment-store=configmaps` is on. With `Force` true, it deletes the tag directly. When
+`ServerInfo` also lists `snapshot_policy`, `CreateSnapshot` accepts `Labels` and `TimeToLive`,
+`ListSnapshots` accepts `LabelSelector` (paging in ascending snapshot ID order), `Fork` and
+`ForkWithSnapshot` accept `SnapshotTimeToLive` alongside `SnapshotId`, and `SetSnapshotTimeToLive`
+sets or clears a snapshot's deadline.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"

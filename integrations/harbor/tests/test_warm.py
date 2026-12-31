@@ -587,3 +587,225 @@ async def test_run_tb2_warm_leaves_out_its_selector_when_the_caller_names_the_po
         code, out, err = await warm(*flags)
         assert code == 0, (flags, err)
         assert "selector pool=b;" in out and "3/3 nodes" in out, (flags, out)
+
+
+async def test_warm_dataset_missing_derived_template_at_poll_fails_fast(
+    client, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-45: when polling finds NONE with template_exists=False, warm_dataset fails
+    immediately with ``derived template <name> was not created`` instead of waiting golden_timeout."""
+    import time
+
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template
+
+    async def status_fn(_img: str, **kw):
+        if kw.get("ensure"):
+            return ImageStatus(
+                rootfs_image=ALPINE,
+                template=Template(name="harbor-c1-m512-miss", atespace="ate-env"),
+                template_exists=True,
+                golden=GoldenSnapshotState.PENDING,
+            )
+        return ImageStatus(
+            rootfs_image=ALPINE,
+            template=Template(name="harbor-c1-m512-miss", atespace="ate-env"),
+            template_exists=False,
+            golden=GoldenSnapshotState.NONE,
+        )
+
+    monkeypatch.setattr(client, "image_status", status_fn)
+    t0 = time.monotonic()
+    report = await warm_dataset(
+        client,
+        {A: ["a"]},
+        selector={"pool": "a"},
+        nodes=2,
+        golden_timeout=30.0,
+        poll_interval=0.01,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert not report.ok
+    assert report.images[0].golden == ""
+    assert "derived template harbor-c1-m512-miss was not created" in report.images[0].error
+
+
+async def test_warm_dataset_refused_warm_rpc_with_explicit_nodes_leaves_coverage_none(
+    client, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-45: when WarmImage is refused before streaming probes (even with explicit nodes=256),
+    ``coverage`` stays None and ``error`` carries the typed RPC error."""
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template
+
+    async def ready(_img: str, **_kw):
+        return ImageStatus(
+            rootfs_image=ALPINE,
+            template=Template(name="harbor-c1-m512-der", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.READY,
+        )
+
+    async def refuse_warm(*_a, **_kw):
+        raise InvalidArgumentError("256 nodes x 2 probes exceeds cap")
+
+    monkeypatch.setattr(client, "image_status", ready)
+    monkeypatch.setattr(client, "warm_image", refuse_warm)
+    report = await warm_dataset(
+        client,
+        {A: ["a"]},
+        selector={"pool": "a"},
+        nodes=256,
+        probes_per_node=0,
+        poll_interval=0.01,
+    )
+    assert not report.ok
+    assert report.images[0].coverage is None
+    assert report.images[0].error == "InvalidArgumentError: 256 nodes x 2 probes exceeds cap"
+
+
+async def test_warm_dataset_warm_rpc_error_after_streaming_keeps_rpc_error(
+    client, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-45: when WarmImage fails after streaming probes covering all nodes, ``error`` still
+    reports the RPC exception alongside any undeleted probes."""
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template, WarmProbe
+
+    async def ready(_img: str, **_kw):
+        return ImageStatus(
+            rootfs_image=ALPINE,
+            template=Template(name="harbor-c1-m512-der", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.READY,
+        )
+
+    async def stream_then_fail(*_a, **kw):
+        cb = kw["on_probe"]
+        cb(WarmProbe(id="p-0", round=1, node="n0", duration=0.01))
+        cb(WarmProbe(id="p-1", round=1, node="n1", duration=0.01))
+        raise FailedPreconditionError("boom")
+
+    monkeypatch.setattr(client, "image_status", ready)
+    monkeypatch.setattr(client, "warm_image", stream_then_fail)
+    report = await warm_dataset(
+        client,
+        {A: ["a"]},
+        selector={"pool": "a"},
+        nodes=2,
+        poll_interval=0.01,
+    )
+    assert not report.ok
+    assert "FailedPreconditionError: boom" in report.images[0].error
+    assert "2 probe environment(s) not deleted" in report.images[0].error
+
+
+async def test_warm_dataset_golden_timeout_is_wall_clock_not_reset_by_progress(
+    client, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-45: ``golden_timeout`` is a total poll budget for Harbor and is not extended when
+    another target settles partway through."""
+    import time
+
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template
+
+    t0 = time.monotonic()
+
+    async def status_fn(img: str, **kw):
+        tmpl = kw.get("template_name") or "default"
+        if not kw.get("ensure") and img == ALPINE and time.monotonic() - t0 >= 0.12:
+            return ImageStatus(
+                rootfs_image=ALPINE,
+                template=Template(name=f"{tmpl}-a", atespace="ate-env"),
+                template_exists=True,
+                golden=GoldenSnapshotState.READY,
+            )
+        return ImageStatus(
+            rootfs_image=ALPINE,
+            template=Template(name=f"{tmpl}-p", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.PENDING,
+        )
+
+    async def ok_warm(*_a, **_kw):
+        from ate_env_rl.types import WarmImageCoverage
+        return WarmImageCoverage(nodes=("n0",), wanted=1, probes=1, failed=0, rounds=1, complete=True)
+
+    monkeypatch.setattr(client, "image_status", status_fn)
+    monkeypatch.setattr(client, "warm_image", ok_warm)
+    report = await warm_dataset(
+        client,
+        {A: ["a"], B: ["b"]},
+        selector={"pool": "a"},
+        nodes=1,
+        golden_timeout=0.22,
+        poll_interval=0.02,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.34, f"golden_timeout was reset by target A progress (elapsed={elapsed:.3f}s)"
+    by_img = {w.image: w for w in report.images}
+    assert by_img[ALPINE].golden == "READY"
+    assert by_img[OTHER].golden == "TIMEOUT"
+
+
+async def test_warm_dataset_golden_timeout_is_per_pair_when_targets_exceed_parallel(
+    client, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-45: with more targets than ``parallel``, each pair gets its own ``golden_timeout``
+    starting when it acquires a ``--parallel`` slot (matching integrations/harbor/README.md)."""
+    import time
+
+    from ate_env_rl.types import (
+        GoldenSnapshotState,
+        ImageStatus,
+        Template,
+        WarmImageCoverage,
+    )
+
+    third_img = "gcr.io/project/third@sha256:" + "3" * 64
+    c_target = ("t-c", third_img)
+    first_poll: dict[str, float] = {}
+    settled: set[str] = set()
+    max_active_polls = 0
+
+    async def status_fn(img: str, **kw):
+        nonlocal max_active_polls
+        tmpl = kw.get("template_name") or "default"
+        if not kw.get("ensure"):
+            now = time.monotonic()
+            start = first_poll.setdefault(img, now)
+            active_now = len(set(first_poll) - settled)
+            max_active_polls = max(max_active_polls, active_now)
+            if now - start >= 0.08:
+                settled.add(img)
+                return ImageStatus(
+                    rootfs_image=img,
+                    template=Template(name=f"{tmpl}-ok", atespace="ate-env"),
+                    template_exists=True,
+                    golden=GoldenSnapshotState.READY,
+                )
+        return ImageStatus(
+            rootfs_image=img,
+            template=Template(name=f"{tmpl}-p", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.PENDING,
+        )
+
+    async def ok_warm(*_a, **_kw):
+        return WarmImageCoverage(nodes=("n0",), wanted=1, probes=1, failed=0, rounds=1, complete=True)
+
+    monkeypatch.setattr(client, "image_status", status_fn)
+    monkeypatch.setattr(client, "warm_image", ok_warm)
+    t0 = time.monotonic()
+    report = await warm_dataset(
+        client,
+        {A: ["a"], B: ["b"], c_target: ["c"]},
+        selector={"pool": "a"},
+        nodes=1,
+        parallel=1,
+        golden_timeout=0.18,
+        poll_interval=0.02,
+    )
+    elapsed = time.monotonic() - t0
+    assert max_active_polls == 1, f"expected parallel=1 to poll 1 target at a time, saw {max_active_polls}"
+    assert elapsed >= 0.22, f"total poll time ({elapsed:.3f}s) must exceed golden_timeout (0.18s) to prove per-slot deadlines"
+    assert report.ok
+    assert [w.golden for w in report.images] == ["READY", "READY", "READY"]

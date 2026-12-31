@@ -2378,3 +2378,169 @@ async def test_handle_exec_span_output_resumes(
     assert "ate_env_client.shell" not in names
     (span,) = names["ate_env_client.exec"]
     assert span.attributes.get("ate_env.output_resumes") == want
+
+
+@pytest.mark.parametrize("sync", [True, False], ids=["exec", "exec_async"])
+@pytest.mark.parametrize("case", ["probe_timed_out", "budget_exhausted_exit0"])
+async def test_issue18_probe_timeout_does_not_leak_command_or_output_to_spans_or_trace(
+    spans, monkeypatch, tmp_path, sync, case
+):
+    """Issue #18 / AC-18 / AC-3: a timed-out readiness probe raises CommandTimeoutError
+    after the exec span exits so command text, secrets, stdout, and stderr never leak
+    into OTel span events, status.description, attributes, or trace.jsonl err; the span
+    uses the pre-probe start_time and emits ate_env.first_command=true at most once."""
+    import asyncio
+    import time
+
+    from ate_env_rl.errors import CommandTimeoutError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    trace_path = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("ENV_BENCH_MODE", "trace")
+    monkeypatch.setenv("ENV_BENCH_TRACE_PATH", str(trace_path))
+
+    # tracer_from_config wraps the real OTel tracer in TraceTapTracer when ENV_BENCH_MODE=trace.
+    tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+
+    attempt = 0
+
+    class _ProbeRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            nonlocal attempt
+            if command == "true":
+                attempt += 1
+                if attempt == 1:
+                    if case == "probe_timed_out":
+                        time.sleep(0.03)
+                        return ExecResult(
+                            exit_code=None,
+                            stdout="SECRET_STDOUT",
+                            stderr="SECRET_STDERR",
+                            duration_s=0.03,
+                            timed_out=True,
+                        )
+                    time.sleep(0.05)
+                    return ExecResult(
+                        exit_code=0,
+                        stdout="SECRET_STDOUT",
+                        stderr="SECRET_STDERR",
+                        duration_s=0.05,
+                        timed_out=False,
+                    )
+                return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+            return ExecResult(exit_code=0, stdout="ok", stderr="", duration_s=0.001)
+
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            nonlocal attempt
+            if command == "true":
+                attempt += 1
+                if attempt == 1:
+                    if case == "probe_timed_out":
+                        await asyncio.sleep(0.03)
+                        return ExecResult(
+                            exit_code=None,
+                            stdout="SECRET_STDOUT",
+                            stderr="SECRET_STDERR",
+                            duration_s=0.03,
+                            timed_out=True,
+                        )
+                    await asyncio.sleep(0.05)
+                    return ExecResult(
+                        exit_code=0,
+                        stdout="SECRET_STDOUT",
+                        stderr="SECRET_STDERR",
+                        duration_s=0.05,
+                        timed_out=False,
+                    )
+                return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+            return ExecResult(exit_code=0, stdout="ok", stderr="", duration_s=0.001)
+
+    handle = SandboxHandle(
+        sandbox_id="sb-secret-leak",
+        endpoint="http://fake",
+        task=Task(id="t-secret", image="img"),
+        run_id="run-secret",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_ProbeRuntime(),  # type: ignore[arg-type]
+        tracer=tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+
+    secret_cmd = "API_KEY=SECRET_TOKEN cmd --arg=SECRET_ARG"
+    timeout_s = 0.5 if case == "probe_timed_out" else 0.02
+
+    with pytest.raises(CommandTimeoutError) as exc_info:
+        if sync:
+            handle.exec(secret_cmd, timeout_s=timeout_s)
+        else:
+            await handle.exec_async(secret_cmd, timeout_s=timeout_s)
+
+    assert exc_info.value.result is not None
+    assert exc_info.value.result.timed_out is True
+
+    # Retry succeeds and must NOT emit a second ate_env.first_command=true span.
+    if sync:
+        handle.exec("echo ok", timeout_s=5.0)
+    else:
+        await handle.exec_async("echo ok", timeout_s=5.0)
+
+    exec_spans = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+    assert len(exec_spans) == 2
+    timeout_span, retry_span = exec_spans
+
+    # Blocking AC-18 checks: no span events, no secret/output anywhere on OTel span.
+    assert len(timeout_span.events) == 0
+    assert timeout_span.status.status_code.name == "ERROR"
+    assert timeout_span.status.description == "command timed out"
+    attrs = dict(timeout_span.attributes)
+    assert attrs["ate_env.command.executable"] == "cmd"
+    assert attrs["ate_env.timed_out"] is True
+    assert attrs["ate_env.fault.tier"] == "tier2_policy"
+    assert attrs["ate_env.fault.category"] == "command_timeout"
+    assert attrs.get("ate_env.first_command") is True
+    assert "ate_env.first_command" not in dict(retry_span.attributes)
+
+    serialized_attrs = json.dumps(attrs)
+    for forbidden in ("SECRET_TOKEN", "SECRET_ARG", "SECRET_STDOUT", "SECRET_STDERR"):
+        assert forbidden not in (timeout_span.status.description or "")
+        assert forbidden not in serialized_attrs
+
+    # Pre-probe start_time gives real probe duration on OTel span and trace.jsonl.
+    assert (timeout_span.end_time - timeout_span.start_time) >= 15_000_000
+
+    trace_lines = [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
+    assert len(trace_lines) == 2
+    timeout_rec = trace_lines[0]
+    assert timeout_rec["ok"] is False
+    assert timeout_rec["err"] == "command timed out"
+    assert timeout_rec["dur_ms"] >= 15.0
+    for forbidden in ("SECRET_TOKEN", "SECRET_ARG", "SECRET_STDOUT", "SECRET_STDERR"):
+        assert forbidden not in (timeout_rec.get("err") or "")
+
+    # check=False probe timeout leaves real OTel span status UNSET with zero events.
+    spans.clear()
+    attempt = 0
+    h_nocheck = SandboxHandle(
+        sandbox_id="sb-nocheck-otel",
+        endpoint="http://fake",
+        task=Task(id="t-nocheck", image="img"),
+        run_id="run-secret",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_ProbeRuntime(),  # type: ignore[arg-type]
+        tracer=tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    res_nc = (
+        h_nocheck.exec(secret_cmd, timeout_s=timeout_s, check=False)
+        if sync
+        else await h_nocheck.exec_async(secret_cmd, timeout_s=timeout_s, check=False)
+    )
+    assert res_nc.timed_out is True
+    (nc_span,) = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+    assert nc_span.status.status_code.name == "UNSET"
+    assert len(nc_span.events) == 0
+    assert dict(nc_span.attributes)["ate_env.timed_out"] is True
+    assert "ate_env.fault.tier" not in dict(nc_span.attributes)

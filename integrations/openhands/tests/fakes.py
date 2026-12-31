@@ -23,7 +23,10 @@ of range, and, with ``api_token``, 401 for a request without the bearer in
 X-Env-Authorization or Authorization, which it removes before it forwards. A
 WebSocket upgrade can instead carry a port capability as ``Authorization:
 Basic`` with the user ``ate-env-capability``; the proxy checks it for the
-environment port and never forwards it.
+environment port and never forwards it. With ``features`` set, GetServerInfo
+answers them; ``port_capability_mint`` makes MintPortCapability return v2
+capabilities that the proxy accepts while ``api_token`` is the token they
+were minted with.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import hashlib
 import hmac
 import http.client
 import re
+import secrets
 import socket
 import ssl
 import threading
@@ -48,6 +52,7 @@ import grpc.aio
 from ate_env_rl import EnvironmentStatus
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc
 from ate_env_rl.loop_runner import LoopRunner
+from google.protobuf.timestamp_pb2 import Timestamp
 
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_TEMPLATE = "default-template"
@@ -69,6 +74,12 @@ class FakeAteEnv:
     gets: int = 0  # GetEnvironment calls
     get_delay: float = 0.0  # GetEnvironment answers this many seconds late
     get_code: grpc.StatusCode | None = None  # abort GetEnvironment with this status
+    probes: int = 0  # ProbeEnvironment calls
+    probe_deadlines: list[float | None] = field(default_factory=list)
+    probe_delay: float = 0.0  # ProbeEnvironment answers this many seconds late
+    probe_code: grpc.StatusCode | None = None  # abort ProbeEnvironment with this status
+    probe_unimplemented: bool = False  # abort ProbeEnvironment with UNIMPLEMENTED
+    _uid_seq: int = 0  # monotonic counter for generated uid and guest_boot_id
     api_token: str | None = None  # the proxy requires this bearer when set
     # answer every proxy request with this: (status, body) or (status, body, headers)
     refuse: tuple[int, str] | tuple[int, str, dict[str, str]] | None = None
@@ -78,7 +89,13 @@ class FakeAteEnv:
     wakes: int = 0
     proxied: list[dict] = field(default_factory=list)
     received: list[dict] = field(default_factory=list)  # each request as the proxy got it
+    grpc_auth: list[tuple[str, list[str]]] = field(default_factory=list)
     client_subjects: list[dict] = field(default_factory=list)  # client certificates, with client_ca
+    features: list[str] | None = None  # GetServerInfo features; None answers UNIMPLEMENTED
+    server_info_code: grpc.StatusCode | None = None  # abort GetServerInfo with this status
+    mint_code: grpc.StatusCode | None = None  # abort MintPortCapability with this status
+    mints: list[dict] = field(default_factory=list)  # each MintPortCapability request
+    minted: dict[str, dict] = field(default_factory=dict)  # capability -> target, expiry, token
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def env_pb(self, env_id: str) -> env_pb2.Environment:
@@ -119,12 +136,16 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
 
     def _register(self, request) -> None:
+        self.state._uid_seq += 1
+        seq = self.state._uid_seq
         self.state.envs[request.id] = {
             "atespace": request.atespace or DEFAULT_ATESPACE,
             "template": request.template.name or DEFAULT_TEMPLATE,
             "template_atespace": request.template.atespace or DEFAULT_ATESPACE,
             "status": self.state.new_status if self.state.new_status is not None
             else int(EnvironmentStatus.RUNNING),
+            "uid": f"uid-{seq}",
+            "guest_boot_id": f"{seq:032x}",
         }
 
     async def GetEnvironment(self, request, context):
@@ -137,12 +158,89 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(grpc.StatusCode.NOT_FOUND, "no such env")
         return env_pb2.GetEnvironmentResponse(environment=self.state.env_pb(request.id))
 
+    async def ProbeEnvironment(self, request, context):
+        self.state.probes += 1
+        self.state.probe_deadlines.append(context.time_remaining())
+        if self.state.probe_delay:
+            await asyncio.sleep(self.state.probe_delay)
+        if self.state.probe_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "ProbeEnvironment not implemented")
+        if self.state.probe_code is not None:
+            await context.abort(self.state.probe_code, "probe failed")
+        if not request.id:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id is required")
+        e = self.state.envs.get(request.id)
+        if e is None or (request.atespace and e["atespace"] != request.atespace):
+            await context.abort(grpc.StatusCode.NOT_FOUND, "no such env")
+        status = e["status"]
+        crash_reason = e.get("crash_reason", "") if status == int(EnvironmentStatus.CRASHED) else ""
+        guest = e.get("guest_probe")
+        if guest is None:
+            guest = (
+                env_pb2.GUEST_PROBE_REACHABLE
+                if status == int(EnvironmentStatus.RUNNING)
+                else env_pb2.GUEST_PROBE_NOT_PROBED
+            )
+        boot_id = (
+            e.get("guest_boot_id", "")
+            if guest == env_pb2.GUEST_PROBE_REACHABLE
+            else ""
+        )
+        return env_pb2.ProbeEnvironmentResponse(
+            status=status,
+            crash_reason=crash_reason,
+            guest=guest,
+            uid=e.get("uid", ""),
+            guest_boot_id=boot_id,
+        )
+
     async def SuspendEnvironment(self, request, context):
         if request.id not in self.state.envs:
             await context.abort(grpc.StatusCode.NOT_FOUND, "no such env")
         self.state.suspends.append(request.id)
         self.state.envs[request.id]["status"] = int(EnvironmentStatus.SUSPENDED)
         return env_pb2.SuspendEnvironmentResponse()
+
+    async def GetServerInfo(self, request, context):
+        if self.state.server_info_code is not None:
+            await context.abort(self.state.server_info_code, "server info failed")
+        if self.state.features is None:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "GetServerInfo not implemented")
+        return env_pb2.GetServerInfoResponse(server="fake", features=self.state.features)
+
+    async def MintPortCapability(self, request, context):
+        """Mints as ate-env-api does: TTL checks, one hour by default, and a capability
+        bound to the bearer token of the call or to the client certificate."""
+        s = self.state
+        bearer = dict(context.invocation_metadata()).get("authorization", "")
+        token = bearer.removeprefix("Bearer ") or None
+        names = context.auth_context().get("x509_common_name", [])
+        client_cn = names[0].decode() if names else None
+        has_ttl = request.HasField("time_to_live")
+        ttl = request.time_to_live
+        s.mints.append({
+            "id": request.id,
+            "atespace": request.atespace,
+            "port": request.port,
+            "ttl": ttl.ToTimedelta().total_seconds() if has_ttl else None,
+            "token": token,
+            "client_cn": client_cn,
+        })
+        seconds = ttl.seconds if has_ttl and (ttl.seconds or ttl.nanos) else 3600
+        if ttl.nanos or not 60 <= seconds <= 604500:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                                "time_to_live must be whole seconds from 60 to 604500")
+        if s.mint_code is not None:  # after the argument checks, as ate-env-api
+            await context.abort(s.mint_code, "mint refused")
+        expiry = int(time.time()) + seconds
+        principal = "token:static" if token else f"mtls:{client_cn}"
+        encoded = base64.urlsafe_b64encode(principal.encode()).decode().rstrip("=")
+        capability = f"v2.{expiry}.k1.{encoded}.{secrets.token_hex(32)}"
+        s.minted[capability] = {"atespace": request.atespace or DEFAULT_ATESPACE,
+                                "id": request.id, "port": request.port,
+                                "expiry": expiry, "token": token}
+        return env_pb2.MintPortCapabilityResponse(capability=capability,
+                                                  expire_time=Timestamp(seconds=expiry))
 
     async def DeleteEnvironment(self, request, context):
         self.state.deletes.append(request.id)
@@ -178,8 +276,19 @@ def _capability(authorization: str | None) -> str | None:
     return capability if user == "ate-env-capability" else None
 
 
-def _capability_ok(token: str, capability: str, atespace: str, env_id: str, port: int) -> bool:
-    """Checks a port capability the way ate-env-api's port proxy does."""
+def _capability_ok(state: FakeAteEnv, capability: str, atespace: str, env_id: str,
+                   port: int) -> bool:
+    """Checks a port capability the way ate-env-api's port proxy does.
+
+    A v2 capability minted with a bearer token passes while ``state.api_token``
+    is that token, as a token rotation revokes it (CA-78).
+    """
+    token = state.api_token
+    if capability.startswith("v2."):
+        minted = state.minted.get(capability)
+        return (minted is not None and minted["token"] in (None, token)
+                and (minted["atespace"], minted["id"], minted["port"]) == (atespace, env_id, port)
+                and minted["expiry"] > time.time())
     version, _, rest = capability.partition(".")
     expiry, _, mac = rest.partition(".")
     if version != "v1" or not expiry.isdigit():
@@ -243,7 +352,7 @@ def _handler(state: FakeAteEnv):
                     ok = given == want
                 elif capability is not None:
                     ok = (self.headers.get("Upgrade", "").lower() == "websocket"
-                          and _capability_ok(state.api_token, capability, atespace, env_id, port))
+                          and _capability_ok(state, capability, atespace, env_id, port))
                 else:
                     drop.add("authorization")
                     ok = self.headers.get("Authorization") == want
@@ -344,12 +453,27 @@ class _QuietServer(ThreadingHTTPServer):
         pass  # a failed TLS handshake is a test's expected outcome
 
 
+class _RecordGrpcAuthInterceptor(grpc.aio.ServerInterceptor):
+    def __init__(self, state: FakeAteEnv) -> None:
+        self._state = state
+
+    async def intercept_service(self, continuation, handler_call_details):
+        vals = [
+            v
+            for k, v in (handler_call_details.invocation_metadata or ())
+            if k == "authorization"
+        ]
+        self._state.grpc_auth.append((handler_call_details.method, vals))
+        return await continuation(handler_call_details)
+
+
 @contextlib.contextmanager
 def serve(
     state: FakeAteEnv | None = None,
     tls: tuple[str, str] | None = None,
     proxy_tls: tuple[str, str] | None = None,
     client_ca: str | None = None,
+    grpc_client_ca: str | None = None,
 ) -> Iterator[tuple[str, FakeAteEnv]]:
     """Run the fake API (gRPC) and port proxy (HTTP) on one loopback port each.
 
@@ -357,20 +481,26 @@ def serve(
     ``tls`` (the paths of a PEM certificate and its key), both serve TLS and
     both URLs are ``https://``. ``proxy_tls`` gives the proxy another
     certificate. With ``client_ca``, the proxy requires a client certificate
-    from that CA and records its subject in ``state.client_subjects``.
+    from that CA and records its subject in ``state.client_subjects``. With
+    ``grpc_client_ca``, gRPC requires a client certificate from that CA.
     """
     proxy_tls = proxy_tls or tls
     state = state or FakeAteEnv()
     runner = LoopRunner(name="fake-ate-env")
 
     async def start():
-        server = grpc.aio.server()
+        server = grpc.aio.server(interceptors=[_RecordGrpcAuthInterceptor(state)])
         env_pb2_grpc.add_EnvironmentServiceServicer_to_server(FakeEnvironmentService(state), server)
         if tls is None:
             port = server.add_insecure_port("127.0.0.1:0")
         else:
             cert, key = (open(path, "rb").read() for path in tls)
-            creds = grpc.ssl_server_credentials(((key, cert),))
+            if grpc_client_ca is None:
+                creds = grpc.ssl_server_credentials(((key, cert),))
+            else:
+                creds = grpc.ssl_server_credentials(
+                    ((key, cert),), root_certificates=open(grpc_client_ca, "rb").read(),
+                    require_client_auth=True)
             port = server.add_secure_port("127.0.0.1:0", creds)
         await server.start()
         return server, port

@@ -105,7 +105,7 @@ Request-path zoom:
 
 | Path | What it is |
 |---|---|
-| [`cmd/ate-env`](./cmd/ate-env) | CLI: create, get, suspend and delete environments, run commands, move files, and print the Kubernetes and Substrate manifests. |
+| [`cmd/ate-env`](./cmd/ate-env) | CLI: create, get, suspend, fork and delete environments, manage named snapshots, run commands, move files, and print the Kubernetes and Substrate manifests. |
 | [`cmd/ate-env-api`](./cmd/ate-env-api) | The API service: environment lifecycle, guest calls, MCP and the port proxy. |
 | [`cmd/ate-env-guest`](./cmd/ate-env-guest), [`guest/`](./guest) | The daemon inside each environment (a PID 1 init with sidecar supervision) and its services: `guest/process` and `guest/filesystem`. |
 | [`cmd/ate-env-reporter`](./cmd/ate-env-reporter) | The fleet inventory reporter: on an interval it writes one cluster's snapshot (atespaces, templates, tags, workers, actors, WorkerPools and `ate-env-api` Deployments, the schema of `internal/inventory`) to a Cloud Storage bucket or a directory. It reads the control plane and the Kubernetes API and writes nothing to the cluster. |
@@ -239,7 +239,8 @@ $ ate-env suspend dev1
 $ ate-env delete dev1
 ```
 
-`ate-env manifest` prints the Kubernetes and Substrate manifests of a deployment. `ate-env --help`
+`ate-env snapshot` manages named snapshots, and `ate-env manifest` prints the Kubernetes and
+Substrate manifests of a deployment. `ate-env --help`
 lists the commands; [docs/cli.md](./docs/cli.md) has the reserved names and the full help text.
 
 ## API
@@ -249,7 +250,7 @@ listener. [docs/api.md](./docs/api.md) describes each RPC.
 
 | Service | Definition | RPCs |
 |---|---|---|
-| `EnvironmentService` | [`env.proto`](./proto/ateenv/v1alpha/env.proto) | Lifecycle: `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, `SuspendEnvironment`, `DeleteEnvironment`, `ForkEnvironment`, `SetEnvironmentTimeToLive`. Images and placement: `GetImageStatus`, `EnsureImageTemplate`, `ListPlacementDomains`, `WarmImage`. Egress: `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress`. Server: `GetServerInfo`. |
+| `EnvironmentService` | [`env.proto`](./proto/ateenv/v1alpha/env.proto) | Lifecycle: `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, `ProbeEnvironment`, `SuspendEnvironment`, `DeleteEnvironment`, `ForkEnvironment`, `SetEnvironmentTimeToLive`. Snapshots: `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, `SetSnapshotTimeToLive`. Images and placement: `GetImageStatus`, `EnsureImageTemplate`, `ListPlacementDomains`, `WarmImage`, `CheckImagePull`. Egress: `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress`. Server: `GetServerInfo`. Port proxy: `MintPortCapability`. |
 | `ProcessService` | [`guest.proto`](./proto/ateenv/v1alpha/guest.proto) | `StartProcess`, `GetProcess`, `StreamProcessOutput`, `WriteProcessInput`, `SignalProcess`, `ResizeProcess`. |
 | `FileSystemService` | [`guest.proto`](./proto/ateenv/v1alpha/guest.proto) | `ReadFile`, `WriteFile`. |
 
@@ -289,6 +290,7 @@ it.
 | [`examples/openhands`](./examples/openhands/README.md) | OpenHands agents and tools on the agent-server that a runtime layer mounts into any task image, through `integrations/openhands`. |
 | [`examples/Qwen3-1.7B-verl`](./examples/Qwen3-1.7B-verl/README.md) | Agentic GRPO on MATH with verl `fully_async_policy`: the model writes Python that runs in an environment through a verl tool. Trainer and rollouts on separate GPU nodes. |
 | [`examples/verl_swebench`](./examples/verl_swebench/README.md) | A GRPO-style asynchronous rollout loop on Ray that grades SWE-bench candidate patches in environments with the `ate_env_rl` client and its SWE-bench adapter. |
+| [`examples/gpu-rl-eval`](./examples/gpu-rl-eval/README.md) | Two-episode GPU RL evaluation loops on unmodified RSI-bench (`tasks/improve-pdhg`) and MLE-bench images using `ate_env_rl` and `ROOTFS` suspend/resume on a 1-GPU `WorkerPool`. |
 
 ## Integrations
 

@@ -20,28 +20,61 @@ import collections
 import concurrent.futures
 import contextvars
 import dataclasses
+import hashlib
+import inspect
 import logging
 import os
+import secrets
 import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import grpc
 
-from .backend.base import BackendDriver, _accepts_kwarg
+from ._pool_limiter import PoolRunningLimiter, format_placement_pool, resolve_pool_limit
+from ._preflight_checks import (
+    DEFAULT_UNPACK_FACTOR,
+    build_disk_checks,
+    build_pull_targets,
+    capture_preflight_domains,
+    filter_derived_images,
+    validate_preflight_report_options,
+)
+from .backend.base import BackendDriver, _accepts_kwarg, _validate_source_snapshot
 from .backend.mock import MockBackendDriver
 from .backend.substrate import SubstrateBackendDriver
-from .config import ALLOWED_BACKENDS, FleetConfig, TracerConfig, ValidationError
-from .errors import PreflightError, RpcError, SandboxStartError
+from .client import _snapshot_ttl_timedelta
+from .config import (
+    _DNS1123_LABEL,
+    ALLOWED_BACKENDS,
+    FLEET_OWNER_LABEL,
+    FLEET_RUN_ID_LABEL,
+    MAX_TIME_TO_LIVE_S,
+    FleetConfig,
+    TracerConfig,
+    ValidationError,
+    _validate_server_labels,
+    validate_custom_fleet_labels,
+)
+from .errors import (
+    START_FAILURE_NO_CAPACITY,
+    NotFoundError,
+    PreflightError,
+    RpcError,
+    SandboxProtocolError,
+    SandboxStartError,
+)
 from .faults import FAULT_PHASE_BEFORE_EPISODE
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
 from .preflight import PreflightCoverage
 from .runtime.base import RuntimeGuestHook
+from .runtime.substrate_env_client import SubstrateEnvClientRuntime
 from .sizing import plan_replicas
 from .sources import FieldSpec, TaskSource, to_tasks
 from .strategies import STRATEGIES
@@ -57,12 +90,16 @@ from .telemetry.trace_recorder import (
 from .types import (
     DataPlaneEndpoint,
     EgressPolicy,
+    FleetForkResult,
     FleetPlan,
     PlanEntry,
     PoolReadiness,
     PreflightCheck,
     PreflightReport,
     RawSandboxInstance,
+    SnapshotInfo,
+    SnapshotPage,
+    SnapshotPoolKey,
     Task,
     TeardownReport,
     _egress_policy_key,
@@ -74,8 +111,22 @@ logger = logging.getLogger("ate_env_rl.fleet")
 # Warn when 3 * N / time_to_live_s exceeds half the default single-replica 50 QPS store limit.
 TTL_WARN_WRITES_PER_SECOND: float = 25.0
 
-# A warm pool of the fleet: an image and an egress policy key (FL-22).
-_Pool = tuple[str, "EgressPolicy | None"]
+# Matches internal/apiservice.MaxForkCount for pre-RPC pool-slot reservation.
+_MAX_FORK_COUNT = 64
+
+# A warm pool of the fleet: an image or SnapshotPoolKey and an egress policy key (FL-22, FL-86).
+_PoolKey = str | SnapshotPoolKey
+_Pool = tuple[_PoolKey, "EgressPolicy | None"]
+_TaskSnapshotKey = tuple[str, str, "str | None"]
+
+
+class _InFlightTaskSnapshot:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: SnapshotInfo | None = None
+        self.error: BaseException | None = None
 
 
 class _ExitHooks:
@@ -209,6 +260,173 @@ def _egress_kwargs(policy: EgressPolicy | None) -> dict[str, Any]:
     return {"egress_policy": policy}
 
 
+def _snapshot_kwargs(source_snapshot: str | None) -> dict[str, Any]:
+    """The ``source_snapshot`` keyword of a driver call, omitted when None (FL-81, FL-86)."""
+    if source_snapshot is None:
+        return {}
+    return {"source_snapshot": source_snapshot}
+
+
+_MAX_SNAPSHOT_TTL = timedelta(seconds=MAX_TIME_TO_LIVE_S)
+
+
+def _require_source_snapshot_support(
+    backend: Any, fn: Any, source_snapshot: str | None
+) -> None:
+    if source_snapshot is not None and not _accepts_kwarg(fn, "source_snapshot"):
+        raise NotImplementedError(
+            f"{type(backend).__name__} does not support source_snapshot"
+        )
+
+
+def _require_snapshot_pool_resize_support(
+    backend: Any, resize_fn: Any, fallback_fn: Any, source_snapshot: str
+) -> None:
+    if (
+        getattr(resize_fn, "__func__", None) is not BackendDriver.resize_pool
+        and _accepts_kwarg(resize_fn, "source_snapshot")
+    ):
+        return
+    _require_source_snapshot_support(backend, fallback_fn, source_snapshot)
+
+
+def _reject_snapshot_pool_keys(images: Iterable[Any]) -> list[Any]:
+    items = list(images)
+    for img in items:
+        if isinstance(img, SnapshotPoolKey):
+            raise ValidationError(
+                f"warm_images does not accept SnapshotPoolKey ({img!r}); "
+                "use set_pool_replicas instead"
+            )
+    return items
+
+
+def _validate_snapshot_ttl(value: Any) -> None:
+    if value is None:
+        return
+    try:
+        delta = _snapshot_ttl_timedelta("time_to_live", value)
+    except (TypeError, ValueError) as e:
+        raise ValidationError(f"invalid time_to_live: {e}") from e
+    if delta < timedelta(0):
+        raise ValidationError(f"time_to_live must be >= 0, got {delta}")
+    if delta > _MAX_SNAPSHOT_TTL:
+        raise ValidationError(
+            f"time_to_live must be at most {MAX_TIME_TO_LIVE_S:g} seconds, got {delta}"
+        )
+
+
+def _copy_snapshot_info(info: SnapshotInfo) -> SnapshotInfo:
+    """Return a copy of ``info`` with an unaliased ``labels`` dict."""
+    return dataclasses.replace(info, labels=dict(info.labels))
+
+
+def _snapshot_is_expired(info: SnapshotInfo) -> bool:
+    """Return True when ``info.expire_time`` is at or before now (UTC)."""
+    expire_time = info.expire_time
+    if expire_time is None:
+        return False
+    if expire_time.tzinfo is None:
+        expire_time = expire_time.replace(tzinfo=timezone.utc)
+    return expire_time <= datetime.now(timezone.utc)
+
+
+def _default_task_snapshot_name(task: Task) -> str:
+    """Build the default DNS-1123 snapshot name for ``ensure_task_snapshot`` (FL-110)."""
+    raw = f"{task.id}\0{task.image}\0{task.template or ''}".encode()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    return f"task-{digest}-{secrets.token_hex(4)}"
+
+
+def _close_awaitable(value: Any) -> None:
+    close = getattr(value, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            logger.warning("Failed to close unawaited return value", exc_info=True)
+
+
+def _validate_fork_args(
+    source: Any,
+    count: Any,
+    ids: Any,
+    worker_selector: Any,
+    *,
+    id_prefix: Any = None,
+    snapshot_id: Any = None,
+) -> tuple[str | None, str | None, list[str] | None, dict[str, str] | None, int, bool, str]:
+    """Validate and normalize ``fork`` / ``fork_with_snapshot`` arguments (FL-82)."""
+    source_env_id: str | None = None
+    source_snapshot: str | None = None
+    if isinstance(source, SandboxHandle):
+        if source._release_started():
+            raise RuntimeError(
+                f"SandboxHandle {source.sandbox_id!r} is released or releasing"
+            )
+        source_env_id = source.sandbox_id
+        family = repo_family(source.task)
+    elif isinstance(source, str):
+        if not source:
+            raise ValidationError("source snapshot must be a non-empty str")
+        source_snapshot = source
+        family = "unknown"
+    else:
+        raise ValidationError(
+            f"source must be a SandboxHandle or non-empty str, got {type(source).__name__}"
+        )
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValidationError(f"count must be an int, got {type(count).__name__}")
+    id_list: list[str] | None = None
+    if ids is not None:
+        if isinstance(ids, (str, bytes, bytearray, memoryview)) or not isinstance(ids, Sequence):
+            raise ValidationError(
+                f"ids must be a sequence of strings or None, got {type(ids).__name__}"
+            )
+        id_list = []
+        for item in ids:
+            if not isinstance(item, str):
+                raise ValidationError(
+                    f"ids elements must be str, got {type(item).__name__}"
+                )
+            id_list.append(item)
+    selector_copy: dict[str, str] | None = None
+    if worker_selector is not None:
+        if not isinstance(worker_selector, Mapping):
+            raise ValidationError(
+                "worker_selector must map string keys to string values, or be None"
+            )
+        selector_copy = dict(worker_selector)
+        if not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in selector_copy.items()
+        ):
+            raise ValidationError(
+                "worker_selector must map string keys to string values, or be None"
+            )
+    expected_count = len(id_list) if count == 0 and id_list else count
+    valid_count = (
+        1 <= expected_count <= _MAX_FORK_COUNT
+        and (
+            not id_list
+            or (
+                not id_prefix
+                and len(id_list) == expected_count
+                and len(set(id_list)) == expected_count
+            )
+        )
+        and not (source_snapshot is not None and snapshot_id)
+    )
+    return (
+        source_env_id,
+        source_snapshot,
+        id_list,
+        selector_copy,
+        expected_count,
+        valid_count,
+        family,
+    )
+
+
 def _tally_pools(
     tasks: Sequence[Task], tally: dict[_Pool, int], policies: dict[_Pool, EgressPolicy | None],
     default: EgressPolicy | None,
@@ -221,14 +439,16 @@ def _tally_pools(
         policies.setdefault(pool, default if t.egress_policy is None else t.egress_policy)
 
 
-def _readiness_per_image(pools: dict[_Pool, tuple[int | None, int]]) -> dict[str, PoolReadiness]:
-    """One PoolReadiness per image from the (ready, target) of each of its pools.
+def _readiness_per_image(
+    pools: dict[_Pool, tuple[int | None, int]],
+) -> dict[_PoolKey, PoolReadiness]:
+    """One PoolReadiness per pool key from the (ready, target) of each of its pools.
 
     ``ready`` sums each pool's ready count capped at its target, None when
     any pool cannot tell, and ``target`` sums the targets, so ``met`` holds
     only when each pool is met (FL-26).
     """
-    per_image: dict[str, list[tuple[int | None, int]]] = collections.defaultdict(list)
+    per_image: dict[_PoolKey, list[tuple[int | None, int]]] = collections.defaultdict(list)
     for (img, _key), counts in pools.items():
         per_image[img].append(counts)
     out = {}
@@ -295,8 +515,12 @@ class SandboxFleet:
         # Serializes plan recomputation, so concurrent add_tasks calls leave
         # the plan of the last call, which saw every task added before it.
         self._plan_lock = threading.Lock()
-        # Warm replicas last asked for per pool (wait_pools_ready's targets).
+        # Warm replicas last asked for per pool (wait_pools_ready's targets),
+        # plus per-pool write tokens scoped to the current _warm_targets dict
+        # so _restore_warm_target skips concurrent teardown and ABA writes.
         self._warm_targets: dict[_Pool, int] = {}
+        self._warm_target_tokens: dict[_Pool, object] = {}
+        self._warm_target_tokens_owner: dict[_Pool, int] = self._warm_targets
 
         # Telemetry. Either FleetConfig.tracing or observability.enable_tracing
         # turns on tracing for the whole fleet under one service name, so
@@ -334,6 +558,14 @@ class SandboxFleet:
         self._preflight_for: frozenset[str] | None = None
 
         self._active_handles: dict[int, SandboxHandle] = {}
+        self._pool_limiter = PoolRunningLimiter()
+        # Reentrant so teardown() in a signal handler cannot deadlock when the
+        # main thread already holds this lock (FL-6, FL-80, FL-84, FL-110).
+        self._snapshot_lock = threading.RLock()
+        self._owned_snapshots: dict[str, int] = {}
+        self._snapshot_seq = 0
+        self._task_snapshot_cache: dict[_TaskSnapshotKey, SnapshotInfo] = {}
+        self._task_snapshot_inflight: dict[_TaskSnapshotKey, _InFlightTaskSnapshot] = {}
         self._ttl_ready = False
         self._feature_lock = threading.Lock()
         self._in_run_ttl_scope = False
@@ -343,14 +575,18 @@ class SandboxFleet:
         if driver is not None:
             self.backend = driver
         elif self.config.backend == "mock":
-            self.backend = MockBackendDriver(time_to_live_s=self.config.time_to_live_s)
+            self.backend = MockBackendDriver(
+                time_to_live_s=self.config.time_to_live_s,
+                atespace=self.config.tenancy,
+            )
         elif self.config.backend == "substrate":
             token = self.config.auth_token
             self.backend = SubstrateBackendDriver(
                 api_endpoint=self.config.endpoint,
                 atespace=self.config.tenancy,
                 worker_family=self.config.worker_family or "c2",
-                auth_token=token.get_secret_value() if token else None,
+                auth_token=token.get_secret_value() if token is not None else None,
+                auth_token_file=self.config.auth_token_file,
                 image_templates=self.config.image_templates,
                 default_template=self.config.template if self.config.template is not None else "default-template",
                 labels=self.config.labels,
@@ -836,8 +1072,17 @@ class SandboxFleet:
             self.backend.preflight()
             self._ensure_server_features()
 
-    def preflight_report(self, strict: bool = False) -> PreflightReport:
-        """Check the backend and return a PreflightReport (FL-1, FL-2).
+    def preflight_report(
+        self,
+        strict: bool = False,
+        *,
+        check_pull: bool = False,
+        node_disk_budget_bytes: int | Mapping[str, int] | None = None,
+        image_sizes: Mapping[str, int] | None = None,
+        unpack_factor: int | float = DEFAULT_UNPACK_FACTOR,
+        disk_headroom_fraction: int | float | None = None,
+    ) -> PreflightReport:
+        """Check the backend and return a PreflightReport (FL-1, FL-2, FL-101..FL-107).
 
         The ``connectivity`` check is the backend's own preflight (for
         Substrate: ate-env-api answers, accepts the token and answers a get
@@ -846,27 +1091,72 @@ class SandboxFleet:
         the placement domains, follow; when ``label_environments=True`` or
         ``time_to_live_s`` is set, ``labels`` and/or ``time_to_live`` checks
         verify ``GetServerInfo`` support as well (sharing one RPC when both
-        are enabled, FL-63). A failed check is reported, not raised;
+        are enabled, FL-63). For loaded digest-pinned derived images,
+        ``disk`` / ``disk:*`` headroom checks follow, and with
+        ``check_pull=True`` bounded per-repository ``pull`` / ``pull:*``
+        probes run last. A failed check is reported, not raised;
         ``strict=True`` raises PreflightError naming the failed checks.
         ``preflight()``, which ``setup()`` and ``run()`` call, runs the
         connectivity check and any configured server feature checks, raising
         on failure.
 
-        The observer records the call as the phase ``preflight_report``,
-        apart from ``preflight()``'s ``preflight``: ``error`` when
-        ``strict=True`` raises, else ``ok`` (the report carries the failed
-        checks).
+        Arguments are validated before entering the ``preflight_report``
+        observer phase or issuing any RPC. ``SandboxFleet`` calls only the
+        synchronous backend hooks (``preflight_checks`` and
+        ``preflight_pull_checks``); drivers that define only the async hooks
+        (``preflight_checks_async`` or ``preflight_pull_checks_async``) need
+        ``AsyncSandboxFleet``. The observer records the call as the phase
+        ``preflight_report``, apart from ``preflight()``'s ``preflight``:
+        ``error`` when ``strict=True`` raises, else ``ok`` (the report
+        carries the failed checks).
         """
-        images = self._preflight_image_list()
+        opts = validate_preflight_report_options(
+            check_pull=check_pull,
+            node_disk_budget_bytes=node_disk_budget_bytes,
+            image_sizes=image_sizes,
+            unpack_factor=unpack_factor,
+            disk_headroom_fraction=disk_headroom_fraction,
+        )
+        tasks = self.tasks
+        images = list(dict.fromkeys(t.image for t in tasks if not t.template))
+        derived_images = filter_derived_images(images, self.backend)
         with self._obs.phase("preflight_report", backend=self.backend_label):
             checks = [_connectivity_check(self.backend.preflight)]
-            if checks[0].status == "ok" and hasattr(self.backend, "preflight_checks"):
-                checks += self.backend.preflight_checks(images)
-            elif checks[0].status != "ok":
+            connectivity_ok = checks[0].status == "ok"
+            domains = None
+            if connectivity_ok and hasattr(self.backend, "preflight_checks"):
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += self.backend.preflight_checks(images)
+                domains = captured.domains
+            elif not connectivity_ok:
                 checks += _skipped_checks(images, "the connectivity check failed")
-            checks += self._server_feature_preflight_checks(
-                connectivity_ok=(checks[0].status == "ok")
+            checks += self._server_feature_preflight_checks(connectivity_ok=connectivity_ok)
+            checks += build_disk_checks(
+                derived_images,
+                tasks,
+                self.backend,
+                domains,
+                connectivity_ok=connectivity_ok,
+                options=opts,
             )
+            if opts.check_pull and derived_images:
+                if not hasattr(self.backend, "preflight_pull_checks"):
+                    checks.append(
+                        PreflightCheck(
+                            "pull",
+                            "skipped",
+                            f"{type(self.backend).__name__} does not support pull checks",
+                        )
+                    )
+                else:
+                    pull_targets = build_pull_targets(derived_images, self.backend)
+                    if not connectivity_ok:
+                        checks += [
+                            PreflightCheck(t.name, "skipped", "the connectivity check failed")
+                            for t in pull_targets
+                        ]
+                    else:
+                        checks += self.backend.preflight_pull_checks(pull_targets)
             return _report(checks, strict)
 
     def plan(self) -> FleetPlan:
@@ -955,9 +1245,11 @@ class SandboxFleet:
         once; the first error is raised after every image was tried.
         ``wait=False`` backgrounds only each actor's ``suspend()`` on the
         Substrate backend: the call still blocks until every ``create()``
-        returns.
+        returns. Rejects ``SnapshotPoolKey`` with ``ValidationError``; use
+        ``set_pool_replicas`` for snapshot-keyed pools (FL-86).
         """
-        self._warm_pools([(img, self._effective_policy(egress_policy)) for img in images],
+        image_list = _reject_snapshot_pool_keys(images)
+        self._warm_pools([(img, self._effective_policy(egress_policy)) for img in image_list],
                          replicas=replicas, wait=wait)
 
     def _effective_policy(self, policy: EgressPolicy | None) -> EgressPolicy | None:
@@ -1036,67 +1328,168 @@ class SandboxFleet:
         """
         self.warm_images([image], replicas=replicas, wait=wait, egress_policy=egress_policy)
 
-    def set_pool_replicas(self, image: str, replicas: int, wait: bool = True,
+    def set_pool_replicas(self, image: _PoolKey, replicas: int, wait: bool = True,
                           *, egress_policy: EgressPolicy | None = None) -> None:
-        """Size one image's warm pool to exactly ``replicas`` idle sandboxes,
-        up or down, without dropping it (agent-sandbox-rl's
-        ``set_pool_replicas``). Claimed sandboxes are not counted and never
-        touched, so a caller can keep ``held + warm == K`` per image as it
-        acquires. A backend without ``resize_pool`` grows through
+        """Size one image or snapshot warm pool to exactly ``replicas`` idle
+        sandboxes, up or down, without dropping it (agent-sandbox-rl's
+        ``set_pool_replicas``). Pass ``SnapshotPoolKey(source_snapshot)`` to
+        size a snapshot-keyed pool (FL-86). Claimed sandboxes are not counted
+        and never touched, so a caller can keep ``held + warm == K`` per pool
+        as it acquires. A backend without ``resize_pool`` grows through
         ``warm_pool`` and drains through ``unwarm_pool`` when ``replicas`` is 0.
         ``wait`` applies when the pool grows: ``wait=False`` backgrounds only
         each actor's ``suspend()`` on the Substrate backend, and the call still
         blocks until every ``create()`` returns. ``egress_policy`` picks the
-        image's pool of that policy, None the pool of the fleet's default
-        policy or of tasks without one (FL-25, FL-31).
+        pool of that policy, None the pool of the fleet's default policy or of
+        tasks without one (FL-25, FL-31).
         """
         replicas = max(0, int(replicas))
+        source_snapshot: str | None = (
+            image.source_snapshot if isinstance(image, SnapshotPoolKey) else None
+        )
+        if source_snapshot is not None:
+            fallback_fn = self.backend.unwarm_pool if replicas == 0 else self.backend.warm_pool
+            _require_snapshot_pool_resize_support(
+                self.backend, self.backend.resize_pool, fallback_fn, source_snapshot
+            )
         if replicas > 0:
             self._ensure_server_features()
         egress_policy = self._effective_policy(egress_policy)
-        self._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
+        pool: _Pool = (image, _egress_policy_key(egress_policy))
+        prev_target = self._set_warm_target(pool, replicas)
         egress = _egress_kwargs(egress_policy)
-        template_id, rootfs_image = self._ensure_template_for_image(image)
-        with self._obs.phase("warm_pool", backend=self.backend_label, family=repo_family(image)):
+        if source_snapshot is not None:
+            template_id, rootfs_image = "", None
+            family = "unknown"
+        else:
+            assert not isinstance(image, SnapshotPoolKey)
+            template_id, rootfs_image = self._ensure_template_for_image(image)
+            family = repo_family(image)
+        extra = {**egress, **_snapshot_kwargs(source_snapshot)}
+        with self._obs.phase("warm_pool", backend=self.backend_label, family=family):
             try:
+                _require_source_snapshot_support(
+                    self.backend, self.backend.resize_pool, source_snapshot
+                )
                 self.backend.resize_pool(template_id, replicas, wait=wait, rootfs_image=rootfs_image,
-                                         **egress)
+                                         **extra)
             except NotImplementedError:
-                if replicas == 0:
-                    self.backend.unwarm_pool(template_id, rootfs_image=rootfs_image, **egress)
-                else:
-                    logger.warning(
-                        "backend %s has no resize_pool: set_pool_replicas(%s, %d) can grow the "
-                        "pool but cannot shrink it below its current size",
-                        self.backend_label, image, replicas,
-                    )
-                    self.backend.warm_pool(template_id, replicas, wait=wait, rootfs_image=rootfs_image,
-                                           **egress)
+                try:
+                    if replicas == 0:
+                        _require_source_snapshot_support(
+                            self.backend, self.backend.unwarm_pool, source_snapshot
+                        )
+                        self.backend.unwarm_pool(template_id, rootfs_image=rootfs_image, **extra)
+                    else:
+                        _require_source_snapshot_support(
+                            self.backend, self.backend.warm_pool, source_snapshot
+                        )
+                        logger.warning(
+                            "backend %s has no resize_pool: set_pool_replicas(%s, %d) can grow the "
+                            "pool but cannot shrink it below its current size",
+                            self.backend_label, image, replicas,
+                        )
+                        self.backend.warm_pool(
+                            template_id, replicas, wait=wait, rootfs_image=rootfs_image, **extra
+                        )
+                except NotImplementedError:
+                    if source_snapshot is not None:
+                        self._restore_warm_target(pool, expected=replicas, previous=prev_target)
+                    raise
 
-    def unwarm_image(self, image: str, *, egress_policy: EgressPolicy | None = None) -> None:
-        """Drain the image's warm pool of ``egress_policy``, and leave its
-        other pools; None drains the pool of the fleet's default policy or of
-        tasks without one (FL-25, FL-31)."""
+    def unwarm_image(self, image: _PoolKey, *, egress_policy: EgressPolicy | None = None) -> None:
+        """Drain the image or snapshot warm pool of ``egress_policy``, and leave
+        its other pools; None drains the pool of the fleet's default policy or
+        of tasks without one (FL-25, FL-31, FL-86)."""
         egress_policy = self._effective_policy(egress_policy)
-        self._set_warm_targets({(image, _egress_policy_key(egress_policy)): 0})
+        pool: _Pool = (image, _egress_policy_key(egress_policy))
+        if isinstance(image, SnapshotPoolKey):
+            _require_source_snapshot_support(
+                self.backend, self.backend.unwarm_pool, image.source_snapshot
+            )
+            prev_target = self._set_warm_target(pool, 0)
+            try:
+                self.backend.unwarm_pool(
+                    "",
+                    rootfs_image=None,
+                    source_snapshot=image.source_snapshot,
+                    **_egress_kwargs(egress_policy),
+                )
+            except NotImplementedError:
+                self._restore_warm_target(pool, expected=0, previous=prev_target)
+                raise
+            return
+        self._set_warm_targets({pool: 0})
         entry = self._image_to_template.get(image)
         if entry:
             template_id, rootfs_image = entry
             self.backend.unwarm_pool(template_id, rootfs_image=rootfs_image,
                                      **_egress_kwargs(egress_policy))
 
+    def _set_warm_target(
+        self, pool: _Pool, replicas: int
+    ) -> tuple[dict[_Pool, int], int | None, object | None, object]:
+        """Record one pool's target and return a rollback token for ``_restore_warm_target``."""
+        with self._lock:
+            targets = self._warm_targets
+            if self._warm_target_tokens_owner is not targets:
+                self._warm_target_tokens = {}
+                self._warm_target_tokens_owner = targets
+            prev = targets.get(pool)
+            prev_token = self._warm_target_tokens.get(pool)
+            token = object()
+            if replicas > 0:
+                targets[pool] = replicas
+            else:
+                targets.pop(pool, None)
+            self._warm_target_tokens[pool] = token
+            return targets, prev, prev_token, token
+
+    def _restore_warm_target(
+        self,
+        pool: _Pool,
+        *,
+        expected: int,
+        previous: tuple[dict[_Pool, int], int | None, object | None, object],
+    ) -> None:
+        """Restore ``pool`` if no teardown or newer write replaced this update."""
+        owner, prev, prev_token, token = previous
+        wanted = expected if expected > 0 else None
+        with self._lock:
+            if (
+                self._warm_targets is not owner
+                or self._warm_target_tokens_owner is not owner
+                or self._warm_target_tokens.get(pool) is not token
+                or owner.get(pool) != wanted
+            ):
+                return
+            if prev is not None:
+                owner[pool] = prev
+            else:
+                owner.pop(pool, None)
+            if prev_token is not None:
+                self._warm_target_tokens[pool] = prev_token
+            else:
+                self._warm_target_tokens.pop(pool, None)
+
     def _set_warm_targets(self, targets: dict[_Pool, int]) -> None:
         """Record the warm replicas asked for per pool; 0 drops the pool."""
         with self._lock:
+            cur = self._warm_targets
+            if self._warm_target_tokens_owner is not cur:
+                self._warm_target_tokens = {}
+                self._warm_target_tokens_owner = cur
             for pool, rep in targets.items():
                 if rep > 0:
-                    self._warm_targets[pool] = rep
+                    cur[pool] = rep
+                    self._warm_target_tokens[pool] = object()
                 else:
-                    self._warm_targets.pop(pool, None)
+                    cur.pop(pool, None)
+                    self._warm_target_tokens.pop(pool, None)
 
-    def _pool_readiness(self) -> dict[str, PoolReadiness]:
-        """Ready and target counts of every image warmed since the last
-        teardown, summed over the image's pools (FL-26)."""
+    def _pool_readiness(self) -> dict[_PoolKey, PoolReadiness]:
+        """Ready and target counts of every pool key warmed since the last
+        teardown, summed over its egress-policy pools (FL-26, FL-86)."""
         with self._lock:
             targets = dict(self._warm_targets)
         return _readiness_per_image({
@@ -1104,7 +1497,9 @@ class SandboxFleet:
             for (img, key), t in targets.items()
         })
 
-    def wait_pools_ready(self, timeout_s: float, poll_s: float = 0.5) -> dict[str, PoolReadiness]:
+    def wait_pools_ready(
+        self, timeout_s: float, poll_s: float = 0.5
+    ) -> dict[_PoolKey, PoolReadiness]:
         """Wait until each pool of each warmed image holds its target replicas (FL-14, FL-26).
 
         The targets are the replicas the last ``setup``, ``warm_images``,
@@ -1127,10 +1522,11 @@ class SandboxFleet:
                 return readiness
             time.sleep(min(poll_s, remaining))
 
-    def acquired_count(self, image: str, *, egress_policy: EgressPolicy | None = None) -> int:
-        """Sandboxes this fleet has acquired for ``image`` so far, warm or cold,
-        for tasks of ``egress_policy``'s key (None: the fleet's default policy,
-        or tasks without a policy) (FL-25, FL-31).
+    def acquired_count(self, image: _PoolKey, *, egress_policy: EgressPolicy | None = None) -> int:
+        """Sandboxes this fleet has acquired for ``image`` (or a
+        ``SnapshotPoolKey``) so far, warm or cold, for tasks of
+        ``egress_policy``'s key (None: the fleet's default policy, or tasks
+        without a policy) (FL-25, FL-31, FL-86).
 
         A monotonic counter: callers take differences between two reads.
         """
@@ -1138,15 +1534,28 @@ class SandboxFleet:
         with self._lock:
             return self._acquired[(image, key)]
 
-    def _count_acquire(self, task: Task) -> None:
-        pool = (task.image, _egress_policy_key(self._effective_policy(task.egress_policy)))
+    def _count_acquire(self, task: Task, *, source_snapshot: str | None = None) -> None:
+        pool_id: _PoolKey = (
+            SnapshotPoolKey(source_snapshot) if source_snapshot is not None else task.image
+        )
+        pool = (pool_id, _egress_policy_key(self._effective_policy(task.egress_policy)))
         with self._lock:
             self._acquired[pool] += 1
 
-    def pool_size(self, image: str, *, egress_policy: EgressPolicy | None = None) -> int | None:
-        """Idle warm replicas in the image's pool of ``egress_policy`` (None:
-        the pool of the fleet's default policy, or of tasks without a policy);
-        None when the driver cannot tell."""
+    def pool_size(self, image: _PoolKey, *, egress_policy: EgressPolicy | None = None) -> int | None:
+        """Idle warm replicas in the image or snapshot pool of ``egress_policy``
+        (None: the pool of the fleet's default policy, or of tasks without a
+        policy); None when the driver cannot tell (FL-86)."""
+        if isinstance(image, SnapshotPoolKey):
+            pool_size_fn = getattr(self.backend, "pool_size", None)
+            if pool_size_fn is None or not _accepts_kwarg(pool_size_fn, "source_snapshot"):
+                return None
+            return pool_size_fn(
+                "",
+                rootfs_image=None,
+                source_snapshot=image.source_snapshot,
+                **_egress_kwargs(self._effective_policy(egress_policy)),
+            )
         entry = self._image_to_template.get(image)
         if entry is None:
             return 0
@@ -1158,20 +1567,59 @@ class SandboxFleet:
         self,
         task: Task | str | Sequence[Task | str],
         timeout_s: float | None = None,
+        *,
+        source_snapshot: str | None = None,
     ) -> SandboxHandle | list[SandboxHandle]:
         """Acquire one or more live sandboxes bound to tasks.
 
         If a list or tuple of tasks is given, returns a list of SandboxHandle.
-        Otherwise returns a single SandboxHandle.
+        Otherwise returns a single SandboxHandle. Sequence acquires are
+        all-or-nothing (regardless of whether ``max_running_per_pool`` is set):
+        if any acquisition fails or is interrupted, already-acquired handles are
+        released before re-raising. A sequence larger than a pool's
+        ``max_running_per_pool`` cap will time out waiting for a slot and roll
+        back.
+
+        When ``source_snapshot`` is set, each sandbox is created from that
+        snapshot or claimed from its matching snapshot-keyed warm pool,
+        bypassing image-template derivation and image warm pools (FL-81).
         """
+        _validate_source_snapshot(source_snapshot)
         if isinstance(task, (list, tuple)):
-            return [self._acquire_one(t, timeout_s=timeout_s) for t in task]
-        return self._acquire_one(task, timeout_s=timeout_s)
+            acquired: list[SandboxHandle] = []
+            try:
+                for t in task:
+                    acquired.append(
+                        self._acquire_one(
+                            t, timeout_s=timeout_s, **_snapshot_kwargs(source_snapshot)
+                        )
+                    )
+            except BaseException:
+                pending_interrupt: BaseException | None = None
+                for h in acquired:
+                    try:
+                        self.release(h)
+                    except Exception:
+                        logger.warning(
+                            "Failed to release sandbox %s after batch acquire error",
+                            h.sandbox_id,
+                            exc_info=True,
+                        )
+                    except BaseException as interrupt:
+                        if pending_interrupt is None:
+                            pending_interrupt = interrupt
+                if pending_interrupt is not None:
+                    raise pending_interrupt
+                raise
+            return acquired
+        return self._acquire_one(task, timeout_s=timeout_s, **_snapshot_kwargs(source_snapshot))
 
     def _acquire_one(
         self,
         task: Task | str,
         timeout_s: float | None = None,
+        *,
+        source_snapshot: str | None = None,
     ) -> SandboxHandle:
         task_obj: Task
         if isinstance(task, str):
@@ -1189,7 +1637,7 @@ class SandboxFleet:
             metrics.track_fault_operation("acquire") as outer_acquire,
         ):
             try:
-                return self._acquire_task(task_obj, timeout_s)
+                return self._acquire_task(task_obj, timeout_s, **_snapshot_kwargs(source_snapshot))
             except BaseException as exc:
                 if outer_acquire:
                     try:
@@ -1200,7 +1648,235 @@ class SandboxFleet:
                         )
                 raise
 
-    def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
+    def _resolve_worker_selector(self, rootfs_image: str | None) -> dict[str, str] | None:
+        """Resolve the effective worker selector for ``rootfs_image``."""
+        if hasattr(self.backend, "worker_selector_for"):
+            selector = self.backend.worker_selector_for(rootfs_image)
+            return dict(selector) if selector else None
+        merged = dict(self.config.node_selector)
+        if rootfs_image:
+            merged.update(self.config.placement.get(rootfs_image, {}))
+        return merged or None
+
+    def _placement_for_selector(
+        self, selector: Mapping[str, str] | None
+    ) -> tuple[str, int | None]:
+        """Resolve canonical placement pool key and effective running cap for ``selector``."""
+        pool_key = format_placement_pool(selector)
+        limit = resolve_pool_limit(self.config.max_running_per_pool, pool_key, selector)
+        return pool_key, limit
+
+    def _placement_pool_and_limit(self, rootfs_image: str | None) -> tuple[str, int | None]:
+        """Resolve canonical placement pool key and effective running cap for ``rootfs_image``."""
+        return self._placement_for_selector(self._resolve_worker_selector(rootfs_image))
+
+    def _fork_worker_selector(
+        self,
+        source: SandboxHandle | str,
+        worker_selector: dict[str, str] | None,
+    ) -> dict[str, str]:
+        """Resolve the placement selector of forked copies when pool limits are enabled."""
+        if worker_selector:
+            return dict(worker_selector)
+        if isinstance(source, SandboxHandle):
+            if source._worker_selector is not None:
+                return dict(source._worker_selector)
+            rootfs = (
+                None
+                if source.task.template or source.task.image in self.config.image_templates
+                else (source.task.image or None)
+            )
+            return self._resolve_worker_selector(rootfs) or {}
+        # ForkEnvironment from source_snapshot uses an empty selector when unset.
+        return {}
+
+    def _make_handle(
+        self,
+        raw_inst: RawSandboxInstance,
+        task_obj: Task,
+        runtime: RuntimeGuestHook,
+        data_plane: DataPlaneEndpoint | None,
+        *,
+        claim_source: str,
+        pool_lease: int | None,
+        acquire_started_at: float | None,
+        recyclable: bool,
+        worker_selector: dict[str, str] | None,
+    ) -> SandboxHandle:
+        def _on_release(h: SandboxHandle) -> None:
+            with self._pool_limiter._lock:
+                if self._active_handles.get(id(h)) is h:
+                    self._active_handles.pop(id(h), None)
+                self._pool_limiter.release(pool_lease)
+
+        return SandboxHandle(
+            sandbox_id=raw_inst.instance_id,
+            endpoint=data_plane.address if data_plane else raw_inst.endpoint,
+            task=task_obj,
+            run_id=self.run_id,
+            backend=self.backend,
+            runtime=runtime,
+            data_plane=data_plane,
+            default_timeout_s=self.config.step_timeout_s,
+            tracer=self._tracer,
+            claim_source=claim_source,
+            _on_release=_on_release,
+            _acquire_started_at=acquire_started_at,
+            _recyclable=recyclable,
+            _prepare_snapshot_labels=self._prepare_snapshot_labels,
+            _on_snapshot=self._record_snapshot,
+            _worker_selector=worker_selector,
+        )
+
+    def _prepare_snapshot_labels(
+        self, labels: Mapping[str, str] | None, shared: bool
+    ) -> dict[str, str] | None:
+        if labels is not None and not isinstance(labels, Mapping):
+            raise ValidationError(
+                f"labels must be a mapping or None, got {type(labels).__name__}"
+            )
+        copied = dict(labels) if labels is not None else None
+        if self.config.label_environments and not shared:
+            base = copied if copied is not None else {}
+            validate_custom_fleet_labels(base, check_limits=True)
+            assert self._owner is not None
+            return {
+                **base,
+                FLEET_RUN_ID_LABEL: self._run_id,
+                FLEET_OWNER_LABEL: self._owner,
+            }
+        return copied
+
+    def _evict_cached_snapshot_locked(self, name: Any) -> None:
+        if not isinstance(name, str):
+            return
+        stale_keys = [
+            key for key, info in list(self._task_snapshot_cache.items()) if info.id == name
+        ]
+        for key in stale_keys:
+            self._task_snapshot_cache.pop(key, None)
+
+    def _get_cached_task_snapshot_locked(self, key: _TaskSnapshotKey) -> SnapshotInfo | None:
+        """Return an unaliased live cached snapshot, evicting an expired entry.
+
+        Caller must hold ``_snapshot_lock``. Keeps ``_owned_snapshots`` intact
+        so ``teardown()`` still deletes an expired tag the server has not swept.
+        """
+        cached = self._task_snapshot_cache.get(key)
+        if cached is None:
+            return None
+        if _snapshot_is_expired(cached):
+            if self._task_snapshot_cache.get(key) is cached:
+                self._task_snapshot_cache.pop(key, None)
+            return None
+        return _copy_snapshot_info(cached)
+
+    def _cache_task_snapshot_locked(
+        self,
+        key: _TaskSnapshotKey,
+        stored: SnapshotInfo,
+        created_gen: int | None,
+    ) -> None:
+        """Cache ``stored`` while unexpired and still tracked at ``created_gen``."""
+        if (
+            created_gen is not None
+            and isinstance(stored.id, str)
+            and not _snapshot_is_expired(stored)
+            and self._owned_snapshots.get(stored.id) == created_gen
+        ):
+            self._task_snapshot_cache[key] = stored
+
+    def _record_snapshot(self, name: Any, shared: bool) -> None:
+        if not isinstance(name, str):
+            return
+        with self._snapshot_lock:
+            if shared:
+                self._owned_snapshots.pop(name, None)
+            else:
+                self._snapshot_seq += 1
+                self._owned_snapshots[name] = self._snapshot_seq
+            self._evict_cached_snapshot_locked(name)
+
+    def _snapshot_gen(self, name: Any) -> int | None:
+        if not isinstance(name, str):
+            return None
+        with self._snapshot_lock:
+            return self._owned_snapshots.get(name)
+
+    def _forget_snapshot(self, name: Any, *, expected_gen: int | None) -> None:
+        if not isinstance(name, str):
+            return
+        with self._snapshot_lock:
+            if self._owned_snapshots.get(name) != expected_gen:
+                return
+            self._owned_snapshots.pop(name, None)
+            self._evict_cached_snapshot_locked(name)
+
+    def _prepare_ensure_task_snapshot(
+        self,
+        task: Any,
+        name: Any,
+        labels: Mapping[str, str] | None,
+        time_to_live: float | timedelta | None,
+    ) -> tuple[
+        Callable[..., Any],
+        _TaskSnapshotKey,
+        dict[str, str] | None,
+        float | timedelta | None,
+    ]:
+        hook = self.config.task_setup_snapshot
+        if hook is None:
+            raise ValidationError("FleetConfig.task_setup_snapshot is not configured")
+        if not isinstance(task, Task):
+            raise ValidationError(f"task must be a Task, got {type(task).__name__}")
+        if name is not None:
+            if not isinstance(name, str) or not name:
+                raise ValidationError(f"name must be a non-empty str or None, got {name!r}")
+            if not _DNS1123_LABEL.fullmatch(name):
+                raise ValidationError(f"name {name!r} must be a DNS-1123 label")
+            if name.startswith("fork-"):
+                raise ValidationError(
+                    f"name {name!r} must not start with 'fork-' (reserved for internal fork tags)"
+                )
+        caller_labels: dict[str, str] | None = None
+        if labels is not None:
+            if not isinstance(labels, Mapping):
+                raise ValidationError(
+                    f"labels must be a mapping or None, got {type(labels).__name__}"
+                )
+            try:
+                caller_labels = dict(labels)
+            except TypeError as e:
+                raise ValidationError(f"labels must be a mapping of string keys: {e}") from e
+        # Validate the copied labels before acquiring. Pass the unmerged copy to
+        # handle.snapshot so it merges run labels once.
+        if self.config.label_environments:
+            self._prepare_snapshot_labels(caller_labels, shared=False)
+        elif caller_labels is not None:
+            _validate_server_labels(caller_labels)
+        effective_ttl = (
+            self.config.task_setup_snapshot_ttl_s if time_to_live is None else time_to_live
+        )
+        _validate_snapshot_ttl(effective_ttl)
+        key: _TaskSnapshotKey = (task.id, task.image, task.template)
+        return hook, key, caller_labels, effective_ttl
+
+    def running_per_pool(self) -> dict[str, int]:
+        """Snapshot of currently reserved/checked-out slot counts per placement pool.
+
+        Lists only capped, non-zero pools keyed by canonical sorted selector
+        (or ``"default"`` for an empty selector). Returns ``{}`` when
+        ``max_running_per_pool`` is ``None`` or no capped pool has reservations.
+        """
+        return self._pool_limiter.running_counts()
+
+    def _acquire_task(
+        self,
+        task_obj: Task,
+        timeout_s: float | None,
+        *,
+        source_snapshot: str | None = None,
+    ) -> SandboxHandle:
         to_s = timeout_s or self.config.acquire_timeout_s
         need_features = self.config.time_to_live_s is not None or self.config.label_environments
         feature_check_start = time.monotonic()
@@ -1215,72 +1891,525 @@ class SandboxFleet:
         # slot wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
         egress = _egress_kwargs(self._effective_policy(task_obj.egress_policy))
-        if task_obj.template:
+        if source_snapshot is not None:
+            _require_source_snapshot_support(self.backend, self.backend.acquire, source_snapshot)
+            template_id = ""
+            rootfs_image = None
+        elif task_obj.template:
             template_id = task_obj.template
             rootfs_image = None
         else:
             template_id, rootfs_image = self._ensure_template_for_image(task_obj.image)
+        extra = {**egress, **_snapshot_kwargs(source_snapshot)}
 
-        with task_context(
-            run_id=self.run_id, instance=task_obj.id, image=task_obj.image
-        ):
-            raw_inst = self.backend.acquire(
-                template_id, self.run_id, timeout_s=remaining_to_s, rootfs_image=rootfs_image, **egress
-            )
-        register_env_meta(
-            raw_inst.instance_id,
-            instance=task_obj.id,
-            image=task_obj.image,
-            run_id=self.run_id,
-        )
-        if self.backend_label == "mock" and is_trace_mode():
-            record_trace_event(
-                "create",
-                env=raw_inst.instance_id,
-                dur_ms=0.0,
-                ok=True,
-                run=self.run_id,
-                instance=task_obj.id,
-                image=task_obj.image,
-            )
-        self._count_acquire(task_obj)
+        pool_lease: int | None = None
+        pool_key: str | None = None
+        pool_limit: int | None = None
+        handle_selector: dict[str, str] | None = None
+        waited_for_slot = False
+        slot_wait_start = 0.0
+        if self.config.max_running_per_pool is not None:
+            resolved = self._resolve_worker_selector(rootfs_image)
+            handle_selector = resolved if resolved is not None else {}
+            pool_key, pool_limit = self._placement_for_selector(resolved)
+            if pool_limit is not None:
+                slot_wait_start = time.monotonic()
+                pool_lease, waited_for_slot = self._pool_limiter.acquire_sync(
+                    pool_key, pool_limit, remaining_to_s
+                )
 
         try:
-            runtime, data_plane = self._build_runtime(raw_inst)
-        except Exception:
-            try:
-                self.backend.release(raw_inst.instance_id, recycle=False)
-            except Exception:
-                logger.warning(
-                    "Failed to release sandbox %s after runtime setup error",
-                    raw_inst.instance_id,
-                    exc_info=True,
+            if pool_lease is not None:
+                remaining_to_s = remaining_to_s - (time.monotonic() - slot_wait_start)
+                if remaining_to_s <= 0:
+                    if waited_for_slot:
+                        msg = (
+                            f"Placement pool {pool_key!r} is at capacity ({pool_limit} reserved); "
+                            f"timed out after {to_s:g}s waiting for a slot"
+                        )
+                        raise SandboxStartError(
+                            msg, reason=START_FAILURE_NO_CAPACITY
+                        ) from TimeoutError(msg)
+                    msg = f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
+                    raise SandboxStartError(msg) from TimeoutError(msg)
+            with task_context(
+                run_id=self.run_id, instance=task_obj.id, image=task_obj.image
+            ):
+                raw_inst = self.backend.acquire(
+                    template_id, self.run_id, timeout_s=remaining_to_s, rootfs_image=rootfs_image, **extra
                 )
+        except BaseException:
+            self._pool_limiter.release(pool_lease)
             raise
 
-        claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
-        def _on_release(h):
-            with self._lock:
-                self._active_handles.pop(id(h), None)
+        runtime = None
+        handle = None
+        try:
+            register_env_meta(
+                raw_inst.instance_id,
+                instance=task_obj.id,
+                image=task_obj.image,
+                run_id=self.run_id,
+            )
+            if self.backend_label == "mock" and is_trace_mode():
+                record_trace_event(
+                    "create",
+                    env=raw_inst.instance_id,
+                    dur_ms=0.0,
+                    ok=True,
+                    run=self.run_id,
+                    instance=task_obj.id,
+                    image=task_obj.image,
+                )
+            self._count_acquire(task_obj, source_snapshot=source_snapshot)
+            runtime, data_plane = self._build_runtime(raw_inst)
+            if isinstance(runtime, SubstrateEnvClientRuntime):
+                runtime._probe_initial()
+            claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
+            recyclable = (
+                True
+                if source_snapshot is None
+                else bool(raw_inst.metadata.get("recyclable", claim_source == "warm_pool"))
+            )
+            handle = self._make_handle(
+                raw_inst,
+                task_obj,
+                runtime,
+                data_plane,
+                claim_source=claim_source,
+                pool_lease=pool_lease,
+                acquire_started_at=acquire_started_at,
+                recyclable=recyclable,
+                worker_selector=handle_selector,
+            )
 
-        handle = SandboxHandle(
-            sandbox_id=raw_inst.instance_id,
-            endpoint=data_plane.address if data_plane else raw_inst.endpoint,
-            task=task_obj,
-            run_id=self.run_id,
-            backend=self.backend,
-            runtime=runtime,
-            data_plane=data_plane,
-            default_timeout_s=self.config.step_timeout_s,
-            tracer=self._tracer,
-            claim_source=claim_source,
-            _on_release=_on_release,
-            _acquire_started_at=acquire_started_at,
+            with self._pool_limiter._lock:
+                self._pool_limiter.mark_active(pool_lease)
+                self._active_handles[id(handle)] = handle
+        except BaseException:
+            if handle is not None:
+                with self._pool_limiter._lock:
+                    if self._active_handles.get(id(handle)) is handle:
+                        self._active_handles.pop(id(handle), None)
+            try:
+                if runtime is not None:
+                    try:
+                        runtime.close()
+                    except Exception:
+                        logger.warning(
+                            "Failed to close runtime for %s after acquire setup error",
+                            raw_inst.instance_id,
+                            exc_info=True,
+                        )
+                try:
+                    self.backend.release(raw_inst.instance_id, recycle=False)
+                except Exception:
+                    logger.warning(
+                        "Failed to release sandbox %s after runtime setup error",
+                        raw_inst.instance_id,
+                        exc_info=True,
+                    )
+            finally:
+                self._pool_limiter.release(pool_lease)
+            raise
+        return handle
+
+    def fork(
+        self,
+        source: SandboxHandle | str,
+        count: int = 0,
+        *,
+        ids: Sequence[str] | None = None,
+        id_prefix: str | None = None,
+        snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+    ) -> list[SandboxHandle]:
+        """Fork a live ``SandboxHandle`` or snapshot name into registered handles (FL-82).
+
+        See :meth:`fork_with_snapshot` for full semantics, including
+        ``snapshot_id`` ownership, labels, and time-to-live behavior.
+        """
+        return self.fork_with_snapshot(
+            source,
+            count,
+            ids=ids,
+            id_prefix=id_prefix,
+            snapshot_id=snapshot_id,
+            snapshot_time_to_live=snapshot_time_to_live,
+            worker_selector=worker_selector,
+        ).handles
+
+    def fork_with_snapshot(
+        self,
+        source: SandboxHandle | str,
+        count: int = 0,
+        *,
+        ids: Sequence[str] | None = None,
+        id_prefix: str | None = None,
+        snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+    ) -> FleetForkResult:
+        """Fork a live ``SandboxHandle`` or snapshot name and return ``FleetForkResult`` (FL-82).
+
+        Registers every returned handle for ``release``, ``release_all``,
+        ``teardown``, and ``RunReport``, and records a ``fork`` phase on
+        ``Observer``. Calling ``recycle`` on a forked handle deletes it instead
+        of pooling it. ``ForkEnvironment`` creates copies with no labels and no
+        environment deadline, so copies do not enter TTL renewal and are
+        invisible to ``reap_by_label``. A named snapshot created via
+        ``snapshot_id`` is caller-managed and spared by ``teardown``; set
+        ``snapshot_time_to_live`` or call ``delete_snapshot`` to remove it.
+        """
+        (
+            source_env_id,
+            source_snapshot,
+            id_list,
+            selector_copy,
+            expected_count,
+            valid_count,
+            family,
+        ) = _validate_fork_args(
+            source,
+            count,
+            ids,
+            worker_selector,
+            id_prefix=id_prefix,
+            snapshot_id=snapshot_id,
+        )
+        fork_fn = getattr(self.backend, "fork", None)
+        if fork_fn is None:
+            raise NotImplementedError(f"{type(self.backend).__name__} does not support fork")
+
+        with self._obs.phase("fork", backend=self.backend_label, family=family):
+            to_s = self.config.acquire_timeout_s
+            remaining_to_s = to_s
+            if self.config.time_to_live_s is not None:
+                # Configure TTL on a caller-passed driver before fork owns a copy
+                # so a later or concurrent acquire can still enable TTL.
+                feature_check_start = time.monotonic()
+                self._ensure_server_features(timeout_s=to_s)
+                remaining_to_s = to_s - (time.monotonic() - feature_check_start)
+                if remaining_to_s <= 0:
+                    msg = f"Timed out forking sandbox after {to_s:g}s"
+                    raise SandboxStartError(msg) from TimeoutError(msg)
+            fork_started_at = time.monotonic()
+            pool_leases: list[int] = []
+            pool_limit: int | None = None
+            fork_selector: dict[str, str] | None = None
+            raw_list: list[RawSandboxInstance] = []
+            built_runtimes: list[tuple[str, RuntimeGuestHook]] = []
+            handles: list[SandboxHandle] = []
+            if self.config.max_running_per_pool is not None:
+                fork_selector = self._fork_worker_selector(source, selector_copy)
+                pool_key, pool_limit = self._placement_for_selector(fork_selector or None)
+                if pool_limit is not None and valid_count:
+                    pool_leases, _ = self._pool_limiter.acquire_many_sync(
+                        pool_key, pool_limit, expected_count, remaining_to_s
+                    )
+            try:
+                raw_insts, source_tag = fork_fn(
+                    self.run_id,
+                    count,
+                    source_environment_id=source_env_id,
+                    source_snapshot=source_snapshot,
+                    ids=id_list,
+                    id_prefix=id_prefix,
+                    snapshot_id=snapshot_id,
+                    snapshot_time_to_live=snapshot_time_to_live,
+                    worker_selector=selector_copy,
+                )
+            except BaseException:
+                for lid in pool_leases:
+                    self._pool_limiter.release(lid)
+                raise
+
+            try:
+                for raw_inst in raw_insts:
+                    raw_list.append(raw_inst)
+                if snapshot_id:
+                    self._record_snapshot(source_tag, shared=True)
+                    if snapshot_id != source_tag:
+                        self._record_snapshot(snapshot_id, shared=True)
+                if pool_limit is not None:
+                    if len(raw_list) > len(pool_leases):
+                        raise SandboxProtocolError(
+                            f"fork returned {len(raw_list)} sandboxes with "
+                            f"{len(pool_leases)} reserved pool slots"
+                        )
+                    if len(raw_list) < len(pool_leases):
+                        for lid in pool_leases[len(raw_list) :]:
+                            self._pool_limiter.release(lid)
+                        pool_leases = pool_leases[: len(raw_list)]
+                for idx, raw_inst in enumerate(raw_list):
+                    copy_task = (
+                        source.task
+                        if isinstance(source, SandboxHandle)
+                        else Task(id=raw_inst.instance_id, image="")
+                    )
+                    register_env_meta(
+                        raw_inst.instance_id,
+                        instance=copy_task.id,
+                        image=copy_task.image,
+                        run_id=self.run_id,
+                    )
+                    if self.backend_label == "mock" and is_trace_mode():
+                        record_trace_event(
+                            "create",
+                            env=raw_inst.instance_id,
+                            dur_ms=0.0,
+                            ok=True,
+                            run=self.run_id,
+                            instance=copy_task.id,
+                            image=copy_task.image,
+                        )
+                    runtime, data_plane = self._build_runtime(raw_inst)
+                    built_runtimes.append((raw_inst.instance_id, runtime))
+                    if isinstance(runtime, SubstrateEnvClientRuntime):
+                        runtime._probe_initial()
+                    claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
+                    lease = pool_leases[idx] if pool_leases else None
+                    handles.append(
+                        self._make_handle(
+                            raw_inst,
+                            copy_task,
+                            runtime,
+                            data_plane,
+                            claim_source=claim_source,
+                            pool_lease=lease,
+                            acquire_started_at=fork_started_at,
+                            recyclable=False,
+                            worker_selector=(
+                                dict(fork_selector) if fork_selector is not None else None
+                            ),
+                        )
+                    )
+                with self._pool_limiter._lock:
+                    for idx, h in enumerate(handles):
+                        if pool_leases:
+                            self._pool_limiter.mark_active(pool_leases[idx])
+                        self._active_handles[id(h)] = h
+            except BaseException:
+                if handles:
+                    with self._pool_limiter._lock:
+                        for h in handles:
+                            if self._active_handles.get(id(h)) is h:
+                                self._active_handles.pop(id(h), None)
+                pending_interrupt: BaseException | None = None
+                try:
+                    for inst_id, rt in built_runtimes:
+                        try:
+                            rt.close()
+                        except Exception:
+                            logger.warning(
+                                "Failed to close runtime for %s after fork setup error",
+                                inst_id,
+                                exc_info=True,
+                            )
+                        except BaseException as interrupt:
+                            if pending_interrupt is None:
+                                pending_interrupt = interrupt
+                    for raw_inst in raw_list:
+                        inst_id = getattr(raw_inst, "instance_id", None)
+                        if inst_id is None:
+                            continue
+                        try:
+                            self.backend.release(inst_id, recycle=False)
+                        except Exception:
+                            logger.warning(
+                                "Failed to release sandbox %s after fork setup error",
+                                inst_id,
+                                exc_info=True,
+                            )
+                        except BaseException as interrupt:
+                            if pending_interrupt is None:
+                                pending_interrupt = interrupt
+                finally:
+                    for lid in pool_leases:
+                        self._pool_limiter.release(lid)
+                if pending_interrupt is not None:
+                    raise pending_interrupt
+                raise
+            return FleetForkResult(handles=handles, source_tag=source_tag)
+
+    def list_snapshots(
+        self,
+        *,
+        label_selector: Mapping[str, str] | None = None,
+        include_internal: bool = False,
+        page_size: int = 0,
+        page_token: str = "",
+    ) -> SnapshotPage:
+        """Return one page of snapshots through ``BackendDriver`` (FL-83)."""
+        list_fn = getattr(self.backend, "list_snapshots", None)
+        if list_fn is None:
+            raise NotImplementedError(f"{type(self.backend).__name__} does not support snapshots")
+        return list_fn(
+            label_selector=label_selector,
+            include_internal=include_internal,
+            page_size=page_size,
+            page_token=page_token,
         )
 
-        with self._lock:
-            self._active_handles[id(handle)] = handle
-        return handle
+    def delete_snapshot(self, name: str, *, force: bool = False) -> None:
+        """Delete snapshot ``name`` through ``BackendDriver`` (FL-83).
+
+        Propagates ``FailedPreconditionError`` and ``NotFoundError``. On
+        success or ``NotFoundError``, drops ``name`` from run-owned teardown
+        tracking and evicts any matching ``ensure_task_snapshot`` cache entry.
+        """
+        delete_fn = getattr(self.backend, "delete_snapshot", None)
+        if delete_fn is None:
+            raise NotImplementedError(f"{type(self.backend).__name__} does not support snapshots")
+        expected_gen = self._snapshot_gen(name)
+        try:
+            delete_fn(name, force=force)
+        except NotFoundError:
+            self._forget_snapshot(name, expected_gen=expected_gen)
+            raise
+        self._forget_snapshot(name, expected_gen=expected_gen)
+
+    def ensure_task_snapshot(
+        self,
+        task: Task,
+        *,
+        name: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        time_to_live: float | timedelta | None = None,
+    ) -> SnapshotInfo:
+        """Run ``FleetConfig.task_setup_snapshot`` once per task key and cache the snapshot (FL-110).
+
+        Deduplicates concurrent callers by ``(task.id, task.image, task.template)``.
+        Runs the synchronous hook on the caller thread, saves the snapshot with
+        ``handle.snapshot(..., shared=False)``, and releases the setup handle
+        before returning. Raises ``TypeError`` (after closing the coroutine) if
+        the hook returns an awaitable. Validates ``task``, ``name`` (DNS-1123
+        label without ``fork-`` prefix), ``labels`` (EM-4 limits: at most 30
+        non-reserved entries with ``label_environments=True``, or 32 without),
+        and ``time_to_live`` (``0`` or ``[1e-6, MAX_TIME_TO_LIVE_S]`` seconds)
+        with ``ValidationError`` before acquiring. An explicit ``time_to_live``
+        (including ``0``) overrides ``FleetConfig.task_setup_snapshot_ttl_s``.
+        A snapshot whose ``expire_time`` is at or before the current UTC time
+        (naive datetimes treated as UTC) skips caching, or is evicted on lookup
+        and recreated through the per-key setup path. Its old ID stays tracked
+        for ``teardown()`` in case the server has not swept it yet.
+        """
+        hook, key, caller_labels, effective_ttl = self._prepare_ensure_task_snapshot(
+            task, name, labels, time_to_live
+        )
+        with self._snapshot_lock:
+            cached = self._get_cached_task_snapshot_locked(key)
+            if cached is not None:
+                return cached
+            inflight = self._task_snapshot_inflight.get(key)
+            if inflight is None:
+                inflight = _InFlightTaskSnapshot()
+                self._task_snapshot_inflight[key] = inflight
+                is_leader = True
+            else:
+                is_leader = False
+
+        if not is_leader:
+            inflight.event.wait()
+            if inflight.error is not None:
+                raise inflight.error
+            assert inflight.result is not None
+            return _copy_snapshot_info(inflight.result)
+
+        stored: SnapshotInfo | None = None
+        created_gen: int | None = None
+        err: BaseException | None = None
+        try:
+            snap_name = name if name is not None else _default_task_snapshot_name(task)
+            handle = self.acquire(task)
+            assert isinstance(handle, SandboxHandle)
+            body_failed = False
+            try:
+                result = hook(task, handle)
+                if inspect.isawaitable(result):
+                    _close_awaitable(result)
+                    raise TypeError(
+                        "FleetConfig.task_setup_snapshot returned an awaitable on "
+                        "SandboxFleet; use AsyncSandboxFleet for async hooks"
+                    )
+                info = handle.snapshot(
+                    snap_name,
+                    time_to_live=effective_ttl,
+                    labels=caller_labels,
+                    shared=False,
+                )
+                created_gen = self._snapshot_gen(info.id)
+                stored = _copy_snapshot_info(info)
+            except BaseException:
+                body_failed = True
+                raise
+            finally:
+                try:
+                    self.release(handle)
+                except Exception:
+                    if body_failed:
+                        logger.warning(
+                            "Failed to release setup sandbox %s for task %s",
+                            handle.sandbox_id,
+                            task.id,
+                            exc_info=True,
+                        )
+                    else:
+                        raise
+        except BaseException as exc:
+            err = exc
+            raise
+        finally:
+            with self._snapshot_lock:
+                try:
+                    if err is None and stored is not None:
+                        self._cache_task_snapshot_locked(key, stored, created_gen)
+                        inflight.result = stored
+                    else:
+                        inflight.error = err
+                except BaseException as fin_exc:
+                    if inflight.result is None and inflight.error is None:
+                        inflight.error = fin_exc
+                    raise
+                finally:
+                    if self._task_snapshot_inflight.get(key) is inflight:
+                        self._task_snapshot_inflight.pop(key, None)
+                    inflight.event.set()
+        assert stored is not None
+        return _copy_snapshot_info(stored)
+
+    def _delete_owned_snapshots(self) -> dict[str, str]:
+        """Delete tracked run-owned snapshots with ``force=False`` (FL-84)."""
+        with self._snapshot_lock:
+            targets = list(self._owned_snapshots.items())
+        if not targets:
+            return {}
+        failures: dict[str, str] = {}
+        delete_fn = getattr(self.backend, "delete_snapshot", None)
+        with metrics.suppress_client_faults():
+            for snap_id, gen in targets:
+                if self._snapshot_gen(snap_id) != gen:
+                    continue
+                try:
+                    if delete_fn is None:
+                        raise NotImplementedError(
+                            f"{type(self.backend).__name__} does not support snapshots"
+                        )
+                    delete_fn(snap_id, force=False)
+                except NotFoundError:
+                    self._forget_snapshot(snap_id, expected_gen=gen)
+                except Exception as e:
+                    msg = f"{type(e).__name__}: {e}"
+                    failures[snap_id] = msg
+                    logger.warning(
+                        "Failed to delete run-owned snapshot %s during teardown: %s",
+                        snap_id,
+                        msg,
+                    )
+                else:
+                    self._forget_snapshot(snap_id, expected_gen=gen)
+        return failures
 
     def _build_runtime(
         self, raw_inst: RawSandboxInstance
@@ -1288,8 +2417,6 @@ class SandboxFleet:
         """Build the RuntimeGuestHook from this sandbox's own data-plane coordinates."""
         if hasattr(self.backend, "build_runtime"):
             return self.backend.build_runtime(raw_inst, data_plane=self.config.data_plane)
-
-        from .runtime.substrate_env_client import SubstrateEnvClientRuntime
 
         name = self.config.data_plane
         ep = raw_inst.data_planes.get(name) or raw_inst.data_planes.get("ate_env")
@@ -1343,24 +2470,45 @@ class SandboxFleet:
     def teardown(self, verify: bool = False) -> TeardownReport | None:
         """Teardown all resources provisioned by this fleet's run_id.
 
+        After reaping environments and warm pools, deletes run-owned
+        (``shared=False``) snapshots with ``force=False`` and spares
+        ``shared=True`` snapshots (FL-84). ``NotFoundError`` counts as already
+        gone, and individual delete failures are logged once and kept tracked
+        for a later ``teardown()``. If the reap raises, snapshots stay tracked
+        and are not deleted.
+
         With ``verify=True``, returns a TeardownReport of the environments
-        that the reaps of the run targeted and that still exist (FL-18). When
-        the reap raises, the verify still runs: its report is attached to the
-        raised error as ``teardown_report``, and the error is raised as
-        before. When that verify raises too, its error is attached as
-        ``teardown_report_error`` instead. A backend that cannot verify raises
-        NotImplementedError after the reap, which is then complete.
+        that the reaps of the run targeted and that still exist (FL-18), plus
+        ``snapshot_delete_failures``. When the reap raises, the verify still
+        runs: its report is attached to the raised error as
+        ``teardown_report``, and the error is raised as before. When that
+        verify raises too, its error is attached as ``teardown_report_error``
+        instead. A backend that cannot verify raises NotImplementedError after
+        the reap, which is then complete.
         """
+        with self._pool_limiter._lock:
+            pre_reap_handles = dict(self._active_handles)
+            pre_reap_leases = self._pool_limiter.snapshot_active_leases()
+        snapshot_failures: dict[str, str] = {}
+        reaped = False
         try:
             with self._obs.phase("teardown", backend=self.backend_label):
                 self.backend.reap(self.run_id)
-            # The reap deleted every handed-out environment. Replaced without
-            # _lock: a signal handler runs teardown() on the main thread,
-            # possibly while that thread holds _lock.
-            self._active_handles = {}
+                reaped = True
+                # Remove only handles and leases that existed before reap started,
+                # holding strong references across reap so CPython cannot reuse
+                # id(h) for a newly acquired handle. Uses _pool_limiter._lock
+                # (an RLock) instead of _lock so a signal handler running teardown()
+                # on the main thread while that thread holds _lock never deadlocks.
+                with self._pool_limiter._lock:
+                    for hid, h in pre_reap_handles.items():
+                        if self._active_handles.get(hid) is h:
+                            self._active_handles.pop(hid, None)
+                    self._pool_limiter.release_active(pre_reap_leases)
+                snapshot_failures = self._delete_owned_snapshots()
             self._unregister_hooks()
         except Exception as e:
-            if verify:
+            if not reaped and verify:
                 try:
                     e.teardown_report = self.backend.verify_teardown(self.run_id)  # type: ignore[attr-defined]
                 except Exception as verify_error:
@@ -1373,7 +2521,10 @@ class SandboxFleet:
             self._preflight_for = None
             self._warm_targets = {}
         if verify:
-            return self.backend.verify_teardown(self.run_id)
+            report = self.backend.verify_teardown(self.run_id)
+            if snapshot_failures:
+                return dataclasses.replace(report, snapshot_delete_failures=snapshot_failures)
+            return report
         return None
 
     def run(self, process_fn: Callable[[Task, SandboxHandle], Any],
@@ -1558,7 +2709,7 @@ class SandboxFleet:
         fleet until its release succeeds, so a later call retries the ones
         that failed, or that an interrupt left untried.
         """
-        with self._lock:
+        with self._pool_limiter._lock:
             handles = list(self._active_handles.values())
         errors: list[Exception] = []
         released = 0

@@ -75,13 +75,20 @@ actor boots. Retry until it serves (see the how-to below).
 | `Client.get()` / `Env.info()` | `EnvironmentService.GetEnvironment` | ate-env-api → control plane |
 | `Client.suspend()` / `Env.suspend()` | `EnvironmentService.SuspendEnvironment` | ate-env-api → control plane |
 | `Client.delete()` / `Env.delete()` | `EnvironmentService.DeleteEnvironment` | ate-env-api → control plane |
-| `Client.fork()` / `Env.fork()` | `EnvironmentService.ForkEnvironment` | ate-env-api → control plane |
+| `Client.fork()` / `Client.fork_with_snapshot()` / `Env.fork()` / `Env.fork_with_snapshot()` | `EnvironmentService.ForkEnvironment` | ate-env-api → control plane |
+| `Client.create_snapshot()` / `Env.snapshot()` | `EnvironmentService.CreateSnapshot` | ate-env-api → control plane |
+| `Client.get_snapshot()` | `EnvironmentService.GetSnapshot` | ate-env-api → control plane |
+| `Client.list_snapshots()` | `EnvironmentService.ListSnapshots` | ate-env-api → control plane |
+| `Client.delete_snapshot()` | `EnvironmentService.DeleteSnapshot` | ate-env-api → control plane |
+| `Client.set_snapshot_time_to_live()` | `EnvironmentService.SetSnapshotTimeToLive` | ate-env-api → control plane and its snapshot store |
 | `Client.list_environments()` | `EnvironmentService.ListEnvironments` | ate-env-api → control plane |
 | `Client.set_time_to_live()` / `Env.set_time_to_live()` | `EnvironmentService.SetEnvironmentTimeToLive` | ate-env-api → control plane and its environment store |
 | `Client.set_egress_policy()` / `Env.set_egress_policy()` | `EnvironmentService.SetEnvironmentEgressPolicy` | ate-env-api → control plane |
 | `Client.get_egress_policy()` / `Env.egress_policy()` | `EnvironmentService.GetEnvironmentEgressPolicy` | ate-env-api → control plane |
 | `Client.check_egress()` / `Env.check_egress()` | `EnvironmentService.CheckEnvironmentEgress` | ate-env-api → guest `NetworkService.ResolveHosts` |
+| `Client.probe()` / `Env.probe()` / `Env.is_alive()` | `EnvironmentService.ProbeEnvironment` | ate-env-api → control plane (and guest `ProcessService.GetProcess` when `RUNNING`) |
 | `Client.server_info()` | `EnvironmentService.GetServerInfo` | answered by ate-env-api |
+| `Client.mint_port_capability()` / `Env.mint_port_capability()` | `EnvironmentService.MintPortCapability` | answered by ate-env-api |
 | `Client.env()` | *(no RPC — returns a handle)* | — |
 | `Env.start_process()` | `ProcessService.StartProcess` | proxied to guest |
 | `Env.process()` | *(no RPC — returns a handle)* | — |
@@ -169,7 +176,11 @@ hit a different replica with a stale entry and return `Unavailable` on the
 first `SignalProcess` or on a `StartProcess` to an older guest (see the root
 `README.md`).
 
-`Client(..., auth_token=...)` sends a static bearer token on every call.
+`Client(..., auth_token=...)` sends a static bearer token on every call. It
+accepts a `str` or `ate_env_rl.config.SecretStr` (such as
+`FleetConfig.auth_token`), unwrapping `SecretStr` with `get_secret_value()`, and
+raises `TypeError` for other non-`None` types. `SubstrateBackendDriver` and the
+reap, orphan-reap, and verify helpers accept the same forms.
 `Client(..., auth_token_file=...)` reads the trimmed bearer token from a file at
 construction and reloads it when the file's stat changes, so rotated tokens such
 as kubelet-projected ServiceAccount tokens take effect without recreating the
@@ -182,8 +193,36 @@ raises `ValueError`. Without either argument, the client
 reads `SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE`, as the
 `ate-env` CLI does, and strips surrounding whitespace. Setting both variables
 with neither argument raises `ValueError`. An explicit argument wins over both
-variables. Pass `auth_token=""` to send no token even when either variable is
-set.
+variables. Pass `auth_token=""` (or `SecretStr("")`) to send no token even when
+either variable is set.
+
+`FleetConfig(auth_token_file=...)`, `SubstrateBackendDriver(..., auth_token_file=...)`,
+and all eight reap, orphan-reap, and verify helpers (`reap_by_label`,
+`reap_by_label_async`, `reap_snapshots_by_label`,
+`reap_snapshots_by_label_async`, `reap_orphans`, `reap_orphans_async`,
+`verify_by_label`, `verify_by_label_async`) expose the same `auth_token_file` option with the same
+`CA-15` precedence and atomic-replace reload rules. `FleetConfig` normalizes
+`os.PathLike[str]` values via `os.fspath` without doing filesystem I/O at
+construction so configs serialize cleanly across processes. `SubstrateBackendDriver`
+validates and reads an explicit `auth_token_file` eagerly at construction when
+`client` is omitted, and forwards it to both main and TTL-renewal clients. The
+async reap and verify helpers reject `auth_token` or `auth_token_file` when
+combined with an existing `Client`.
+
+Integrations and custom callers can share the same resolver directly through
+`resolve_auth_token_source(*, auth_token=None, auth_token_file=None)` and
+`AuthTokenSource` (exported from `ate_env_rl` and `ate_env_rl.client`):
+
+```python
+from ate_env_rl import AuthTokenSource, resolve_auth_token_source
+
+source: AuthTokenSource | None = resolve_auth_token_source(auth_token_file="/var/run/secrets/token")
+if source is not None:
+    token = source()  # reloads on atomic replace; source.path is the str path (or None if static)
+```
+
+`AuthTokenSource` is thread-safe for file-backed reloads, redacts static and
+cached tokens in `repr` and `str`, and returns `self` from `copy.deepcopy`.
 
 An `https://` URL uses TLS with the system roots, and `host:port` or an
 `http://` URL is plaintext, as in the Go client and the CLI. For an
@@ -411,21 +450,62 @@ handle, and a recycle pools that sandbox in the pool of its first policy:
 
 Recycling a handle (`SandboxFleet.recycle`, `AsyncSandboxFleet.recycle`,
 `SandboxHandle.recycle`, or `SandboxHandle.recycle_async`) also deletes the
-sandbox and records a `release` phase instead of pooling it after any guest
-call on the handle (`exec`, `write_file`, `read_file_bytes`, `initialize`,
-`check_egress`, and their `_async` forms) raises a sandbox-loss error:
-`SandboxUnavailableError` (including guest filesystem `INTERNAL` errors such
-as reading a directory or a failed open), `SandboxStartError` (including
+sandbox and records a `release` phase instead of pooling it after `is_alive` or
+`is_alive_async` returns `False` (`FL-95`) or after any guest call on the handle
+(`exec`, `write_file`, `read_file_bytes`, `initialize`, `check_egress`, and
+their `_async` forms) raises a sandbox-loss error: `SandboxUnavailableError`
+(including `SandboxLostError`, and guest filesystem `INTERNAL` errors such as
+reading a directory or a failed open), `SandboxStartError` (including
 `no-capacity`), or on `check_egress` a `NotFoundError` or loss transport
 `RpcError` (`NOT_FOUND`, `UNAVAILABLE`, `INTERNAL`, `ABORTED`, `UNKNOWN`, or
 no status code; `DEADLINE_EXCEEDED` is excluded). The lost state is sticky for
-the lifetime of the handle: a later successful call does not clear it.
-`CommandStartError`, `SandboxProtocolError`, missing guest files
-(`FileNotFoundError`), command timeouts, and cancellations still allow pooling;
-call `release()` to discard a sandbox after those outcomes. Deleting a sandbox
-on recycle does not automatically refill the warm pool (call
-`set_pool_replicas` to restore target replicas), and a failed delete keeps the
-actor owned for teardown reap.
+the lifetime of the handle: a later successful call or a later `is_alive`
+returning `True` does not clear it. `CommandStartError`,
+`SandboxProtocolError`, missing guest files (`FileNotFoundError`), command
+timeouts, and cancellations still allow pooling; call `release()` to discard a
+sandbox after those outcomes. Deleting a sandbox on recycle does not
+automatically refill the warm pool (call `set_pool_replicas` to restore target
+replicas), and a failed delete keeps the actor owned for teardown reap.
+
+#### Check sandbox liveness
+
+`SandboxHandle.is_alive(timeout=None)` and `is_alive_async(timeout=None)` check
+whether a sandbox is still usable and still the same instance without running a
+command or waking a suspended sandbox. `timeout` (seconds or a `timedelta`) sets
+the gRPC deadline of the probe. Both return `False` without making a call once
+release or recycle has begun or succeeded, or on a closed runtime. On Substrate,
+probe errors other than `NotFound` raise the mapped `InfrastructureError` so an
+unavailable API server does not look like a dead sandbox. `RuntimeGuestHook`
+defaults `is_alive` to `True` and runs it in a thread for `is_alive_async`.
+
+On the Substrate backend, `SandboxFleet.acquire` and `AsyncSandboxFleet.acquire`
+probe the sandbox once (10 s deadline) before returning the handle to record its
+initial `uid` (and `guest_boot_id` when `RUNNING`) without waking suspended
+sandboxes; a probe failure does not fail `acquire`. Until any probe on the
+runtime (including `is_alive`) answers `GUEST_PROBE_REACHABLE`, successful guest
+calls (`exec` with exit code `0` and without timing out, `write_file`,
+`read_file_bytes`, their `_async` forms, and `initialize` with a script) follow
+up with one coalesced fill probe (10 s deadline) to record `guest_boot_id`,
+ignoring fill probe failures. After any automatic probe gets `UNIMPLEMENTED`,
+the runtime stops sending automatic probes while explicit `is_alive` and
+`is_alive_async` calls still probe. Other fill-probe failures (such as
+`PERMISSION_DENIED`) do not disable fill probes, so later successful guest calls
+retry and each waits up to 10 s for its probe.
+
+When a Substrate handle guest call (`exec`, `write_file`, `read_file_bytes`,
+their `_async` forms, or `initialize` with a script) hits
+`SandboxUnavailableError` or `ProcessLostError`, the runtime probes once (10 s
+deadline) via `lost_sandbox_error` and raises `SandboxLostError` from the
+original error when the probe confirms the sandbox is lost (`reason` in
+`"crashed"`, `"deleted"`, `"unreachable"`, `"replaced"`, `"restarted"`). When those calls hit a crashed
+`SandboxStartError`, the runtime raises `SandboxLostError` (`reason="crashed"`)
+from it and probes once to populate `crash_reason`. Direct `Env` and `Client`
+calls and `acquire` still raise `SandboxStartError`.
+
+In tests, `MockBackendDriver.lose(sandbox_id)` makes `is_alive` return `False`
+and guest calls raise `SandboxLostError(reason="unreachable")`;
+`MockBackendDriver.replace(sandbox_id)` keeps guest calls succeeding while
+`is_alive` returns `False`. Both raise `KeyError` for unknown or released IDs.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
@@ -508,11 +588,12 @@ output has no gap and no repeated byte. It retries `UNAVAILABLE`,
 `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `CANCELLED` and `UNKNOWN` up
 to 11 attempts in a row that deliver no message, waiting 50 ms doubling
 to 2 s with ±20% jitter. It ends each stream itself 4 minutes after the
-open, once its response headers have arrived, and reopens it. Until
-`ate-env-api` sends response headers on open, a silent stream has no
-headers and no 4-minute window, so a silent
-command (or `Process.wait()`) fails after 11 route timeouts (55 minutes
-by default). It never resumes a `SandboxStartError` or a closed client,
+open, once its response headers have arrived, and reopens it.
+`ate-env-api` sends them once the guest stream opens. An `ate-env-api`
+from v0.3.0 or earlier sends them with the first message, so there a
+silent stream has no 4-minute window, and a silent command (or
+`Process.wait()`) fails after 11 route timeouts (55 minutes by default).
+It never resumes a `SandboxStartError` or a closed client,
 your cancel always propagates, and it never resends `StartProcess`. A
 reopen wakes a suspended environment, so cancel the call before you
 suspend on purpose, and bound it with `asyncio.timeout()`. If the guest
@@ -580,6 +661,37 @@ info = await server.kill()                     # SIGKILL + wait; idempotent
 Signals and stdin need a running process; once it has exited they raise
 `ProcessExitedError`. `write_input()` on a process started without
 `stdin=True`, or after `close=True`, raises `FailedPreconditionError`.
+A process counts as exited when the command itself has ended, also while a
+child it left in the background (`server &`) still runs. Once the exit is
+reported, a signal, `kill()` and the timeout of the command no longer reach
+that child: to stop it, run a command that kills it. The guest drops what
+the child writes to the stdout or stderr of the command after that. The guest
+waits at most 250 ms by default for a child that still holds them, so output
+that a child carries for longer is missing from a result with exit code 0: the
+reader of `exec > >(slow-filter)`, or the child of a command that forks and
+exits (`setsid` as the command). The guest logs each such stream with the
+process ID, and counts it in `ate_env_guest_process_output_detached_total`
+(`--enable-metrics` on the guest, with reason `grace`, `timeout`, or
+`drain_limit`). Pass `wait_for_output_eof=True` to `Env.start_process()`,
+`Env.shell()`, `SandboxHandle.exec()`, or `SandboxHandle.exec_async()` to ask
+the guest to wait for stdout and stderr EOF instead on a non-PTY process. For
+`Env.start_process()` and `Env.shell()`, that wait is bounded by the command's
+timeout (or the guest's default timeout when unset or zero), floored at the
+output exit grace after the leader exits, and unbounded when both timeouts are
+zero. On `SandboxHandle.exec()` and `SandboxHandle.exec_async()`,
+`timeout_s=None` uses `default_timeout_s` (120 s by default) and `exec_async()`
+stops at `timeout_s + 5.0` s (`RS-26`); use `Env.start_process()` or
+`Env.shell()` when you need the guest default timeout or an unbounded wait.
+While waiting, the process keeps its
+concurrency slot and a background child holding stdout or stderr open delays
+return until it closes them or the timeout expires; if the timeout expires
+during the EOF wait, the guest detaches the open streams (`reason="timeout"`),
+keeps `timed_out=False` and the leader's exit code, and leaves surviving
+children alive. Older `ate-env-api` servers and older guest snapshots reject
+`wait_for_output_eof=True` with non-retryable `InvalidArgumentError`
+(`SandboxProtocolError` through `SandboxHandle`). Alternatively, make the
+command wait for the child, send its output to a file, or raise
+`--output-exit-grace` in the guest arguments of the ActorTemplate.
 
 ### Read and write files
 
@@ -621,7 +733,11 @@ await env.delete()                         # remove permanently, in any state
 ```
 
 A suspended environment keeps its filesystem and can be woken again just
-by sending it guest traffic. `SuspendMode.LOCAL` returns once the snapshot is
+by sending it guest traffic. On a template registered with
+`ate-env manifest template --snapshot-fidelity rootfs`, it keeps the root
+filesystem only: the wake boots it again, without its processes or the files
+in `/tmp`, and `Env.is_alive()` then answers false on an `Env` that probed it
+before the suspend, because the guest boot ID is new. `SuspendMode.LOCAL` returns once the snapshot is
 on the worker's node and leaves the upload to object storage in the
 background: the environment resumes on that node until the upload lands, its
 status is `PAUSED` meanwhile, and a node lost before then takes the snapshot
@@ -662,8 +778,15 @@ left 0: 2 probes per node, 3 rounds, a 10 minute probe timeout. Wait for the
 golden with `image_status()` first when the run relies on it. The call lasts
 for the rounds, minutes for a cold image, so give it a timeout above
 `probe_timeout x max_rounds`; `coverage.waited` is the time its rounds spent
-waiting for probe slots the server caps per node across calls. Sweep
-`coverage.undeleted_probes`, the probe environments the server could not
+waiting for probe slots under `ate-env-api`'s `-warm-max-probes-per-node` cap
+(default `2`, also the server's ceiling on `probes_per_node` alongside the
+per-call limits of `8` probes per node and `256` probes per round). Keep the
+default on small or busy pools; on larger pools, raise
+`-warm-max-probes-per-node` on the `ate-env-api` Deployment so the cap times the
+replica count fits within the real sandbox slots per node while leaving room for
+concurrent golden bakes (see
+[docs/deployment.md](../../docs/deployment.md#1-deploy-the-kubernetes-resources)).
+Sweep `coverage.undeleted_probes`, the probe environments the server could not
 delete (a probe whose resume failed ends `CRASHED`, which Substrate cannot
 delete today), with `delete()` once the control plane takes the delete.
 
@@ -679,7 +802,8 @@ All failures raise subclasses of `ate_env_rl.EnvError`:
 | `FailedPreconditionError` | `FAILED_PRECONDITION` | stdin not opened or already closed |
 | `ProcessExitedError` | `FAILED_PRECONDITION` | signal or stdin write to a process that has exited (subclass of `FailedPreconditionError`) |
 | `ProcessLostError` | `NOT_FOUND` | `shell()`, `wait()` or `SandboxHandle.exec` followed a process the guest no longer has (`.process_id`, `.received` output bytes); subclass of `NotFoundError` and `InfrastructureError`, retryable on a fresh environment |
-| `SandboxStartError` | any, with the `ate-env-start-failure` trailer | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment |
+| `SandboxStartError` | any, with the `ate-env-start-failure` trailer (or fleet create / pool-cap failure) | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED` from `ate-env-api`, or a local `FleetConfig.max_running_per_pool` wait timeout); retryable, on a fresh environment. On a Substrate `SandboxHandle`, crashed guest calls raise `SandboxLostError` instead. `SubstrateBackendDriver` also raises it on failed creates (`retryable=False` for unmarked `RESOURCE_EXHAUSTED` and `gc=failed` refusals; see below) |
+| `SandboxLostError` | subclass of `SandboxUnavailableError` | a handle's sandbox is confirmed crashed, deleted, unreachable, replaced, or restarted (`.reason`, `.crash_reason`, `.status`); retryable on a fresh sandbox |
 | `RpcError` | anything else | transport failures, `ALREADY_EXISTS`, actor still waking, … (`.code` holds the status) |
 
 ```python
@@ -690,6 +814,67 @@ try:
 except NotFoundError:
     data = None
 ```
+
+#### Derived-template quota and GC errors in the fleet
+
+On `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`), `CreateEnvironment`
+errors from derived-template quotas and template deletion behave as follows:
+
+- **Quota refusal (`RESOURCE_EXHAUSTED` without `ate-env-start-failure`, `FL-111`):**
+  `Client.create` raises `RpcError` with code `RESOURCE_EXHAUSTED`. On any unmarked
+  `RpcError(RESOURCE_EXHAUSTED)` (including `--derived-templates-per-atespace` refusals), `acquire`
+  stops on that attempt with no retry or sleep, records one `wire_claim` error sample, keeps the
+  server message, and raises `SandboxStartError` with `retryable=False`, `reason=None`, and
+  `__cause__` set to the `RpcError`. `warm_pool` (`setup`, `warm_images`, `warm_image`,
+  `set_pool_replicas`) stops starting queued creates in that call, releases reservations for
+  uncreated replicas, and raises `SandboxStartError` with `retryable=False` (preferred over any
+  concurrent retryable `SandboxStartError` in the same call). Sibling actors already created are
+  owned and pooled once `suspend()` succeeds (in the background for `wait=False`), or deleted on a
+  failed `suspend()`, teardown, or drain. `classify_fault`
+  records `(tier1_before_episode, other)`. Errors carrying the `ate-env-start-failure` trailer
+  (`no-capacity` or `crashed`) arrive as `SandboxStartError` and stay retryable.
+- **Template being deleted (`UNAVAILABLE`, `FL-112`):** When a derived template has `delete_time`
+  set (`TG-8`) or a fresh `gc=deleting` mark (with template GC records enabled, `TG-18`, `TG-44`),
+  `ate-env-api` waits up to 30 s per call and returns
+  `UNAVAILABLE` (`derived template "<name>" is being deleted; try again`). `Client.create` sends no
+  per-call gRPC deadline. `acquire` retries `UNAVAILABLE` across up to 4 attempts with 0.05 s,
+  0.10 s, and 0.15 s backoff between attempts, whatever the message says (an `UNAVAILABLE`
+  containing `already exists` is not a created actor), so one `acquire` can wait across four 30 s server
+  waits (about 2 minutes, 120.3 s plus RPC overhead). The default `acquire_timeout_s` (180 s) covers
+  all 4 waits. A later succeeding attempt returns the sandbox. After 4 failures, `acquire` raises
+  `SandboxStartError` (`retryable=True`, server message preserved, `__cause__` set to the last
+  `RpcError`), which `classify_fault`, `ate_env_client_faults_total` (`operation="acquire"`),
+  `acquire` span attributes, and `RunReport.fault_classification` record as
+  `(tier1_before_episode, transport_error)` against `infra_fault_rate`. A shorter positive
+  `timeout_s` (or `FleetConfig.acquire_timeout_s`; `timeout_s=0` falls back to `acquire_timeout_s`)
+  that expires during the driver's create loop cancels the call and raises `SandboxStartError`
+  caused by `asyncio.TimeoutError`, classified as `(tier1_before_episode, create_timeout)`. In
+  `warm_pool`,
+  each replica makes one `create` attempt (up to one 30 s server wait), logs a `WARNING` with the
+  server message, skips that replica without raising, and leaves the pool short.
+- **Failed template delete (`gc=failed` `FAILED_PRECONDITION`, `FL-113`):** When `CreateEnvironment`
+  returns `FailedPrecondition` matching
+  `derived template "<name>" could not be deleted after <N> tries; delete the template or its record
+  (ate-env-tmpl.<atespace>.<name>)` (DNS-1123 `<name>` and `<atespace>`, positive ASCII `<N>`,
+  `TG-45`), `acquire` and `warm_pool` stop without retrying, keep the server message (naming the
+  template and the ConfigMap record to delete) without the
+  `"ActorTemplate '...' invalid or does not exist"` prefix, and raise `SandboxStartError` with
+  `retryable=False` and `reason=None`. `warm_pool` also stops starting queued creates in that call,
+  prefers a non-retryable refusal over a concurrent retryable `SandboxStartError`, and owns and
+  pools any created sibling actors once `suspend()` succeeds (in the background for `wait=False`),
+  or deletes them on a failed `suspend()`, teardown, or drain. `classify_fault` records
+  `(tier1_before_episode, other)`. Store/feature refusals (`FL-37`, `FL-60`), missing templates,
+  and direct-name creates whose derived template is gone (`TG-44`) stay unchanged.
+
+`LookaheadWarmer` records a raised `SandboxStartError` in `WarmReport.errors` (or raises it when
+`fail_fast=True`) and keeps the image's previous target, so each later call tries again while the
+image remains in demand (and succeeds once quota or the template record clears). On a failed
+`acquire` inside `run()`, `SandboxFleet.run()` stores the `SandboxStartError` in the returned list,
+while `AsyncSandboxFleet.run()` re-raises it. Both record the fault in
+`fleet.report.fault_classification` and `infra_fault_rate` (`FL-114`). Under the warming strategies
+(`naive`, `sliding` (default), and `pipelined`), a `warm_pool` refusal tears down and raises
+`SandboxStartError` out of `SandboxFleet.run()` before `acquire` (discarding earlier windows'
+results) without recording the refusal in `fault_classification` or `infra_fault_rate`.
 
 ### Share one run id across a job's processes
 
@@ -711,7 +896,10 @@ fleet = SandboxFleet(cfg)              # generates unique fleet.owner (owner-<12
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status
-(`by_status`). `report.clean` is true when none is left. It checks only what
+(`by_status`), plus `snapshot_delete_failures` (a mapping of run-owned snapshot
+ID to error message for any snapshot whose teardown delete failed, stored as an
+unaliased `dict`, empty by default). `report.clean` is true when `surviving` and
+`snapshot_delete_failures` are both empty. It checks only what
 this process's reap targeted, never another caller's environments in the same
 atespace. An environment that `release()` or `release_all()` deleted before the
 teardown is not a target of the reap, so the report does not include it. The
@@ -721,7 +909,8 @@ raised as before and carries the report as `teardown_report`, or the verify's
 error as `teardown_report_error` when the verify raises too. An environment
 whose delete failed stays in each later report of the run until a verify reads
 it as gone. The backend keeps these targets for the 64 most recently reaped
-runs. `report.clean` is also true when `checked` is 0: no reap of the run was
+runs. `report.clean` is also true when `checked` is 0 and
+`snapshot_delete_failures` is empty: no reap of the run was
 recorded. A backend that cannot verify raises `NotImplementedError` after the
 reap, which is then complete.
 
@@ -1076,6 +1265,38 @@ routed through `image_templates` or `Task.template` sends no image, thus only
 `node_selector` applies to it. `client.get(id).node` reports the node an
 environment landed on.
 
+On pools where each worker holds one actor (for example one actor per GPU
+worker), set the opt-in `FleetConfig.max_running_per_pool` (`int` for a uniform
+cap per placement pool, or `dict[str, int]` keyed by canonical sorted `k=v,...`
+selector (unsorted comma-separated `k=v` keys are canonicalized at config time
+and padded, duplicate, or malformed keys are rejected), non-`"default"`
+`ate-env/domain` value, sole non-`"default"` selector value, or `"default"` for
+an empty selector; lookup checks canonical key first, then non-`"default"`
+`ate-env/domain`, then sole non-`"default"` value, leaving unmatched pools and
+`{}` uncapped). Each distinct canonical worker selector is tracked in its own
+bucket (so `{"ate-env/domain": "d0"}` and `{"ate-env/domain": "d0", "tier": "hot"}`
+have separate counters even when both match a `"d0"` cap). Slots are reserved
+conservatively for each in-flight acquire and checked-out handle (including a
+warm-claimed handle before its first guest wake); unclaimed warm-pool replicas
+do not hold a slot. `release()`, `recycle()`, `teardown()` (for pre-reap
+handed-out handles), acquire/setup errors, and cancellations free slots once
+cleanup completes. On `SubstrateBackendDriver`, a failed `delete` or `recycle`
+is caught and logged without raising (keeping the actor owned for `reap`), so
+the fleet's local reservation is freed while `teardown()` reaps remaining owned
+actors (a second `teardown()` after a failed `reap()` clears the reservation as
+well); a `CancelledError` or raising backend keeps the slot held until a retry
+or `teardown()`. Waits are bounded by `timeout_s` (`None` or `0` falls back to
+`acquire_timeout_s`) and fail fast with a retryable `no-capacity`
+`SandboxStartError` (`FL-117`) without calling `backend.acquire`. Note that in
+`run()`, workers take a global `concurrency` slot before the pool slot, so a
+full pool can hold `concurrency` slots (head-of-line blocking idle pools) and
+queued pool-cap timeouts count toward `infra_fault_rate`.
+`fleet.running_per_pool()` returns a snapshot of currently reserved/checked-out
+counts for capped, non-zero pools keyed by canonical selector (or `{}` when
+disabled). Because other processes and direct data-plane wakes can still occupy
+workers outside the fleet, consider enabling `--wake-no-capacity-grace` on
+`ate-env-api` (default `0`, off) alongside `max_running_per_pool`.
+
 `fleet.preflight_report()` checks the setup without warming anything and
 returns a `PreflightReport`: a `connectivity` check (ate-env-api answers,
 accepts the token, and answers in the atespace), one `image:<image>` check per
@@ -1097,6 +1318,55 @@ raised: `report.ok`, `report.failed`, and `report.check(name)` read it, and
 checks. `preflight()`, which `setup()` and `run()` call, runs the connectivity
 check and any configured server feature checks, raising on failure. The observer
 records the call as the phase `preflight_report`.
+
+For loaded digest-pinned derived images, `preflight_report()` appends disk
+headroom checks (`disk:<domain>` or `disk`) after `placement` and server feature
+checks, and optional pull-permission probes (`pull:<scope>`) last:
+
+- **Disk headroom (`node_disk_budget_bytes`, `image_sizes`, `unpack_factor`,
+  `disk_headroom_fraction`):** Reuses the single `ListPlacementDomains` call to
+  sum estimated unpacked image bytes per matched placement domain. Compressed
+  bytes per derived image come from `image_sizes[image]` first, then from the
+  maximum positive integer in `Task.metadata["image_bytes_compressed"]` across
+  loaded tasks without `Task.template`. Unpacked bytes are
+  `math.ceil(compressed * unpack_factor)`. `unpack_factor` defaults to `2.5`
+  (use `3.0` for heavier datasets such as R2E-Gym). Images without a known size
+  are never treated as zero: a domain whose known bytes fit reports `skipped`
+  with the unknown count, while a domain whose known bytes already exceed its
+  usable budget reports `failed`. When the server populates
+  `PlacementDomain.node_cache_bytes` (positive usable unpacked image-cache bytes
+  per node, already excluding `atelet` watermarks), it takes precedence over
+  `node_disk_budget_bytes` with `disk_headroom_fraction` defaulting to `0.0`.
+  Otherwise `node_disk_budget_bytes` (a single `int` or per-domain mapping
+  keyed by `<worker_namespace>/<name>` or `<name>`) supplies the raw budget with
+  `disk_headroom_fraction` defaulting to `0.20` (matching `atelet`'s 80%
+  image-cache low watermark, or pass any value in `[0.0, 1.0)`). When neither the
+  server nor `node_disk_budget_bytes` provides a budget, the domain check is
+  `skipped`.
+- **Pull permission (`check_pull=True`):** Opt-in (`False` by default so default
+  `preflight_report()` stays read-only). When enabled, sends at most one
+  `CheckImagePull` RPC per unique repository scope (`<host>/<project>/<repo>`
+  for `*.pkg.dev` Artifact Registry repositories with at least three non-empty
+  path segments, normalized registry host otherwise) and worker selector, capped
+  at 4 in flight with a 210 s per-call timeout (so a report with `N` probes can
+  take up to `ceil(N / 4) * 210 s` when the server does not answer). Each probe
+  tests one representative image under
+  `atelet`'s credential provider using an ephemeral disabled-golden template
+  without starting a golden snapshot bake. Because `atelet` caches unpacked
+  layers by digest, a node that already holds that digest skips the registry and
+  reports `ok` (noted in the check's `detail`). After the probe, the server
+  deletes the ephemeral actor and template. Any resource cleanup could not
+  delete is appended to `detail` (`undeleted_actor` / `undeleted_template`).
+  Older servers without `CheckImagePull` report `skipped`.
+
+```python
+report = fleet.preflight_report(
+    strict=True,
+    check_pull=True,
+    node_disk_budget_bytes=192 * 1024**3,
+    unpack_factor=3.0,  # e.g. for R2E-Gym
+)
+```
 
 `FleetConfig(preflight=True)` warms those pools before the run: `run()` puts
 every loaded task's digest-pinned image on every node of the pools its creates
@@ -1189,8 +1459,15 @@ an image's golden is ready it runs one `client.warm_image()` call for the
 image in the domain, in which ate-env-api creates probe environments with the
 domain's worker selector, round after round, until every node of the domain
 has run the image once, holding each probe until it runs (the layers and the
-golden snapshot are on its node by then), reading its node and deleting it. A
-domain warms `image_concurrency` (4) images at once; a domain's `node_slots`,
+golden snapshot are on its node by then), reading its node and deleting it.
+
+A plan entry (`PlacementEntry`) may also carry an optional `template` field to
+warm `(base_template, image)` pairs against different base templates in one pass
+(omitting it uses `PreflightWarmer(..., template_name=...)` or the server
+default). When an entry sets `template`, the corresponding `GoldenRecord` and
+`ImageCoverage` records carry that name in `base_template` so reports distinguish
+multiple templates that share one `rootfs_image`. A domain warms
+`image_concurrency` (4) images at once; a domain's `node_slots`,
 when the plan has it, caps that at `node_slots // probes_per_node`; across
 calls ate-env-api caps the probes in flight per node of one worker selector
 (`-warm-max-probes-per-node`, 2 unless raised, also the most it takes for
@@ -1207,7 +1484,9 @@ cut-off call carries the call's run id (its probes are
 with the `-<domain>-<image>-<attempt>` indexes the pass appends (the plan
 indexes of the pairs the pass warms, in base 36) is at most 20
 characters. `golden_timeout` (30 min) gives up on the goldens still
-baking once none became ready or failed for that long; a template with goldens disabled
+baking once none became ready or failed for that long (or per pair from poll
+slot acquisition when `golden_timeout_resets_on_progress=False`, bounded to
+`golden_poll_width` concurrent polls); a template with goldens disabled
 is recorded as `none` and warmed by cold boots.
 
 `PreflightCoverage` is the result: per image the golden's state, per domain
@@ -1255,8 +1534,12 @@ even when `cap` is below the demand and most of them were cold creates, and
 finishing a step drops only what its rollouts did not acquire, never the
 replicas of steps still live. Images change in parallel (`warm_parallelism`). A failed image lands in
 the returned `WarmReport.errors` and is retried on the next call, or is raised
-with `fail_fast=True`. `add_async` / `finish_async` / `close_async` run off the
-event loop, and an `AsyncSandboxFleet` works too.
+with `fail_fast=True`. On a `SandboxFleet`, `add_async` / `finish_async` /
+`close_async` run off the event loop. On an `AsyncSandboxFleet`, they await the
+fleet's async pool methods on the caller's event loop so gRPC channels stay on
+their owning loop. Pass `SnapshotPoolKey(source_snapshot)` alongside image
+strings in `counts` to warm snapshot-keyed pools without colliding with an image
+of the same name (see [Snapshots and forks in a fleet](#snapshots-and-forks-in-a-fleet)).
 
 The warmer sizes pools with `fleet.set_pool_replicas(img, n)` (shrinking deletes
 idle paused actors only), reads them with `fleet.pool_size(img)` (None when the
@@ -1275,6 +1558,145 @@ and the first warmer's demand excludes the grades. When
 share one pool key, so that fleet uses a single warmer whose demand includes
 the grades.
 
+### Snapshots and forks in a fleet
+
+`SandboxFleet`, `AsyncSandboxFleet`, and `SandboxHandle` expose snapshot and
+fork lifecycle calls through `BackendDriver` (`SubstrateBackendDriver` and
+`MockBackendDriver`). Sync methods submit through `LoopRunner.run`, and
+`RuntimeGuestHook` stays limited to guest calls. Custom `BackendDriver`
+subclasses inherit default snapshot and fork methods that raise
+`NotImplementedError`, and the fleet passes `source_snapshot` to `acquire` and
+pool methods only when set.
+
+```python
+from ate_env_rl import FleetConfig, SandboxFleet, Task
+
+def setup_task(task, handle):
+    handle.exec("git checkout -- . && pip install --no-index -e .", check=True)
+
+cfg = FleetConfig(
+    backend="substrate",
+    run_id="job-1",
+    label_environments=True,
+    task_setup_snapshot=setup_task,
+    task_setup_snapshot_ttl_s=3600.0,
+)
+with SandboxFleet(cfg) as fleet:
+    task = Task(id="t1", image="docker.io/library/python@sha256:...")
+    snap = fleet.ensure_task_snapshot(task)
+    seeded = fleet.acquire(task, source_snapshot=snap.id)
+    result = fleet.fork_with_snapshot(snap.id, 4)  # FleetForkResult(handles, source_tag)
+    fleet.release([seeded, *result.handles])
+```
+
+- **Saving snapshots (`SandboxHandle.snapshot` / `snapshot_async`):** Call
+  `handle.snapshot(name, *, time_to_live=None, labels=None, shared=False)` to
+  save a `SnapshotInfo`. When `shared=False`, the fleet tracks the snapshot for
+  `teardown()` regardless of `FleetConfig.label_environments`. When
+  `label_environments=True` and `shared=False`, the fleet merges
+  `FLEET_RUN_ID_LABEL` and `FLEET_OWNER_LABEL` into a copy of `labels`
+  (rejecting reserved keys and more than 30 caller labels with
+  `ValidationError`, and omitting `FleetConfig.labels`). When
+  `label_environments=False` or `shared=True`, run labels are omitted. Any
+  successful call evicts a matching `ensure_task_snapshot` cache entry for that
+  ID. When `shared=True`, a successful call also clears any stale run-owned
+  tracking for that ID, and `teardown()` spares the snapshot. Failed or
+  cancelled calls leave the snapshot untracked.
+- **Acquiring from a snapshot and recycling:** `acquire(..., source_snapshot=...)`
+  (and `AsyncSandboxFleet.acquire_batch(..., source_snapshot=...)`) bypasses
+  derived image-template creation and image warm pools, omits `template` and
+  `rootfs_image` on `Client.create`, and sends only `node_selector` as
+  `worker_selector`. It applies `egress_policy` (with `Task.egress_policy`
+  precedence), `labels`, `time_to_live` (with renewal tracking), and
+  `max_running_per_pool`. Calling `recycle` on a cold snapshot-seeded handle
+  deletes it and records a `release` phase. A handle claimed from a
+  snapshot-keyed warm pool returns to that snapshot pool unless
+  `set_egress_policy` ran or the handle was marked lost.
+- **Forking (`fork` / `fork_with_snapshot`):** Both accept a live
+  `SandboxHandle` or a `source_snapshot` string, plus `count=0` (inferred from
+  `ids` when given), `ids`, `id_prefix`, `snapshot_id`,
+  `snapshot_time_to_live`, and `worker_selector`. `fork` returns
+  `list[SandboxHandle]`, and `fork_with_snapshot` returns
+  `FleetForkResult(handles, source_tag)`. Every copy is registered for
+  `release`, `release_all`, `teardown`, and `RunReport`, and `Observer` records
+  a `fork` phase. Calling `recycle` on a forked handle deletes it.
+  `ForkEnvironment` creates copies with no labels and no environment deadline,
+  so forked copies do not enter TTL renewal and are invisible to
+  `reap_by_label` and `verify_by_label`. A named snapshot created with
+  `snapshot_id` is caller-managed and spared by `teardown()`. Set
+  `snapshot_time_to_live` or call `delete_snapshot` to remove it. When
+  `max_running_per_pool` is set, `fork` reserves slots atomically in the target
+  pool (explicit `worker_selector`, else the source handle's selector, else
+  `"default"` for a snapshot source) and fails fast with a `no-capacity`
+  `SandboxStartError` when a valid copy count exceeds the cap.
+- **Listing, deleting, and teardown:** `list_snapshots(*, label_selector=None,
+  include_internal=False, page_size=0, page_token="")` returns `SnapshotPage`,
+  and `delete_snapshot(name, *, force=False)` returns `None` while propagating
+  `FailedPreconditionError` and `NotFoundError`. A successful delete or
+  `NotFoundError` drops the snapshot from teardown tracking and evicts any
+  matching `ensure_task_snapshot` cache entry. `teardown()` deletes tracked
+  run-owned snapshots with `force=False` after reaping environments and warm
+  pools, treats `NotFoundError` as gone, and continues past individual errors.
+  Failed deletes stay tracked for a later `teardown()` and appear in
+  `TeardownReport.snapshot_delete_failures` when `verify=True`. With
+  `verify=False`, `teardown()` returns `None` and logs one warning per failed
+  snapshot delete. If `reap` raises, `teardown()` skips snapshot deletion and
+  keeps every snapshot tracked.
+- **Cross-process snapshot reap (`reap_snapshots_by_label` /
+  `reap_snapshots_by_label_async`):** Mirrors `reap_by_label` for crashed runs.
+  It validates arguments before any RPC, requires `"snapshot_policy"` on
+  `GetServerInfo` (raising `PreflightError` naming
+  `--environment-store=configmaps` when absent or `UNIMPLEMENTED`), pages
+  `Client.list_snapshots` with `page_size=100` and `include_internal=False`,
+  confirms every returned snapshot carries all selector labels, supports
+  `dry_run=True`, and deletes with `force=False` and bounded `concurrency`
+  (default 16) without retrying failures. `NotFoundError` counts in
+  `ReapReport.already_gone`, and `deadline_s` bounds `GetServerInfo`, listing,
+  and deletes. Reap environments first (or rely on deferred deletion under
+  `--environment-store=configmaps`) and stop the target owner before calling.
+- **Snapshot warm pools (`SnapshotPoolKey`):** Pass
+  `SnapshotPoolKey("snap-1")` to `LookaheadWarmer.add`, `set_pool_replicas`,
+  `unwarm_image`, `pool_size`, and `acquired_count` (`warm_image` and
+  `warm_images` reject `SnapshotPoolKey` with `ValidationError`). Snapshot pools
+  stay separate from image pools of the same string, stay isolated per egress
+  policy, appear in `wait_pools_ready()`, and drain during `teardown()` before
+  run-owned snapshots are deleted. Without `--environment-store=configmaps`, an
+  in-flight `wait=False` warm `suspend()` (the default for
+  `LookaheadWarmer.add` and `add_async`) still borrows the snapshot during
+  `teardown()`, so `DeleteSnapshot(force=false)` fails with
+  `FailedPreconditionError` and the snapshot stays tracked for retry. Pass
+  `wait=True`, call `wait_pools_ready()`, or retry `teardown()` once the
+  suspend finishes. With `--environment-store=configmaps`, deletion is
+  deferred.
+- **Task setup hook and secret boundary (`ensure_task_snapshot`):**
+  `ensure_task_snapshot(task, *, name=None, labels=None, time_to_live=None)`
+  deduplicates concurrent callers per `(task.id, task.image, task.template)`,
+  runs `FleetConfig.task_setup_snapshot(task, handle)` once, saves the snapshot
+  with `shared=False`, releases the setup handle, and caches `SnapshotInfo`.
+  When `name` is `None`, it generates `task-<sha256[:12]>-<8 random hex>` from
+  `f"{task.id}\0{task.image}\0{task.template or ''}"`. Before acquiring, it
+  validates `task`, `name` (DNS-1123 label without `fork-` prefix), a copy of
+  `labels` (`EM-4` limits: up to 30 non-reserved entries when
+  `label_environments=True`, or 32 when false), and `time_to_live` (`0` or
+  `[1e-6, MAX_TIME_TO_LIVE_S]` seconds) with `ValidationError`.
+  `task_setup_snapshot_ttl_s` requires `[1e-6, MAX_TIME_TO_LIVE_S]` seconds. An
+  explicit `time_to_live` (including `0`) overrides
+  `task_setup_snapshot_ttl_s`. When a snapshot's `expire_time` is at or before
+  the current UTC time (naive datetimes treated as UTC), `ensure_task_snapshot`
+  skips caching it or evicts the cached entry and reruns setup. The old snapshot
+  ID stays tracked for `teardown()` in case the server has not swept it yet
+  (reusing the same explicit `name` before the tag is removed fails with
+  `ALREADY_EXISTS`). On `SandboxFleet`, the hook runs on the caller
+  thread and an awaitable return value is closed and raises `TypeError`. On
+  `AsyncSandboxFleet`, async hooks are awaited and sync hooks run in a worker
+  thread with the setup handle's sync calls bridged onto the caller's event
+  loop. Put only shared,
+  task-level setup (repository checkout, dependency installs, build caches, and
+  public fixtures) inside `task_setup_snapshot`. Every rollout cloned from the
+  snapshot inherits its filesystem and memory, so inject per-rollout secrets,
+  API tokens, credentials, rollout IDs, and unique random seeds only after
+  `acquire(..., source_snapshot=...)` or `fork(...)` returns.
+
 ### RL rollouts and benchmark adapters
 
 [USER_GUIDE.md](USER_GUIDE.md) covers what is specific to RL: overlapping
@@ -1286,13 +1708,15 @@ The R2E-Gym adapter (`ate_env_rl.adapters.r2egym`) propagates SDK infrastructure
 of turning them into agent observations:
 
 - **Propagated faults:** `InfrastructureError` (`SandboxStartError`, `SandboxUnavailableError`,
-  `SandboxProtocolError`, `CommandStartError`) propagates from `env.step()`, commands, file copies,
-  setup, and `compute_reward()`, keeping its `retryable` flag (`compute_reward()` returns no
-  reward). Non-`InfrastructureError` handle exceptions also propagate without latching.
-- **Per-episode latch (`TX-13`):** `SandboxStartError` with `reason == "crashed"` or any
-  `retryable == False` `InfrastructureError` blocks further calls on that environment. Trainers
-  retry retryable lost-sandbox faults on a fresh sandbox and classify per-call `CommandStartError`
-  and `SandboxProtocolError` separately rather than masking them as sandbox loss.
+  `SandboxLostError`, `SandboxProtocolError`, `CommandStartError`) propagates from `env.step()`,
+  commands, file copies, setup, and `compute_reward()`, keeping its `retryable` flag
+  (`compute_reward()` returns no reward). Non-`InfrastructureError` handle exceptions also propagate
+  without latching.
+- **Per-episode latch (`TX-13`, `FL-94`):** `SandboxLostError` (of any reason), `SandboxStartError`
+  with `reason == "crashed"`, or any `retryable == False` `InfrastructureError` blocks further calls
+  on that environment. Trainers retry retryable lost-sandbox faults on a fresh sandbox and classify
+  per-call `CommandStartError` and `SandboxProtocolError` separately rather than masking them as
+  sandbox loss.
 - **Clearing the latch:** Acquire a new handle, or rebind a new `sandbox_id` through `reset()`.
 - **Live sandbox outcomes (`TX-3`):** In-guest non-zero exits and command timeouts stay R2E-Gym
   `(output, exit code)` results.
@@ -1312,7 +1736,7 @@ pip install './clients/python[tracing,metrics]'
 **Run report** (always on, no dependency). After `fleet.run(...)`,
 `fleet.report` is a `RunReport` with per-phase count, total and max
 (`preflight`, `plan`, `preflight_images`, `ensure_template`, `preflight_golden`, `preflight_probe`, `warm_pool`, `acquire`,
-`process`, `recycle`, `release`, `teardown`), claims, task outcomes and
+`fork`, `process`, `recycle`, `release`, `teardown`), claims, task outcomes and
 warm replicas:
 
 ```python
@@ -1416,13 +1840,20 @@ recording, even for a later fleet with `enable_metrics=False`. The fleet records
 records `ate_env_client_faults_total` (`operation, tier, category`, lazily
 registered on first fault observation across the 14 classified client and handle
 operations) alongside `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
-(`warm_claim` is the time to validate a warm claim; the resume itself
-happens on the first guest request, so it lands in the first `exec`).
+(`warm_claim` is the time to validate a warm claim; the resume itself happens on the
+first guest request, so it lands in the first `exec` when `ENV_BENCH_MODE=off`, or in
+`ttfi` and `ready_to_first_command` when `ENV_BENCH_MODE` is `measure` or `trace`).
 Each `SandboxHandle` also records, with `status` and `source` labels,
 `ate_env_client_ttfi_seconds` (time to first instruction: from the ask for a
-sandbox, before any slot wait, to the first command being issued; the boot or
-wake wait the server performs inside that first call is not included, see
-`ate_env_api_create_to_ready_seconds` for it), and
+sandbox, before any slot wait, to the first command being issued; when
+`ENV_BENCH_MODE` is `measure` or `trace`, `SandboxHandle` runs a `true`
+readiness probe (shared across concurrent `exec_async` callers on the same
+handle) before recording `ttfi` and `ready_to_first_command` so both
+include the server-side boot/wake wait instead of the first `exec`, plus one
+`true` round trip even on an already-awake sandbox; in `off` mode no extra
+probe runs and `ate_env_api_create_to_ready_seconds` sizes that wait; the Go
+client in `clients/go/env.go` runs no probe, so Python and Go `ttfi` differ in
+bench modes), and
 `ate_env_client_{grade,read_file,write_file}_seconds` for those operations.
 A command counts as grading only when `exec(..., phase="grade")` says so. The
 R2E-Gym adapter tags the commands of `compute_reward`, `SweBenchAdapter` tags
@@ -1572,15 +2003,20 @@ Like otelgrpc, the client reads `OTEL_SEMCONV_STABILITY_OPT_IN` once at import:
 `rpc.method` (`CreateEnvironment`), and `rpc/dup` gives both sets, with the full
 `rpc.method`. Set it to the same value for the client and for `ate-env-api`.
 
-**Time to first instruction.** `acquire` ends when the create call
-returns. The wake and readiness wait happen inside the first command, so the
-first `exec` span of each sandbox holds wake time plus command time. Two
-numbers follow from the spans: `ttfi`, the start of `ate_env_client.acquire`
-to the start of the `ate_env_client.exec` span with
-`ate_env.first_command=true` and the same `ate.actor.name` (what
-`ate_env_client_ttfi_seconds` records), and `ttfic`, the same start to that
-span's end, which holds the wait. These equal the swebench loader's `ttfi` and
-`ttfic`, so a real trainer and the loader report the same client-side numbers.
+**Time to first instruction.** For a fleet `SandboxHandle`, `ttfi` runs from
+the start of `ate_env_client.acquire` to the start of the `ate_env_client.exec`
+span with `ate_env.first_command=true` and the same `ate.actor.name`. `ttfic`
+runs from the same start to that span's end. In `ENV_BENCH_MODE=off`, the first
+`exec` span includes the wake wait. In `measure` and `trace`, the `true` readiness
+probe moves that wait into `ttfi`. In all modes, `ttfic` includes the wait.
+
+In `measure` and `trace`, each `exec_async` caller's `timeout_s` covers the
+readiness probe. If `StartProcess` reports `UNAVAILABLE`, that budget also
+covers the check for sandbox loss. If time runs out during this check, the
+caller may get `CommandTimeoutError` (a timed-out result with `check=False`)
+instead of `SandboxUnavailableError`, leaving the handle unmarked as lost.
+This is most likely when the remaining time is shorter than the server's
+`ProbeRunningBudget` (3 s by default).
 
 **Where spans go.** The client never installs the process-global
 OpenTelemetry `TracerProvider`. Its tracers choose a provider each time a span

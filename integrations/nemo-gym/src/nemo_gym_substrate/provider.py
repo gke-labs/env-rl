@@ -15,7 +15,7 @@
 """NeMo Gym sandbox provider backed by Agent Substrate.
 
 Each sandbox is a Substrate actor fronted by the ``ate-env`` API
-(https://github.com/agent-substrate/env), reached through this repo's Python
+(https://github.com/gke-labs/env-rl), reached through this repo's Python
 client, ``ate_env_rl`` (``clients/python``). Environment lifecycle (create, get, delete) goes to
 ``ateenv.v1alpha.EnvironmentService`` on ``ate-env-api``; command execution and
 file transfer go to the ``ProcessService`` / ``FileSystemService`` served by
@@ -36,9 +36,10 @@ import os
 import shlex
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import grpc
 from ate_env_rl import (
@@ -292,7 +293,7 @@ class ConnectionConfig:
     _ALLOWED = frozenset({"api_url", "request_timeout_s", "endpoint_url", "auth_token_file"})
 
     @classmethod
-    def from_mapping(cls, options: Mapping[str, Any]) -> "ConnectionConfig":
+    def from_mapping(cls, options: Mapping[str, Any]) -> ConnectionConfig:
         _require_keys(options, cls._ALLOWED, "sandbox.substrate.connection")
         endpoint_url = options.get("endpoint_url")
         auth_token_file = options.get("auth_token_file")
@@ -396,7 +397,7 @@ class CreateConfig:
     )
 
     @classmethod
-    def from_mapping(cls, options: Mapping[str, Any]) -> "CreateConfig":
+    def from_mapping(cls, options: Mapping[str, Any]) -> CreateConfig:
         _require_keys(options, cls._ALLOWED, "sandbox.substrate.create")
         policy = str(options.get("suspend_policy", cls.suspend_policy))
         if policy != _POLICY_NEVER and policy not in _POLICY_MODES:
@@ -430,7 +431,7 @@ class SubstrateProviderOptions:
     _ALLOWED = frozenset({"template", "atespace", "namespace"})
 
     @classmethod
-    def from_mapping(cls, options: Mapping[str, Any]) -> "SubstrateProviderOptions":
+    def from_mapping(cls, options: Mapping[str, Any]) -> SubstrateProviderOptions:
         _require_keys(options, cls._ALLOWED, "SandboxSpec.provider_options")
         return cls(
             template=options.get("template"),
@@ -598,8 +599,9 @@ class SubstrateSandboxProvider:
 
         argv = ["sh", "-c", command]
         # The guest enforces the deadline itself and kills the process group
-        # with SIGKILL when it elapses, so a runaway process never outlives the
-        # call that started it and the image needs no `timeout` binary. `is not
+        # with SIGKILL when it elapses, so a command that runs on never
+        # outlives its call and the image needs no `timeout` binary. A child
+        # that the command left in the background does outlive it. `is not
         # None` so an explicit 0 means "shortest deadline", not "unlimited".
         guest_timeout = (
             None if timeout_s is None else max(_MIN_GUEST_TIMEOUT_S, float(timeout_s))

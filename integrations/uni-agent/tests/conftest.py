@@ -20,6 +20,19 @@ from ._stack import Fakes, serve_fakes
 __all__ = ["Fakes", "fake_stack", "serve_fakes"]
 
 
+@pytest.fixture(autouse=True)
+def _clear_ambient_substrate_env(monkeypatch):
+    """Keep host SUBSTRATE_ENV_AUTH_TOKEN* and SUBSTRATE_ENV_TLS_* variables from affecting hermetic tests."""
+    for name in (
+        "SUBSTRATE_ENV_AUTH_TOKEN",
+        "SUBSTRATE_ENV_AUTH_TOKEN_FILE",
+        "SUBSTRATE_ENV_TLS_CA_FILE",
+        "SUBSTRATE_ENV_TLS_SERVER_NAME",
+        "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 async def fake_stack():
     """An in-process grpc.aio server with the fake services, plus a Client bound to it."""

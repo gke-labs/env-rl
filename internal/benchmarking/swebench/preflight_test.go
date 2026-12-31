@@ -32,7 +32,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 const (
@@ -1268,5 +1268,30 @@ func TestPreflightGoldenPolicyFail(t *testing.T) {
 	report, err, _ = runPreflight(t, api, func(o *PreflightOptions) { o.Golden = GoldenPolicyFail })
 	if err != nil || !report.Complete {
 		t.Errorf("ready goldens: err = %v, complete = %v; want a complete pass", err, report.Complete)
+	}
+}
+
+func TestNewPreflightWarmerRejectsPerEntryTemplates(t *testing.T) {
+	plan := &schema.ImagePlacement{
+		SchemaVersion: schema.SchemaVersion,
+		UnpackFactor:  2.5,
+		Replication:   1,
+		Domains: []schema.PlacementDomain{{
+			Name:     "d0",
+			Selector: map[string]string{"pool": "p0"},
+			Nodes:    1,
+		}},
+		Images: []schema.ImagePlacementEntry{
+			{Image: pfImgA, Template: "tmpl-one", Domains: []string{"d0"}},
+			{Image: pfImgA, Template: "tmpl-two", Domains: []string{"d0"}},
+		},
+	}
+	_, err := NewPreflightWarmer(PreflightOptions{
+		Plan:    plan,
+		Backend: newFakeBackend(t, newPreflightFake()),
+		RunID:   "pf-tmpl",
+	})
+	if err == nil || !strings.Contains(err.Error(), "tmpl-one") || !strings.Contains(err.Error(), "PreflightWarmer") {
+		t.Fatalf("NewPreflightWarmer with per-entry templates = %v, want error naming template and Python PreflightWarmer", err)
 	}
 }

@@ -36,8 +36,8 @@ func SetWarmTimings(t *testing.T, retryInitial, retryMax, deleteTimeout time.Dur
 	})
 }
 
-// SetTemplateRecreateTimeout sets the bound of the recreate loop for the
-// duration of t.
+// SetTemplateRecreateTimeout sets the bound of the recreate loop and
+// waitForTemplateDelete for the duration of t.
 func SetTemplateRecreateTimeout(t *testing.T, d time.Duration) {
 	old := templateRecreateTimeout
 	templateRecreateTimeout = d
@@ -57,6 +57,13 @@ func (s *Server) WarmProbesInFlight() int {
 		w.mu.Unlock()
 	}
 	return total
+}
+
+// WarmSlotRegistryLen reports how many selector keys warmSlots holds.
+func (s *Server) WarmSlotRegistryLen() int {
+	s.warmSlots.mu.Lock()
+	defer s.warmSlots.mu.Unlock()
+	return len(s.warmSlots.m)
 }
 
 // SetWarmLateCreateSettle sets how long WarmImage watches for the late create
@@ -100,3 +107,17 @@ const (
 	DeadlineDeleteTries = deadlineDeleteTries
 	DeadlineTryInterval = deadlineTryInterval
 )
+
+// ForkPrepWaiters reports how many callers are currently awaiting an in-flight
+// ForkEnvironment suspend/tag preparation for (atespace, id).
+func (s *Server) ForkPrepWaiters(atespace, id string) int {
+	s.forkOps.mu.Lock()
+	defer s.forkOps.mu.Unlock()
+	prep, ok := s.forkOps.inFlight[forkSourceKey{atespace: atespace, id: id}]
+	if !ok {
+		return 0
+	}
+	prep.mu.Lock()
+	defer prep.mu.Unlock()
+	return prep.prepWaiters
+}

@@ -142,6 +142,16 @@ traces:
   `/r2e_tests` hide/restore commands while keeping compound commands that also
   perform other work (logging a warning naming each trajectory and step), and
   guards `/r2e_tests` symlink restoration (`ln -sfn`) before `run_tests.sh`.
+  A command that only creates archives under `/tmp/` with supported `tar`
+  short options (`-c`, one `-f`, `-C`, and `z`, `j`, `J`, `a`, `Z`, `v`, `h`,
+  `p`, `P`, `S`) and no empty option bundles, pipes, redirections, `&`,
+  backslashes, parentheses, braces, `#`, or substitutions (such as
+  `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests` or
+  `tar -czf/tmp/r2e_tests.tar.gz /r2e_tests`) removes nothing and is kept.
+  When a removed command created an archive with a matching `tar` clause, a
+  later `read_file` of that archive is removed too and counted in
+  `removed_dependent_reads`, until a kept `write_file` or matching `tar`
+  clause writes the archive again.
   Transformation counts are printed to stderr and always written to
   `convert-stats.json` in the output directory (even when all counts are zero).
 - `-pace-start-to-start`: records start-to-start intervals in `Step.Think` and
@@ -154,13 +164,14 @@ API server included, which is what a trainer sees):
 
 | Event | Meaning |
 |---|---|
-| `create` | CreateEnvironment call |
-| `ttfi` | the ask for a sandbox to the first command being issued (time to first instruction) |
-| `ttfic` | the ask to the first command's return (time to first instruction complete): the boot or restore wait lives here |
-| `wake` | first command after a suspend park, including the wake it triggers |
+| `create` | CreateEnvironment call. Under `-snapshot-after-setup`, carries `source` (`snapshot_resume` when seeded, `cold_create` when unseeded) and `snapshot` on seeded creates |
+| `ttfi` | the ask for a sandbox to the first command being issued (time to first instruction). Under `-snapshot-after-setup`, seeded fresh-step events carry `snapshot` |
+| `ttfic` | the ask to the first command's return (time to first instruction complete): the boot or restore wait lives here. Under `-snapshot-after-setup`, seeded fresh-step events carry `snapshot` |
+| `wake` | first command after a suspend park (or a leader's first `steps` command after `CreateSnapshot` under `-snapshot-after-setup`, tagged with `phase=snapshot_wake`), including the wake it triggers |
 | `step` (by name) | each trajectory step, with exit code; the reward step carries the reward and an output tail |
-| `task` | one replay end to end, ok and reward |
+| `task` | one replay end to end, ok and reward. Under `-snapshot-after-setup`, seeded fresh-step events carry `snapshot` |
 | `suspend`, `delete` | the calls. The step loop's park (`-mode steps` without `-strategy`, `-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause` or `-prefetch`) sends a `suspend` again when it fails with a transient error (gRPC `Unavailable`, `DeadlineExceeded`, `Unknown`, `Internal` or `Aborted`), after the `-wake-backoff` pauses and until the next pause would end after `-wake-budget`; the event covers every attempt and the pauses, carries `attempts`, and counts as `retried` in the report (and as `recovered` under `snapshot_restore_failure` in the fault table). There is no run-wide limit: each failing suspend keeps its `-width` slot for up to `-wake-budget`, so in a control-plane outage parking `N` environments at width `W` takes about `ceil(N / W)` times that budget (about `N / W * 174 s` with the defaults, as the first-command retry does). Through ate-env-api a `delete` also includes its wait in the `-delete-rate` queue and any retry backoff, and so does the `park_s` of a `-park delete` run: the standard run's startup arm retires 890 environments per step, and at 200 per second with a burst of 200 the queue alone adds at least 3.4 s per step |
+| `snapshot_create`, `snapshot_delete` | under `-snapshot-after-setup`, the `CreateSnapshot` and `DeleteSnapshot` (`force=false`) calls, with `snapshot`, `dur_ms`, `ok`, and `err` (on failure). `snapshot_delete` runs during teardown after every environment delete finishes and includes its `-delete-rate` queue wait and retry backoff |
 | `step_barrier` | steps mode: first task start to last task end in a training step |
 | `park` | steps mode: parking the whole fleet; absent with `-park-each`, where the barrier includes the parking |
 | `run` | the whole run |
@@ -257,6 +268,7 @@ deletes:
 | `-task-order` | eval: `image` (default) runs an image's replays back to back, which with `-placement` and no `-domain-width` sends them all to one node at once; `round` runs replay k of every image before replay k+1, spreading one image's creates over the run (not with `-strategy`). With `-domain-width` the order applies in each domain's queue. An image with no more replays than domains has at most one replay in each domain, and `round` then spreads nothing for it. A `round` run records the `task_order` label |
 | `-rollouts` | steps: actors per image kept alive across the training steps |
 | `-adopt` | steps: start on the parked fleet an earlier run of the same `-run-id` left behind with `-keep` (ate-env-api only, at the step barrier or with `-park-each`). An environment that exists wakes on step 1 with `Trajectory.Reset`, and one that is missing is created. Needs a suspend park. Recorded as `adopt` |
+| `-snapshot-after-setup` | steps: snapshot the first fresh rollout of each instance, image, trajectory, and rendered `Trajectory.Setup` after `setup`, then create later fresh rollouts from that snapshot and skip `setup` (ate-env-api only). Needs a non-empty `setup` and the server's `snapshots` feature. Recorded as `snapshot_after_setup` |
 
 So `-images 445` is many images with one actor each, `-images 1
 -tasks-per-image 2000 -width 500` is one image with 2,000 actors 500 at a
@@ -325,12 +337,14 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    memory limits. Per task image, `ate-env-api` derives one template from that
    base on first use and bakes its golden snapshot.
 
-2. Set up an image mirror source in the cluster's region. Worker nodes pull
-   task images under their node service account. Public Docker Hub rate-limits
-   unauthenticated pulls, and cross-region pulls add latency to cold starts and
-   golden bakes. Store or proxy task images in a regional Artifact Registry
-   repository and grant the node service account
-   `roles/artifactregistry.reader`:
+2. Set up an image mirror source in the cluster's region. Substrate requires
+   digest-pinned image references (`<repo>@sha256:<64 hex>`) in `ActorTemplate`
+   objects and rejects mutable tags because changing an image invalidates
+   snapshots. Every dataset needs a tag-to-digest map before actors start.
+   Public Docker Hub rate-limits unauthenticated pulls, and cross-region pulls
+   add latency to cold starts and golden bakes. Store or proxy task images in a
+   regional Artifact Registry repository using one of the options below, then
+   grant pull access to it:
    - **Existing single-repository mirror**: when a source repository already
      stores every instance as a `sweb.eval.x86_64.<instance_id>` tag in one
      repository, list its tags to `/tmp/tags.txt` (excluding `-zran` variants)
@@ -343,6 +357,13 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
      crane ls "${SRC}" | grep -v -- '-zran$' > /tmp/tags.txt
      benchmarking/swebench/mirror-images.sh "${SRC}" "${DST}" /tmp/tags.txt 8
      ```
+
+     Both `mirror-images.sh` and `resolve_images.sh` (`mirror` and `proxy`
+     modes) share one `gcloud` OAuth token in a private temporary
+     `DOCKER_CONFIG` (refreshed every `CRANE_TOKEN_TTL` seconds and on HTTP 401)
+     so parallel `crane` workers do not race on `docker-credential-gcloud`, and
+     retry transient `crane` errors with exponential backoff
+     (`CRANE_MAX_ATTEMPTS`, `CRANE_RETRY_BASE_SEC`).
 
    - **Public Docker Hub source**: upstream SWE-bench Verified publishes 500
      separate repositories
@@ -362,12 +383,70 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
      Attach upstream Docker Hub credentials (`--remote-username` and
      `--remote-password-secret-version`) before pulling hundreds of distinct
      images. The remote repository resolves digests on demand and caches layers
-     in the region on first pull. For R2E-Gym tags,
+     in the region on first pull.
+
+   - **Artifact Registry pull access**: grant `roles/artifactregistry.reader` on
+     each repository the cluster pulls from (for example, `swebench` or
+     `dockerhub-remote`). On Workload Identity clusters, plain pulls by `atelet`
+     run on the pod network as `ns/ate-system/sa/atelet`. Host-network streaming
+     plugins (such as the GKE Image Streaming plugin) and nodes without Workload
+     Identity use the node service account. Without the `atelet` grant on a
+     Workload Identity cluster, pulls and golden bakes fail with a denied error
+     for `artifactregistry.repositories.downloadArtifacts`. Run both bindings to
+     cover both paths, or run only the `atelet` binding on Workload Identity
+     clusters without host-network streaming plugins (skip the `atelet` binding
+     on clusters where Workload Identity is disabled):
+
+     ```bash
+     CLUSTER_PROJECT=YOUR_CLUSTER_PROJECT
+     REPO_PROJECT="${CLUSTER_PROJECT}"   # change if the repository is in another project
+     REGION=us-central1
+     REPO=dockerhub-remote               # repeat for each repository (e.g. swebench)
+     CLUSTER_PROJECT_NUMBER="$(gcloud projects describe "${CLUSTER_PROJECT}" --format='value(projectNumber)')"
+
+     # 1. Workload Identity clusters (plain pulls by atelet):
+     gcloud artifacts repositories add-iam-policy-binding "${REPO}" \
+       --project="${REPO_PROJECT}" \
+       --location="${REGION}" \
+       --member="principal://iam.googleapis.com/projects/${CLUSTER_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${CLUSTER_PROJECT}.svc.id.goog/subject/ns/ate-system/sa/atelet" \
+       --role="roles/artifactregistry.reader"
+
+     # 2. Host-network streaming plugins (e.g. GKE Image Streaming) and non-WI nodes.
+     # Replace NODE_SA if your node pool uses a custom service account.
+     NODE_SA="${CLUSTER_PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+     gcloud artifacts repositories add-iam-policy-binding "${REPO}" \
+       --project="${REPO_PROJECT}" \
+       --location="${REGION}" \
+       --member="serviceAccount:${NODE_SA}" \
+       --role="roles/artifactregistry.reader"
+     ```
+
+   - **Tag-to-digest resolution for R2E-Gym (`resolve_images.sh`)**:
      [`../../integrations/uni-agent/scripts/resolve_images.sh`](../../integrations/uni-agent/scripts/resolve_images.sh)
-     supports default `MODE=proxy` (resolves digests through the remote
-     repository), `MODE=hubapi` (queries Docker Hub's tags API directly and
-     prefixes the remote repository path), and `MODE=mirror` (copies images by
-     digest into a standard Artifact Registry repository).
+     builds the required `{tag_ref: digest_ref}` JSON map using `MODE` (and
+     optional `MIRROR_NAME_SEP`, default `/`):
+     - `MODE=proxy` (default): resolves each digest through the remote
+       repository or mirror with `crane digest`. Requires `crane` and registry
+       credentials (`gcloud auth configure-docker <region>-docker.pkg.dev`).
+     - `MODE=hubapi`: queries Docker Hub's tags API directly and rewrites
+       output references to the target repository path. It avoids Docker Hub
+       pull quota during resolution and requires neither `crane` nor registry
+       credentials. Later node pulls still count against Docker Hub limits, so
+       attach upstream credentials to the remote repository before pulling many
+       images.
+     - `MODE=arapi`: lists a pre-mirrored Artifact Registry standard repository
+       through the Artifact Registry API (`gcloud artifacts docker images list
+       --include-tags`) and maps tags to digests with zero image pulls and no
+       `*-docker.pkg.dev` data-plane traffic. Requires `gcloud` with repository
+       read access, without `crane`.
+     - `MODE=mirror`: copies images by digest into a standard Artifact Registry
+       repository with `crane`, accepts `MIRROR_SOURCE_PREFIX` such as
+       `mirror.gcr.io`, skips tags whose digest already matches, and
+       checkpoints `images.json` atomically every `CHECKPOINT_INTERVAL` images.
+     - `MIRROR_NAME_SEP`: replaces `/` between the Docker Hub namespace and
+       repository in the target path across all four modes (for example,
+       `MIRROR_NAME_SEP=-` for mirrors that flatten `org/repo` into
+       `<registry>/org-repo`).
    - **In-cluster loader helper images**:
      [`./run-in-cluster.sh`](./run-in-cluster.sh) and
      [`./run-r2e-swebench.sh`](./run-r2e-swebench.sh) start a `keep` sidecar
@@ -477,7 +556,12 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    round. Across calls `ate-env-api` caps the probes in flight per node of
    one worker selector (`-warm-max-probes-per-node`, default 2, also the
    most it takes for `-probes-per-node`): calls beyond the cap wait for
-   slots on the server, and the coverage's `waited_ms` sums the wait. A
+   slots on the server, and the coverage's `waited_ms` sums the wait. Keep the
+   default on small or busy nodes, or raise `-warm-max-probes-per-node` on the
+   `ate-env-api` Deployment so the cap times the `ate-env-api` replica count
+   fits within the real sandbox slots per node while leaving room for concurrent
+   golden bakes (see
+   [`docs/deployment.md`](../../docs/deployment.md#1-deploy-the-kubernetes-resources)). A
    call the control plane cuts off is repeated with its own run id, for
    up to `-probe-timeout` and nine attempts, unless its stream showed
    every node already; a pair's coverage is the sum of its attempts. The
@@ -667,21 +751,43 @@ push, the last of `N` simultaneous shards waits for `N - 1` builds; size
 `KODATA_LOCK_TIMEOUT` to at least `(N - 1)` times one build+push (for example
 `600`–`900` on a cold build cache), or warm the cache with one shard first. The
 lock records the holder's PID and automatically removes stale locks if a
-previous holder died without running its `EXIT` trap (`SIGKILL` or OOM). Set
-`SKIP_REPORT=1` (default `0`) to skip the per-shard local
+previous holder died without running its `EXIT` trap (`SIGKILL` or OOM).
+Set `SKIP_REPORT=1` (default `0`) to skip the per-shard local
 `swebench-loader report` build when aggregating all shard `.jsonl` files
-afterward:
+afterward.
+
+To avoid build-lock delays during multi-shard launches, separate the image
+build from Job submission with `BUILD_ONLY=1` and `LOADER_IMAGE=<image>`.
+`BUILD_ONLY=1` stages `kodata`, builds and pushes the image with `ko`, prints
+only the image reference to stdout, and exits without calling `kubectl`.
+`LOADER_IMAGE=<image>` skips `kodata` staging and `ko` (no `KO_DOCKER_REPO`
+needed) and launches the Job directly with that image. Pass the same
+`-placement` and local `-trajectory` flags (in the same order) in both phases,
+and keep the dataset file and any local `-trajectory` files on disk at launch
+(unless passing already-baked `/var/run/ko/traj/<N>/<basename>` paths):
 
 ```bash
 export ENV_REPO="${PWD}"
 (
   mkdir -p /tmp/swe-16shards && cd /tmp/swe-16shards
+  # Phase 1: pre-build all shard images.
+  declare -a IMAGES=()
   for i in $(seq -w 1 16); do
-    KO_DOCKER_REPO=us-central1-docker.pkg.dev/PROJECT/bench \
+    img="$(
+      BUILD_ONLY=1 KO_DOCKER_REPO=us-central1-docker.pkg.dev/PROJECT/bench \
+        "${ENV_REPO}/benchmarking/swebench/run-in-cluster.sh" "rl-s${i}" "/tmp/shard-${i}.jsonl"
+    )" || exit 1
+    [[ -n "${img}" ]] || { echo "shard ${i}: empty image ref" >&2; exit 1; }
+    IMAGES["$((10#${i}))"]="${img}"
+  done
+  # Phase 2: launch all shards with exact stagger and zero ko build wait.
+  for i in $(seq -w 1 16); do
+    LOADER_IMAGE="${IMAGES[$((10#${i}))]}" \
     LOADER_CPU_REQUEST=4 LOADER_MEM_REQUEST=4Gi LOADER_MEM_LIMIT=16Gi \
-    SKIP_REPORT=1 KODATA_LOCK_TIMEOUT=600 \
+    SKIP_REPORT=1 \
       "${ENV_REPO}/benchmarking/swebench/run-in-cluster.sh" "rl-s${i}" "/tmp/shard-${i}.jsonl" \
       -mode steps -width 64000 -connections 64 &
+    sleep 6
   done
   wait
 )
@@ -691,6 +797,184 @@ In eval mode the per-loader `-delete-rate` (200/s by default) caps the shard's
 task rate at that many tasks per second once starts are warm; raise it for a
 throughput run. The events file lives in the pod until the copy at the end, so
 a shard that loses its pod loses its events.
+
+### Snapshot after setup
+
+`-snapshot-after-setup` saves the setup state of each task once and seeds later
+fresh rollouts from that snapshot (`SL-37` to `SL-40`). It lets a run measure
+whether snapshotting after `Trajectory.Setup` beats repeating setup across
+`-rollouts` copies of an instance. On one step, break-even holds when
+`setup_time * (rollouts - 1) > suspend + copy + leader_wake + N * restore_delta`,
+where `N` is `rollouts - 1` (the number of seeded rollouts) and `leader_wake` is
+the leader's restore after `CreateSnapshot`.
+
+The loader keys one snapshot per instance ID, image, trajectory name, and
+raw-byte digest of the rendered `Trajectory.Setup` (so binary `write.file`
+payloads stay distinct). On a fresh step, the first rollout of an
+uncached key acts as the leader. It creates its environment from the image, runs
+`Trajectory.Setup`, and calls `CreateSnapshot` (bounded by `-create-timeout`)
+with a fresh DNS-1123 ID `snap-<run-id>-<12 hex>-<16 random hex>` (at most 63
+characters, never starting with `fork-`). `CreateSnapshot` suspends the leader
+locally, so the leader's first command in `Trajectory.Steps` retries transient
+errors within `-wake-budget`, records a `wake` event with `phase=snapshot_wake`,
+and holds a `-wake-width` slot when `-wake-width` is set below `-width`
+(`-wake-width` requires a suspend park: `suspend`, `suspend-sync`, or
+`suspend-async`).
+
+Remaining rollouts of that key in the same step, and all surviving rollouts on
+later `-park delete` steps, call `CreateEnvironment` with `source_snapshot` and
+skip `Trajectory.Setup`. Each seeded request keeps `atespace` and the
+`-placement` `worker_selector` for the image, and omits `template` and
+`rootfs_image`. Later steps under `none`, `suspend`, `suspend-sync`, and
+`suspend-async` keep their environments and run `Trajectory.Reset`.
+
+Rollouts waiting for a leader stay queued in memory and hold no `-width`,
+`-create-width`, or `-wake-width` slot. When a leader fails in `Create`,
+`Setup`, or `CreateSnapshot`, the leader's task fails and waiters unblock at
+once. While the run context stays active, remaining rollouts of that key in the
+same step fall back to fresh `Create` and `Setup` without snapshotting. The
+loader clears failed keys before the next step so a later `-park delete` step
+can elect a new leader from the surviving rollouts. A failed
+`CreateFromSnapshot` fails that rollout's task and keeps the snapshot cached
+without falling back to fresh setup. It deletes the environment by name only
+when the create's outcome is unknown (for example `Unavailable` or a timeout),
+never after a definite refusal such as `AlreadyExists` or `NotFound`, so an
+existing environment of that ID stays.
+
+Keep per-rollout secrets and per-rollout identity in `steps` and out of `setup`.
+Every seeded rollout inherits the leader's filesystem and process state at the
+end of `setup`.
+
+Supported and refused combinations:
+
+- Works in the step loop (`-mode steps`) at the step barrier or with
+  `-park-each`, under `-park none` (barrier only), `delete`, `suspend`,
+  `suspend-sync`, or `suspend-async`, with `-rollouts >= 1`.
+- Requires `-backend substrate -access ate-env-api` (the default) and a server
+  whose `GetServerInfo` lists `snapshots`. `swebench-loader run` checks
+  `GetServerInfo` before opening `-out` or running `-preflight`.
+  `swebench-loader run -dry-run` checks the flags and driver without dialing the
+  API.
+- Requires at least one `setup` step in every active trajectory.
+  `swebench-gold`, `benchmarking/swebench/r2e-gold.yaml`, and `command-default`
+  define `setup`. The `workload-*` trajectories leave `setup` empty.
+- Refused outside `-mode steps`, with `-park fork`, with `-adopt`, with
+  `-images-per-step`, with `-strategy`, with any working-set flag (`-schedule`,
+  `-tasks-per-step`, `-group-size`, `-step-pause`, `-prefetch`), and on any
+  other backend or access mode.
+
+Cleanup runs without `-keep` after every environment delete in the run finishes,
+including after cancellation. Snapshot cleanup gets its own detached ten-minute
+timeout after environment teardown's ten-minute timeout (up to twenty minutes
+total). When the snapshot cleanup timeout expires, the loader skips remaining
+snapshots and logs a warning naming their IDs. The loader calls `DeleteSnapshot`
+with `force=false` (paced and retried under `-delete-rate`) for every created
+snapshot and for every freshly minted ID whose `CreateSnapshot` ended with a
+cut-off error (`Unavailable`, `DeadlineExceeded`, `Canceled`, `Unknown`,
+`Internal`, `Aborted`, `context.Canceled`, or `context.DeadlineExceeded`).
+Outright refusals (such as `AlreadyExists`, `InvalidArgument`, `NotFound`,
+`FailedPrecondition`, `PermissionDenied`, `ResourceExhausted`, or
+`Unimplemented`) send no `DeleteSnapshot`. `NotFound` counts as already gone: a
+created snapshot records an ok `snapshot_delete` event, and a cut-off snapshot
+records no event on a first-attempt `NotFound` or after retries of non-cut-off
+errors such as `ResourceExhausted`. When `NotFound` follows a cut-off
+`DeleteSnapshot` retry (such as `Unavailable`), the earlier attempt may have
+deleted the snapshot, so `EnvBackend` treats it as deleted and the loader
+records an ok `snapshot_delete` event. Any other error (such as
+`FailedPrecondition` after a failed environment delete) records a failed
+`snapshot_delete` event, logs a warning, keeps `force=false`, and continues
+deleting the remaining snapshots. With `-keep`, the loader skips
+`DeleteSnapshot` so kept seeded environments stay recoverable.
+
+Events, labels, and reporting:
+
+- The `run` event records `snapshot_after_setup=true` (omitted when off), and
+  `-label snapshot_after_setup=...` is refused so `report -arm` keeps snapshot
+  runs separate from baseline runs.
+- The loader records `snapshot_create` and `snapshot_delete` events, marks
+  seeded `create` events with `snapshot` and `source=snapshot_resume`, marks
+  unseeded `create` events with `source=cold_create`, marks seeded fresh-step
+  `ttfi`, `ttfic`, and `task` events with `snapshot`, and sets the `snapshot`
+  attribute on OTel event spans whenever `snapshot` is non-empty.
+- `swebench-loader report` summarizes `snapshot_create` and `snapshot_delete` in
+  `stats`, counts seeded and unseeded creates (including failed creates) in
+  `acquisition_sources`, and prints those counts in single-run text and Markdown
+  output (comparison tables omit the seeding line). Aggregate and per-step
+  `wake` stats include leader post-snapshot wakes, while `report` excludes
+  `phase=snapshot_wake` events from `reused` counts and `lifecycle_policy`
+  warming inference, and excludes `snapshot_create` from `paused_sandboxes`,
+  `parked_sandboxes`, and `peak_parked_sandboxes`. Failed `snapshot_create`
+  maps to Tier 3 `snapshot_restore_failure` (unless a higher-priority error
+  class matches). Failed `snapshot_delete` increments `post_rollout_errors`
+  without dropping a rollout.
+- Without `-park-each`, baseline creates all environments before any replay,
+  while `-snapshot-after-setup` runs each fresh create and replay back to back
+  inside `step_barrier` because followers wait for the leader's snapshot. That
+  also changes `ttfi`, `ttfic`, and `-create-width` wait placement (a single
+  slot spans create through the first command). Pass `-park-each` for matching
+  `step_barrier`, `ttfi`, `ttfic`, and `-create-width` windows, or compare `run`
+  wall time, `task`, `step`, `wake`, `snapshot_create`, and `snapshot_delete`.
+- On a seeded rollout, `steps[0]` is the first command, so the loader skips
+  `steps[0].think` to keep think time out of `ttfi`. Leaders and baseline
+  rollouts still sleep `steps[0].think` after `setup` (for example `1s` on
+  `swebench-gold`). Compare `env_wait_ms` and per-step durations, or account for
+  `steps[0].think` when reading `task` durations. Note that `env_wait_ms` is
+  omitted on seeded tasks when no step after `steps[0]` has `think > 0`.
+
+Run an A/B comparison across several reps with the same manifest, trajectory,
+and `-park-each` shape to compare setup-time savings and latency spread.
+`report -arm` prints `p50/p95` on stdout and writes pooled per-arm JSON (with
+`max_ms` in each `stats` entry). Pass the rep files directly for per-rep JSON:
+
+```bash
+COMMON=(
+  -endpoint https://127.0.0.1:7777 -tls-ca-file ca.pem -tls-server-name ate-env-api.ate-env.svc
+  -dataset /tmp/swebench-verified.jsonl
+  -exclude-file benchmarking/swebench/offline-exclusions.txt
+  -trajectory swebench-gold
+  -mode steps -park delete -park-each -images 10 -rollouts 8 -steps 1 -width 32
+)
+for rep in 1 2 3; do
+  go run ./cmd/benchmarking/swebench-loader run "${COMMON[@]}" \
+    -run-id "snap-base-${rep}" -out "/tmp/snap-base-${rep}.jsonl"
+  go run ./cmd/benchmarking/swebench-loader run "${COMMON[@]}" \
+    -snapshot-after-setup \
+    -run-id "snap-on-${rep}" -out "/tmp/snap-on-${rep}.jsonl"
+done
+go run ./cmd/benchmarking/swebench-loader report \
+  -arm base=/tmp/snap-base-1.jsonl,/tmp/snap-base-2.jsonl,/tmp/snap-base-3.jsonl \
+  -arm snap=/tmp/snap-on-1.jsonl,/tmp/snap-on-2.jsonl,/tmp/snap-on-3.jsonl \
+  -json /tmp/snap-compare.json
+go run ./cmd/benchmarking/swebench-loader report \
+  /tmp/snap-base-1.jsonl /tmp/snap-base-2.jsonl /tmp/snap-base-3.jsonl \
+  /tmp/snap-on-1.jsonl /tmp/snap-on-2.jsonl /tmp/snap-on-3.jsonl \
+  -json /tmp/snap-reps.json
+```
+
+Substrate's `TagStatus` does not report `size_bytes`. To measure real snapshot
+object sizes in GCS, run one pass with `-keep`, read each snapshot ID from the
+`snapshot_create` events, inspect its `SNAPSHOT` URI with `kubectl-ate`, and sum
+the objects under that URI with `gcloud storage du`:
+
+```bash
+go run ./cmd/benchmarking/swebench-loader run "${COMMON[@]}" \
+  -snapshot-after-setup -keep -run-id snap-size -out /tmp/snap-size.jsonl
+jq -r 'select(.event == "snapshot_create" and .ok) | .snapshot' /tmp/snap-size.jsonl
+kubectl-ate get tag -a ate-env <snapshot-id>
+gcloud storage du --summarize --readable-sizes "<snapshot_uri>/**"
+```
+
+The `.ok` filter above omits cut-off `snapshot_create` attempts that may still
+have stored a tag under `-keep`. Also check the loader's warning logs (or drop
+`and .ok` from the `jq` filter) to catch any cut-off snapshot IDs.
+
+Delete every kept environment before deleting its snapshot so no live actor
+loses its backing snapshot. Read the kept environment IDs from the `create`
+events, remove each with `ate-env delete <env-id>`, and then delete each tag
+with the `DeleteSnapshot` RPC (`force=false`). `kubectl-ate delete tag -a
+ate-env <snapshot-id>` also removes a tag, though it skips the borrower check
+that `DeleteSnapshot` (`force=false`) enforces, so verify every kept
+environment is gone before running it.
 
 ## Image-delivery and think-time workloads
 

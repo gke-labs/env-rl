@@ -26,7 +26,9 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import grpc
@@ -36,12 +38,19 @@ from ate_env_rl import (
     EnvError,
     EnvironmentInfo,
     EnvironmentStatus,
+    FailedPreconditionError,
+    GuestProbe,
     InfrastructureError,
+    InvalidArgumentError,
     NotFoundError,
+    ProbeResult,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
+    resolve_auth_token_source,
 )
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.errors import START_FAILURE_CRASHED
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -101,8 +110,10 @@ def test_rejects_a_host():
 
 def test_proxy_headers_carry_the_api_token_only():
     proxy_headers = AteEnvWorkspace.proxy_headers
-    assert proxy_headers(SimpleNamespace(api_token="tok")) == {"X-Env-Authorization": "Bearer tok"}
-    assert proxy_headers(SimpleNamespace(api_token=None)) == {}
+    assert proxy_headers(
+        SimpleNamespace(_auth_token_source=resolve_auth_token_source(auth_token="tok"))
+    ) == {"X-Env-Authorization": "Bearer tok"}
+    assert proxy_headers(SimpleNamespace(_auth_token_source=None)) == {}
 
 
 def test_is_a_remote_workspace():
@@ -456,6 +467,8 @@ def test_an_expired_capability_does_not_open_the_websocket(stack, tmp_path, monk
     monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "3")
     api_url, state = stack
     state.api_token = "api-secret"
+    # A v1 capability: a server that lists port_capability_mint refuses a 1 s TTL (CA-74).
+    state.features = None
     with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1) as ws:
         time.sleep(1.5)
         assert ws.execute_command("echo ok", timeout=30).stdout.strip() == "ok"  # the token
@@ -533,10 +546,12 @@ def test_errors_do_not_contain_the_capability(stack, tmp_path, no_finalizer):
 
 def test_resume_renews_the_capability(stack, tmp_path, monkeypatch):
     """A pause longer than ws_capability_ttl: the resume renews the capability, thus
-    a conversation reattached after it opens its event WebSocket."""
+    a conversation reattached after it opens its event WebSocket. A v1 capability: a server
+    that lists port_capability_mint refuses a 1 s TTL (test_ca74_workspace_rounds_ttl_up)."""
     monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
     api_url, state = stack
     state.api_token = "api-secret"
+    state.features = None
     with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1) as ws:
         before = _capability_of(ws)
         ws.pause()
@@ -636,6 +651,181 @@ def test_get_secrets_urls_carry_no_capability(monkeypatch, no_finalizer):
     assert "@" not in secrets["GH"].url
     assert "ate-env-capability" not in secrets["GH"].url
     assert secrets["GH"].url.endswith("/api/settings/secrets/GH")
+
+
+# -- minted port capabilities (CA-74) ---------------------------------------------
+
+MINT = "port_capability_mint"
+
+
+def _minted(state, ws) -> dict:
+    """The fake server's record of the capability in host."""
+    return state.minted[_capability_of(ws)]
+
+
+def _converse(ws) -> None:
+    conversation = _open_conversation(ws)
+    try:
+        assert conversation.state.id
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("source", ["api_token", "env"])
+def test_ca74_workspace_mints_capability(source, stack, tmp_path, monkeypatch):
+    """CA-74: on a server that lists port_capability_mint, host carries the capability that
+    the server minted for the bearer token, and the event WebSocket opens with it."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = ["rootfs_image", MINT]
+    kw = {"api_token": "api-secret"}
+    if source == "env":
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "api-secret")
+        kw = {}
+    with make(api_url, state, tmp_path, **kw) as ws:
+        assert _capability_of(ws).startswith("v2.")
+        assert state.mints == [{"id": ws.env_id, "atespace": DEFAULT_ATESPACE, "port": 8000,
+                                "ttl": 86400.0, "token": "api-secret", "client_cn": None}]
+        assert _minted(state, ws)["token"] == "api-secret"
+        _converse(ws)
+    assert _websocket_upgrades(state)
+
+
+@pytest.mark.parametrize("source", ["api_token_file", "env"])
+def test_ca74_workspace_mints_from_token_file(source, stack, tmp_path, monkeypatch):
+    """CA-74: api_token_file and SUBSTRATE_ENV_AUTH_TOKEN_FILE mint with the file's token."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("file-secret\n", encoding="utf-8")
+    state.api_token = "file-secret"
+    state.features = [MINT]
+    kw = {"api_token_file": token_file}
+    if source == "env":
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+        kw = {}
+    with make(api_url, state, tmp_path, **kw) as ws:
+        assert [m["token"] for m in state.mints] == ["file-secret"]
+        assert _minted(state, ws)["token"] == "file-secret"
+        _converse(ws)
+
+
+def test_ca74_workspace_resume_mints_capability(stack, tmp_path, monkeypatch):
+    """CA-74: resume() and renew_ws_capability() each mint a new capability."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = [MINT]
+    with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=60) as ws:
+        first = _capability_of(ws)
+        ws.pause()
+        ws.resume()
+        resumed = _capability_of(ws)
+        assert resumed != first and resumed in state.minted
+        ws.renew_ws_capability()
+        assert _capability_of(ws) not in (first, resumed)
+        assert [m["ttl"] for m in state.mints] == [60.0, 60.0, 60.0]
+        _converse(ws)
+
+
+def test_ca74_workspace_token_file_rotation(stack, tmp_path, monkeypatch):
+    """CA-74, CA-78: a token file rotation revokes the minted capability, and
+    renew_ws_capability() and resume() mint again with the current token."""
+    from openhands.sdk.conversation.exceptions import WebSocketConnectionError
+
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "3")
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+    state.features = [MINT]
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        _atomic_write_token(token_file, "tok-v2\n")
+        state.api_token = "tok-v2"
+        with pytest.raises(WebSocketConnectionError):
+            _open_conversation(ws)
+        ws.renew_ws_capability()
+        assert _minted(state, ws)["token"] == "tok-v2"
+        _converse(ws)
+
+        _atomic_write_token(token_file, "tok-v3\n")
+        state.api_token = "tok-v3"
+        ws.pause()
+        ws.resume()
+        assert _minted(state, ws)["token"] == "tok-v3"
+        _converse(ws)
+    assert [m["token"] for m in state.mints] == ["tok-v1", "tok-v2", "tok-v3"]
+
+
+@pytest.mark.parametrize("features", [None, [], ["rootfs_image"]])
+def test_ca74_workspace_v1_fallback(features, stack, tmp_path, monkeypatch):
+    """CA-74: a server that does not list port_capability_mint, or predates GetServerInfo,
+    gets a v1 capability from the bearer token at construction, renewal and resume."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = features
+    with make(api_url, state, tmp_path, api_token="api-secret") as ws:
+        assert _capability_of(ws).startswith("v1.")
+        ws.renew_ws_capability()
+        assert _capability_of(ws).startswith("v1.")
+        ws.pause()
+        ws.resume()
+        assert _capability_of(ws).startswith("v1.")
+        _converse(ws)
+    assert state.mints == []
+
+
+@pytest.mark.parametrize("knob, code, error", [
+    ("mint_code", grpc.StatusCode.FAILED_PRECONDITION, FailedPreconditionError),
+    ("mint_code", grpc.StatusCode.UNIMPLEMENTED, RpcError),
+    ("server_info_code", grpc.StatusCode.UNAVAILABLE, RpcError),
+])
+def test_ca74_workspace_mint_error_no_fallback(knob, code, error, no_finalizer, stack,
+                                               tmp_path):
+    """CA-74: when the server lists port_capability_mint and the mint fails, the workspace
+    raises the error and computes no v1 capability. A GetServerInfo error other than
+    UNIMPLEMENTED is raised too."""
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = [MINT]
+    setattr(state, knob, code)
+    with pytest.raises(error):
+        make(api_url, state, tmp_path, api_token="api-secret")
+    assert state.deletes == [state.creates[0]["id"]], "the failed constructor cleans up"
+
+    setattr(state, knob, None)
+    ws = make(api_url, state, tmp_path, api_token="api-secret")
+    try:
+        host = ws.host
+        setattr(state, knob, code)
+        for renew in (ws.renew_ws_capability, ws.resume):
+            with pytest.raises(error):
+                renew()
+            assert ws.host == host
+    finally:
+        ws.cleanup()
+    assert len(state.mints) == (4 if knob == "mint_code" else 1)
+
+
+def test_ca74_workspace_rounds_ttl_up(no_finalizer, stack, tmp_path):
+    """CA-74: the mint asks for ws_capability_ttl rounded up to whole seconds, thus a
+    value between 59 and 60 seconds passes as 60, and the server's InvalidArgument for a
+    value of 59 seconds or less is raised."""
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = [MINT]
+    with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=90.2) as ws:
+        assert state.mints[-1]["ttl"] == 91.0
+        assert _minted(state, ws)
+    with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=59.5) as ws:
+        assert state.mints[-1]["ttl"] == 60.0
+        assert _minted(state, ws)
+    with pytest.raises(InvalidArgumentError):
+        make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1)
+    assert state.mints[-1]["ttl"] == 1.0
+    assert len(state.deletes) == 3
 
 
 # -- answers that waiting cannot change ------------------------------------------
@@ -1177,10 +1367,11 @@ def test_oh15_in_guest_failure_and_timeout_stay_results(stack, tmp_path):
 ])
 def test_oh16_port_proxy_crashed_and_deleting_fail_fast(stack, tmp_path, kind, refuse):
     """OH-16: 410 and X-Env-State CRASHED/DELETING fail immediately with zero
-    retries and zero control-plane GetEnvironment calls."""
+    retries and zero control-plane GetEnvironment/ProbeEnvironment calls."""
     api_url, state = stack
     with make(api_url, state, tmp_path) as ws:
         gets_before = state.gets
+        probes_before = state.probes
         refusals_before = state.refusals
         state.refuse = refuse
         try:
@@ -1188,6 +1379,7 @@ def test_oh16_port_proxy_crashed_and_deleting_fail_fast(stack, tmp_path, kind, r
                 ws.execute_command("echo hi")
             _assert_lost_error(caught.value, kind, ws.env_id)
             assert state.gets == gets_before
+            assert state.probes == probes_before
             assert state.refusals == refusals_before + 1
         finally:
             state.refuse = None
@@ -1199,7 +1391,9 @@ def test_oh16_dropped_connection_raises_sandbox_unavailable_immediately(stack, t
     api_url, state = stack
     with make(api_url, state, tmp_path) as ws:
         gets_before = state.gets
+        probes_before = state.probes
         state.get_delay = 30.0
+        state.probe_delay = 30.0
         state.drop_connection = True
         try:
             t0 = time.monotonic()
@@ -1209,10 +1403,12 @@ def test_oh16_dropped_connection_raises_sandbox_unavailable_immediately(stack, t
             assert caught.value.retryable is True
             assert caught.value.sandbox_id == ws.env_id
             assert state.gets == gets_before
+            assert state.probes == probes_before
             assert state.refusals == 1
         finally:
             state.drop_connection = False
             state.get_delay = 0.0
+            state.probe_delay = 0.0
 
         transport = ws.client._transport
         real_inner = transport._inner
@@ -1227,6 +1423,7 @@ def test_oh16_dropped_connection_raises_sandbox_unavailable_immediately(stack, t
                 assert err.value.retryable is True
                 assert err.value.status == exc_cls.__name__
                 assert state.gets == gets_before
+                assert state.probes == probes_before
         finally:
             transport._inner = real_inner
 
@@ -1266,11 +1463,13 @@ def test_oh16_read_timeout_of_live_agent_server_stays_timeout(stack, tmp_path):
         prev_upstream = state.upstreams[8000]
         state.upstreams[8000] = f"127.0.0.1:{slow2.server_address[1]}"
         gets_before = state.gets
+        probes_before = state.probes
         try:
             with pytest.raises(httpx.ReadTimeout) as exc_info:
                 ws.client.get("/slow", timeout=0.05)
             assert not isinstance(exc_info.value, InfrastructureError)
             assert state.gets == gets_before
+            assert state.probes == probes_before
 
             transport = ws.client._transport
             real_inner = transport._inner
@@ -1283,6 +1482,7 @@ def test_oh16_read_timeout_of_live_agent_server_stays_timeout(stack, tmp_path):
                         ws.client.get("/slow")
                     assert not isinstance(caught.value, InfrastructureError)
                     assert state.gets == gets_before
+                    assert state.probes == probes_before
             finally:
                 transport._inner = real_inner
         finally:
@@ -1332,17 +1532,21 @@ def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
                         expected_cls = SandboxUnavailableError
 
                     state.refuse = refuse
+                    probes_before = state.probes
                     gets_before = state.gets
                     call_timeouts.clear()
                     try:
                         with pytest.raises(expected_cls) as caught:
                             ws.execute_command("echo hi")
-                        assert state.gets == gets_before + 1
+                        assert state.probes == probes_before + 1
+                        assert state.gets == gets_before
                         assert call_timeouts == [wsmod.STATE_READ_TIMEOUT]
                         assert caught.value.retryable is True
                         if outcome == "crashed":
                             assert isinstance(caught.value, SandboxStartError)
                             assert caught.value.reason == START_FAILURE_CRASHED
+                        else:
+                            assert type(caught.value) is SandboxUnavailableError
                     finally:
                         state.refuse = None
                         state.envs[ws.env_id] = dict(orig_env)
@@ -1363,11 +1567,11 @@ def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
             transport._inner = httpx.MockTransport(
                 lambda req: httpx.Response(500, stream=_EmptyStream())
             )
-            gets_before = state.gets
+            probes_before = state.probes
             with pytest.raises(SandboxStartError) as caught:
                 ws.client.get("/health")
             assert caught.value.reason == START_FAILURE_CRASHED
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
         finally:
             transport._inner = real_inner
             transport._final_state = None
@@ -1375,7 +1579,7 @@ def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
             state.envs[ws.env_id] = dict(orig_env)
 
         monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.2)
-        state.get_delay = 5.0
+        state.probe_delay = 5.0
         state.refuse = (503, "actor unavailable", {"Content-Type": "text/plain"})
         try:
             t0 = time.monotonic()
@@ -1383,14 +1587,14 @@ def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
             assert time.monotonic() - t0 < 2.0
             assert resp.status_code == 503
         finally:
-            state.get_delay = 0.0
+            state.probe_delay = 0.0
             state.refuse = None
 
 
 def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_path, monkeypatch):
-    """OH-17: Ambiguous responses pass through when GetEnvironment returns
+    """OH-17: Ambiguous responses pass through when ProbeEnvironment returns
     RUNNING, fails, or times out; JSON errors, non-empty 500s, and waking 503s
-    pass through with zero GetEnvironment calls."""
+    pass through with zero control-plane calls."""
     import ate_env_openhands.workspace as wsmod
 
     api_url, state = stack
@@ -1403,30 +1607,31 @@ def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_p
             ):
                 ws.client._transport._last_non_final_check = None
                 state.refuse = refuse
-                gets_before = state.gets
+                probes_before = state.probes
                 resp = ws.client.get("/health")
                 assert resp.status_code == refuse[0]
-                assert state.gets == gets_before + 1
+                assert state.probes == probes_before + 1
 
-            # GetEnvironment RPC error -> pass through
+            # ProbeEnvironment RPC error -> pass through
             ws.client._transport._last_non_final_check = None
             state.refuse = (503, "actor unavailable", {"Content-Type": "text/plain"})
-            state.get_code = grpc.StatusCode.UNAVAILABLE
-            gets_before = state.gets
+            state.probe_code = grpc.StatusCode.UNAVAILABLE
+            probes_before = state.probes
             resp = ws.client.get("/health")
             assert resp.status_code == 503
-            assert state.gets == gets_before + 1
-            state.get_code = None
+            assert state.probes == probes_before + 1
+            state.probe_code = None
 
-            # GetEnvironment timeout -> pass through
+            # ProbeEnvironment timeout -> pass through
             ws.client._transport._last_non_final_check = None
             monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.1)
-            state.get_delay = 2.0
+            state.probe_delay = 2.0
             resp = ws.client.get("/health")
             assert resp.status_code == 503
-            state.get_delay = 0.0
+            state.probe_delay = 0.0
 
-            # Non-ambiguous responses must never trigger GetEnvironment, even when CRASHED
+            # Non-ambiguous responses must never trigger ProbeEnvironment or GetEnvironment,
+            # even when CRASHED.
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
             non_ambiguous = [
                 (404, '{"detail":"not found"}', {"Content-Type": "application/json"}),
@@ -1441,6 +1646,7 @@ def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_p
                 (503, "waking", {"Content-Type": "text/plain", "X-Env-State": "RESUMING"}),
             ]
             gets_before = state.gets
+            probes_before = state.probes
             for refuse in non_ambiguous:
                 ws.client._transport._last_non_final_check = None
                 ws.client._transport._final_state = None
@@ -1448,9 +1654,10 @@ def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_p
                 resp = ws.client.get("/health")
                 assert resp.status_code == refuse[0]
                 assert state.gets == gets_before
+                assert state.probes == probes_before
         finally:
-            state.get_delay = 0.0
-            state.get_code = None
+            state.probe_delay = 0.0
+            state.probe_code = None
             state.refuse = None
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
 
@@ -1531,10 +1738,10 @@ def test_oh19_release_runtime_ignores_lost_sandbox(stack, tmp_path):
             state.refuse = (404, "no actor", {"Content-Type": "text/plain"})
             state.drop_connection = False
             state.envs.pop(ws.env_id)
-            gets_before = state.gets
+            probes_before = state.probes
             try:
                 scoped.release_runtime()  # must not raise
-                assert state.gets == gets_before + 1
+                assert state.probes == probes_before + 1
             finally:
                 state.envs[ws.env_id] = dict(orig_env)
 
@@ -1708,6 +1915,17 @@ def test_oh20_prop_error_classification_invariants(scenario):
                         atespace=atespace,
                         template=None,
                         status=status_map[cp_outcome],
+                    )
+
+                def probe(self, env_id: str, *, atespace: str = "ate-env", timeout=None):
+                    info = self.get(env_id, atespace=atespace)
+                    return ProbeResult(
+                        status=info.status,
+                        guest=(
+                            GuestProbe.REACHABLE
+                            if info.status == EnvironmentStatus.RUNNING
+                            else GuestProbe.NOT_PROBED
+                        ),
                     )
 
             mp.setattr(ws, "_ate", lambda: _FakeAte())
@@ -2384,56 +2602,56 @@ def test_state_read_bounds_timeout_and_throttles_non_final_checks(
             assert resp.status_code == 503
             assert captured_timeouts == [wsmod.STATE_READ_TIMEOUT]
 
-            # Failed GetEnvironment read (RPC error) arms the throttle so repeated
+            # Failed ProbeEnvironment read (RPC error) arms the throttle so repeated
             # ambiguous responses do not hammer the control plane on every request.
             ws.client._transport._last_non_final_check = None
-            state.get_code = grpc.StatusCode.UNAVAILABLE
-            gets_before = state.gets
+            state.probe_code = grpc.StatusCode.UNAVAILABLE
+            probes_before = state.probes
             assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
             assert ws.client._transport._last_non_final_check is not None
             assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
             assert ws.execute_command("echo hi").exit_code == -1
-            assert state.gets == gets_before + 1
-            state.get_code = None
+            assert state.probes == probes_before + 1
+            state.probe_code = None
 
-            # Timed-out GetEnvironment read also arms the throttle so subsequent
+            # Timed-out ProbeEnvironment read also arms the throttle so subsequent
             # ambiguous requests return immediately without blocking again.
             ws.client._transport._last_non_final_check = None
             monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.1)
-            state.get_delay = 2.0
-            gets_before = state.gets
+            state.probe_delay = 2.0
+            probes_before = state.probes
             assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
             t0 = time.monotonic()
             assert ws.client.get("/health").status_code == 503
             assert time.monotonic() - t0 < 0.5
-            assert state.gets == gets_before + 1
-            state.get_delay = 0.0
+            assert state.probes == probes_before + 1
+            state.probe_delay = 0.0
             monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 5.0)
 
-            # Once STATE_CHECK_INTERVAL elapses, GetEnvironment runs again and
+            # Once STATE_CHECK_INTERVAL elapses, ProbeEnvironment runs again and
             # throttles subsequent ambiguous calls after a RUNNING read.
             ws.client._transport._last_non_final_check = (
                 time.monotonic() - wsmod.STATE_CHECK_INTERVAL - 1.0
             )
-            gets_before = state.gets
+            probes_before = state.probes
             assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
             assert ws.client._transport._last_non_final_check is not None
             assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
             cmd_res = ws.execute_command("echo hi")
             assert cmd_res.exit_code == -1
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
 
             state.refuse = CRASHED
             with pytest.raises(SandboxStartError):
                 ws.client.get("/health")
         finally:
-            state.get_delay = 0.0
-            state.get_code = None
+            state.probe_delay = 0.0
+            state.probe_code = None
             state.refuse = None
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
 
@@ -2766,8 +2984,8 @@ def test_oh17_concurrent_state_reads_share_one_rpc(stack, tmp_path, monkeypatch)
             transport._final_state = None
             transport._last_non_final_check = None
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            state.get_delay = 0.05
-            gets_before = state.gets
+            state.probe_delay = 0.05
+            probes_before = state.probes
             barrier = threading.Barrier(workers)
 
             def _call_crashed() -> type[BaseException]:
@@ -2781,13 +2999,13 @@ def test_oh17_concurrent_state_reads_share_one_rpc(stack, tmp_path, monkeypatch)
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 results = list(pool.map(lambda _: _call_crashed(), range(workers)))
             assert results == [SandboxStartError] * workers
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
 
             # 2) RUNNING: 20 concurrent calls issue 1 RPC and all pass through 503.
             transport._final_state = None
             transport._last_non_final_check = None
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
-            gets_before = state.gets
+            probes_before = state.probes
             barrier = threading.Barrier(workers)
 
             def _call_passthrough() -> int:
@@ -2797,26 +3015,26 @@ def test_oh17_concurrent_state_reads_share_one_rpc(stack, tmp_path, monkeypatch)
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 statuses = list(pool.map(lambda _: _call_passthrough(), range(workers)))
             assert statuses == [503] * workers
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
 
-            # 3) Stalled GetEnvironment: 20 concurrent calls share 1 bounded RPC.
+            # 3) Stalled ProbeEnvironment: 20 concurrent calls share 1 bounded RPC.
             transport._final_state = None
             transport._last_non_final_check = None
             monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.15)
-            state.get_delay = 2.0
-            gets_before = state.gets
+            state.probe_delay = 2.0
+            probes_before = state.probes
             barrier = threading.Barrier(workers)
             t0 = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 stalled_statuses = list(pool.map(lambda _: _call_passthrough(), range(workers)))
             assert time.monotonic() - t0 < 1.5
             assert stalled_statuses == [503] * workers
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
         finally:
             transport._inner = real_inner
             transport._final_state = None
             transport._last_non_final_check = None
-            state.get_delay = 0.0
+            state.probe_delay = 0.0
             state.envs[ws.env_id] = dict(orig_env)
 
 
@@ -2851,7 +3069,7 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
                 )
             )
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            state.get_delay = 0.25
+            state.probe_delay = 0.25
 
             # 1) Concurrent race: 100 ms leader times out; 1.0 s waiter retries using
             #    only its remaining budget (< 1.0 s) and classifies CRASHED.
@@ -2859,7 +3077,7 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
             transport._last_non_final_check = None
             captured_timeouts.clear()
             leader_started.clear()
-            gets_before = state.gets
+            probes_before = state.probes
 
             def _short_caller() -> int:
                 return ws.client.get("/health", timeout=0.1).status_code
@@ -2879,7 +3097,7 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
                 long_exc = f_long.result(timeout=5.0)
             assert isinstance(long_exc, SandboxStartError)
             assert long_exc.reason == START_FAILURE_CRASHED
-            assert state.gets == gets_before + 2
+            assert state.probes == probes_before + 2
             assert len(captured_timeouts) == 2
             assert captured_timeouts[0] == 0.1
             assert 0.0 < captured_timeouts[1] < 0.95
@@ -2889,7 +3107,7 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
             transport._last_non_final_check = None
             captured_timeouts.clear()
             leader_started.clear()
-            gets_before = state.gets
+            probes_before = state.probes
 
             def _equal_leader() -> int:
                 return ws.client.get("/health", timeout=0.08).status_code
@@ -2903,34 +3121,1465 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
                 f_w = pool.submit(_equal_waiter)
                 assert f_l.result(timeout=5.0) == 503
                 assert f_w.result(timeout=5.0) == 503
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
 
             # 3) Sequential: 50 ms caller times out without arming throttle; next 5 s call sees CRASHED.
             transport._final_state = None
             transport._last_non_final_check = None
-            gets_before = state.gets
+            probes_before = state.probes
             assert ws.client.get("/health", timeout=0.05).status_code == 503
             assert transport._last_non_final_check is None
             with pytest.raises(SandboxStartError) as seq_err:
                 ws.client.get("/health", timeout=5.0)
             assert seq_err.value.reason == START_FAILURE_CRASHED
-            assert state.gets == gets_before + 2
+            assert state.probes == probes_before + 2
+
+            # 3b) Direct gRPC DEADLINE_EXCEEDED on a short caller also leaves the throttle off.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.probe_delay = 0.0
+            state.probe_code = grpc.StatusCode.DEADLINE_EXCEEDED
+            probes_before = state.probes
+            assert ws.client.get("/health", timeout=0.05).status_code == 503
+            assert transport._last_non_final_check is None
+            assert state.probes == probes_before + 1
+            state.probe_code = None
 
             # 4) Non-timeout RPC error (UNAVAILABLE) on a short caller DOES arm the throttle.
             transport._final_state = None
             transport._last_non_final_check = None
-            state.get_delay = 0.0
-            state.get_code = grpc.StatusCode.UNAVAILABLE
-            gets_before = state.gets
+            state.probe_delay = 0.0
+            state.probe_code = grpc.StatusCode.UNAVAILABLE
+            probes_before = state.probes
             for _ in range(3):
                 assert ws.client.get("/health", timeout=0.05).status_code == 503
             assert transport._last_non_final_check is not None
-            assert state.gets == gets_before + 1
+            assert state.probes == probes_before + 1
         finally:
             monkeypatch.undo()
             transport._inner = real_inner
             transport._final_state = None
             transport._last_non_final_check = None
-            state.get_delay = 0.0
-            state.get_code = None
+            state.probe_delay = 0.0
+            state.probe_code = None
             state.envs[ws.env_id] = dict(orig_env)
+
+
+# -- liveness probe and identity (OH-28 to OH-30) ------------------------------
+
+
+def test_oh28_alive_needs_probe_and_health(stack, tmp_path):
+    """OH-28: alive requires both Client.probe (5 s deadline) and /health to succeed,
+    and wakes a suspended workspace via /health."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        state.probe_deadlines.clear()
+        probes_before = state.probes
+        received_before = len(state.received)
+        assert ws.alive is True
+        assert state.probes == probes_before + 1
+        assert len(state.received) == received_before + 1
+        assert state.received[-1]["path"].endswith("/health")
+        dl = state.probe_deadlines[-1]
+        assert dl is not None and 4.0 < dl <= 5.5
+
+        # Healthy probe + failing /health -> False.
+        state.refuse = (503, "agent-server down")
+        try:
+            probes_before = state.probes
+            received_before = len(state.received)
+            assert ws.alive is False
+            assert state.probes == probes_before + 1
+            assert len(state.received) == received_before + 1
+        finally:
+            state.refuse = None
+
+        # Healthy probe + dropped /health connection -> False.
+        state.drop_connection = True
+        try:
+            assert ws.alive is False
+        finally:
+            state.drop_connection = False
+
+        # Suspended workspace passes the probe and /health wakes it.
+        ws.pause()
+        wakes_before = state.wakes
+        probes_before = state.probes
+        received_before = len(state.received)
+        assert ws.alive is True
+        assert state.probes == probes_before + 1
+        assert len(state.received) == received_before + 1
+        assert state.wakes == wakes_before + 1
+
+        # Other non-final states and GUEST_PROBE_UNSPECIFIED also pass the probe to /health.
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            for st_val, guest_val in (
+                (int(EnvironmentStatus.PAUSED), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.RESUMING), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.SUSPENDING), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.UNSPECIFIED), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.RUNNING), env_pb2.GUEST_PROBE_UNSPECIFIED),
+            ):
+                state.envs[ws.env_id]["status"] = st_val
+                state.envs[ws.env_id]["guest_probe"] = guest_val
+                assert ws.alive is True
+        finally:
+            state.envs[ws.env_id] = orig_env
+
+
+def test_oh28_alive_false_skips_health(stack, tmp_path):
+    """OH-28: alive returns False without sending /health on CRASHED, DELETING,
+    NotFound, or GUEST_PROBE_UNREACHABLE."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            for label, mutate in (
+                ("crashed", lambda e: e.update(status=int(EnvironmentStatus.CRASHED))),
+                ("deleting", lambda e: e.update(status=int(EnvironmentStatus.DELETING))),
+                (
+                    "unreachable",
+                    lambda e: e.update(
+                        status=int(EnvironmentStatus.RUNNING),
+                        guest_probe=env_pb2.GUEST_PROBE_UNREACHABLE,
+                    ),
+                ),
+            ):
+                state.envs[ws.env_id] = dict(orig_env)
+                mutate(state.envs[ws.env_id])
+                probes_before = state.probes
+                received_before = len(state.received)
+                assert ws.alive is False, label
+                assert state.probes == probes_before + 1, label
+                assert len(state.received) == received_before, f"{label} must skip /health"
+
+            # NotFound also skips /health.
+            state.envs.pop(ws.env_id)
+            probes_before = state.probes
+            received_before = len(state.received)
+            assert ws.alive is False
+            assert state.probes == probes_before + 1
+            assert len(state.received) == received_before
+        finally:
+            state.envs[ws.env_id] = orig_env
+
+
+def test_oh28_alive_false_on_identity_change(stack, tmp_path):
+    """OH-28: alive returns False without /health when uid or guest_boot_id differs
+    from the kept identity, and ignores empty uid/guest_boot_id (AE-29)."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            # Replaced (uid changed) -> False, no /health.
+            state.envs[ws.env_id]["uid"] = "uid-replaced"
+            received_before = len(state.received)
+            assert ws.alive is False
+            assert len(state.received) == received_before
+
+            # Restarted (same uid, guest_boot_id changed) -> False, no /health.
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["guest_boot_id"] = "deadbeef" * 4
+            received_before = len(state.received)
+            assert ws.alive is False
+            assert len(state.received) == received_before
+
+            # Empty uid or guest_boot_id on the response is not compared (AE-29).
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["uid"] = ""
+            assert ws.alive is True
+            state.envs[ws.env_id]["uid"] = orig_env["uid"]
+            state.envs[ws.env_id]["guest_boot_id"] = ""
+            assert ws.alive is True
+
+            # With uid kept and no guest_boot_id yet, record guest_boot_id only when
+            # uid matches the kept one: neither a mismatched uid nor an empty uid may
+            # populate it (OH-29, AE-29).
+            ws._guest_boot_id = ""
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["uid"] = "uid-replaced"
+            state.envs[ws.env_id]["guest_boot_id"] = "12345678" * 4
+            assert ws.alive is False
+            assert ws._guest_boot_id == ""
+
+            state.envs[ws.env_id]["uid"] = ""
+            state.envs[ws.env_id]["guest_boot_id"] = "87654321" * 4
+            assert ws.alive is True
+            assert ws._guest_boot_id == ""
+
+            state.envs[ws.env_id]["uid"] = orig_env["uid"]
+            state.envs[ws.env_id]["guest_boot_id"] = orig_env["guest_boot_id"]
+            assert ws.alive is True
+            assert ws._guest_boot_id == orig_env["guest_boot_id"]
+        finally:
+            state.envs[ws.env_id] = orig_env
+            ws._uid = orig_env["uid"]
+            ws._guest_boot_id = orig_env["guest_boot_id"]
+
+
+def test_oh28_alive_false_on_probe_error(stack, tmp_path, monkeypatch):
+    """OH-28: alive returns False without /health when Client.probe fails with a
+    client error or times out."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        try:
+            for code in (
+                grpc.StatusCode.UNAVAILABLE,
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                grpc.StatusCode.INTERNAL,
+                grpc.StatusCode.PERMISSION_DENIED,
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ):
+                state.probe_code = code
+                probes_before = state.probes
+                received_before = len(state.received)
+                assert ws.alive is False
+                assert state.probes == probes_before + 1
+                assert len(state.received) == received_before
+            state.probe_code = None
+
+            # Timeout past ALIVE_PROBE_TIMEOUT -> False without /health.
+            monkeypatch.setattr(wsmod, "ALIVE_PROBE_TIMEOUT", 0.15)
+            state.probe_delay = 2.0
+            received_before = len(state.received)
+            t0 = time.monotonic()
+            assert ws.alive is False
+            assert time.monotonic() - t0 < 1.5
+            assert len(state.received) == received_before
+
+            # Direct local TimeoutError (distinct from gRPC DEADLINE_EXCEEDED) -> False without /health.
+            state.probe_delay = 0.0
+            received_before = len(state.received)
+
+            def _raise_timeout(coro, timeout=wsmod.CALL_TIMEOUT):
+                coro.close()
+                raise TimeoutError("timed out")
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(ws, "_call", _raise_timeout)
+                assert ws.alive is False
+            assert len(state.received) == received_before
+
+            # Calling alive on the shared loop thread raises RuntimeError (OH-28)
+            # without leaving the Client.probe coroutine unawaited.
+
+            async def _read_alive() -> bool:
+                return ws.alive
+
+            with warnings.catch_warnings(record=True) as caught_warnings:
+                warnings.simplefilter("always", RuntimeWarning)
+                with pytest.raises(RuntimeError):
+                    wsmod._runtime.submit(_read_alive()).result(timeout=5.0)
+                gc.collect()
+            runtime_warnings = [
+                w for w in caught_warnings if issubclass(w.category, RuntimeWarning)
+            ]
+            assert runtime_warnings == []
+        finally:
+            state.probe_code = None
+            state.probe_delay = 0.0
+
+
+def test_oh28_alive_unimplemented_uses_health(stack, tmp_path):
+    """OH-28: when the server answers Unimplemented to ProbeEnvironment, alive
+    returns the /health answer alone."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        state.probe_unimplemented = True
+        try:
+            probes_before = state.probes
+            received_before = len(state.received)
+            assert ws.alive is True
+            assert state.probes == probes_before + 1
+            assert len(state.received) == received_before + 1
+
+            state.refuse = (503, "unhealthy")
+            assert ws.alive is False
+            state.refuse = None
+        finally:
+            state.probe_unimplemented = False
+            state.refuse = None
+
+
+def test_oh29_start_records_identity(stack, tmp_path):
+    """OH-29: after its first health wait succeeds, the workspace probes once with
+    a 10 s deadline to record the first uid and first non-empty guest_boot_id."""
+    api_url, state = stack
+    state.probe_deadlines.clear()
+    with make(api_url, state, tmp_path) as ws:
+        assert state.probes == 1
+        dl = state.probe_deadlines[-1]
+        assert dl is not None and 9.0 < dl <= 10.5
+        assert ws._uid == state.envs[ws.env_id]["uid"]
+        assert ws._guest_boot_id == state.envs[ws.env_id]["guest_boot_id"]
+        assert ws._uid and ws._guest_boot_id
+
+        # Attach also probes once with a 10 s deadline after its first health wait.
+        probes_before = state.probes
+        state.probe_deadlines.clear()
+        with AteEnvWorkspace(
+            env_id=ws.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            working_dir=str(tmp_path / "work"),
+            health_check_timeout=15,
+        ) as attached:
+            assert state.probes == probes_before + 1
+            dl_attach = state.probe_deadlines[-1]
+            assert dl_attach is not None and 9.0 < dl_attach <= 10.5
+            assert attached._uid == ws._uid
+            assert attached._guest_boot_id == ws._guest_boot_id
+
+            # If start probe saw an empty guest_boot_id (e.g. older guest), the first
+            # later probe returning a non-empty guest_boot_id records it.
+            orig_boot = state.envs[ws.env_id]["guest_boot_id"]
+            state.envs[ws.env_id]["guest_boot_id"] = ""
+            try:
+                with AteEnvWorkspace(
+                    env_id=ws.env_id,
+                    api_url=api_url,
+                    proxy_url=state.proxy_url,
+                    api_key=SESSION_KEY,
+                    working_dir=str(tmp_path / "work"),
+                    health_check_timeout=15,
+                ) as partial:
+                    assert partial._uid == ws._uid
+                    assert partial._guest_boot_id == ""
+                    state.envs[ws.env_id]["guest_boot_id"] = orig_boot
+                    assert partial.alive is True
+                    assert partial._guest_boot_id == orig_boot
+                    state.envs[ws.env_id]["guest_boot_id"] = "feedface" * 4
+                    assert partial.alive is False
+            finally:
+                state.envs[ws.env_id]["guest_boot_id"] = orig_boot
+
+
+def test_oh29_start_ignores_probe_failure(stack, tmp_path):
+    """OH-29: a start probe failure does not fail construction, and the first later
+    probe records uid and guest_boot_id."""
+    api_url, state = stack
+    for mode in ("error", "unimplemented"):
+        if mode == "error":
+            state.probe_code = grpc.StatusCode.UNAVAILABLE
+        else:
+            state.probe_unimplemented = True
+        try:
+            with make(api_url, state, tmp_path) as ws:
+                assert ws._uid == ""
+                assert ws._guest_boot_id == ""
+
+                # Recover the server: first later probe via alive records identity.
+                state.probe_code = None
+                state.probe_unimplemented = False
+                assert ws.alive is True
+                assert ws._uid == state.envs[ws.env_id]["uid"]
+                assert ws._guest_boot_id == state.envs[ws.env_id]["guest_boot_id"]
+
+                # Subsequent identity change is now detected.
+                orig_boot = state.envs[ws.env_id]["guest_boot_id"]
+                state.envs[ws.env_id]["guest_boot_id"] = "cafebabe" * 4
+                try:
+                    assert ws.alive is False
+                finally:
+                    state.envs[ws.env_id]["guest_boot_id"] = orig_boot
+        finally:
+            state.probe_code = None
+            state.probe_unimplemented = False
+
+    # Also verify that an OH-30 ambiguous-response probe records identity when start probe failed.
+    state.probe_code = grpc.StatusCode.UNAVAILABLE
+    try:
+        with make(api_url, state, tmp_path) as ws:
+            assert ws._uid == "" and ws._guest_boot_id == ""
+            state.probe_code = None
+            state.refuse = ROUTER_503
+            try:
+                assert ws.client.get("/health").status_code == 503
+                assert ws._uid == state.envs[ws.env_id]["uid"]
+                assert ws._guest_boot_id == state.envs[ws.env_id]["guest_boot_id"]
+            finally:
+                state.refuse = None
+    finally:
+        state.probe_code = None
+
+
+def test_oh29_copy_keeps_identity(stack, tmp_path):
+    """OH-29: shallow and deep model_copy() copies preserve the workspace's kept
+    uid and guest_boot_id."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        shallow = ws.model_copy()
+        deep = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
+        try:
+            for copy in (shallow, deep):
+                assert copy._uid == ws._uid and copy._uid == orig_env["uid"]
+                assert (
+                    copy._guest_boot_id == ws._guest_boot_id
+                    and copy._guest_boot_id == orig_env["guest_boot_id"]
+                )
+                assert copy.alive is True
+
+            # Replaced uid detected on both shallow and deep copies without /health.
+            state.envs[ws.env_id]["uid"] = "uid-other"
+            received_before = len(state.received)
+            assert shallow.alive is False
+            assert deep.alive is False
+            assert len(state.received) == received_before
+
+            # Restarted guest_boot_id detected on both alive and OH-30 probe of a deep copy.
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["guest_boot_id"] = "11223344" * 4
+            assert shallow.alive is False
+            assert deep.alive is False
+            state.refuse = ROUTER_503
+            with pytest.raises(SandboxLostError) as lost:
+                deep.client.get("/health")
+            assert lost.value.reason == "restarted"
+        finally:
+            state.refuse = None
+            state.envs[ws.env_id] = orig_env
+            shallow.cleanup()
+            deep.cleanup()
+
+
+def test_oh29_resume_keeps_identity(stack, tmp_path):
+    """OH-29: resume() does not probe or re-record identity, so a cold boot on
+    resume shows as False in alive."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_uid = ws._uid
+        orig_boot = ws._guest_boot_id
+        assert orig_uid and orig_boot
+
+        # Warm resume (same guest_boot_id): resume sends no probe, alive stays True.
+        ws.pause()
+        probes_before = state.probes
+        ws.resume()
+        assert state.probes == probes_before
+        assert ws._uid == orig_uid and ws._guest_boot_id == orig_boot
+        assert ws.alive is True
+
+        # Cold boot on resume (new guest_boot_id, same uid): resume sends no probe
+        # and keeps the original identity, so alive returns False without /health.
+        ws.pause()
+        state.envs[ws.env_id]["guest_boot_id"] = "99887766" * 4
+        try:
+            probes_before = state.probes
+            ws.resume()
+            assert state.probes == probes_before
+            assert ws._guest_boot_id == orig_boot
+            received_before = len(state.received)
+            assert ws.alive is False
+            assert len(state.received) == received_before
+        finally:
+            state.envs[ws.env_id]["guest_boot_id"] = orig_boot
+
+
+def test_oh30_dead_guest_behind_running_raises_lost(stack, tmp_path):
+    """OH-30: on ambiguous OH-17 responses, RUNNING with GUEST_PROBE_UNREACHABLE
+    raises SandboxLostError(reason='unreachable') across workspace calls."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
+        ambiguous = [
+            (404, "no actor", {"Content-Type": "text/plain"}),
+            (502, "bad gateway", {"Content-Type": "text/plain"}),
+            (503, "actor unavailable", {"Content-Type": "text/plain"}),
+            (504, "gateway timeout", {"Content-Type": "text/plain"}),
+            (500, "", {}),
+        ]
+        try:
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_UNREACHABLE
+            for refuse in ambiguous:
+                ws.client._transport._final_state = None
+                ws.client._transport._last_non_final_check = None
+                state.probe_deadlines.clear()
+                state.refuse = refuse
+                with pytest.raises(SandboxLostError) as caught:
+                    ws.execute_command("echo hi")
+                assert caught.value.reason == "unreachable"
+                assert caught.value.retryable is True
+                assert caught.value.sandbox_id == ws.env_id
+                assert caught.value.crash_reason == ""
+                assert caught.value.status == f"HTTP {refuse[0]}"
+                assert ws.client._transport._final_state == "unreachable"
+                dl = state.probe_deadlines[-1]
+                assert dl is not None and 4.0 < dl <= wsmod.STATE_READ_TIMEOUT + 0.5
+
+            # Propagates out of _get_secret_value and is suppressed by release_runtime.
+            state.refuse = ROUTER_503
+            with pytest.raises(SandboxLostError) as sec_err:
+                ws._get_secret_value("GH_TOKEN")
+            assert sec_err.value.reason == "unreachable"
+            scoped.release_runtime()  # must not raise
+
+            # Cached "unreachable" stays sticky on the transport even if the guest
+            # recovers, while alive can return True again.
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_REACHABLE
+            state.refuse = None
+            assert ws.alive is True
+            probes_before = state.probes
+            state.refuse = ROUTER_503
+            with pytest.raises(SandboxLostError) as cached:
+                ws.client.get("/health")
+            assert cached.value.reason == "unreachable"
+            assert state.probes == probes_before
+        finally:
+            state.refuse = None
+            state.envs[ws.env_id] = orig_env
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            scoped.cleanup()
+
+
+def test_oh30_replaced_or_restarted_raises_lost(stack, tmp_path):
+    """OH-30: on ambiguous OH-17 responses, a changed uid raises
+    SandboxLostError(reason='replaced') and a changed guest_boot_id raises
+    SandboxLostError(reason='restarted'), with replaced taking precedence."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            state.refuse = ROUTER_503
+
+            # 1) Changed uid and changed guest_boot_id with a reachable guest ->
+            #    "replaced" (both values are returned by the probe; uid beats boot ID).
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["uid"] = "uid-new"
+            state.envs[ws.env_id]["guest_boot_id"] = "abcd1234" * 4
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_REACHABLE
+            with pytest.raises(SandboxLostError) as rep:
+                ws.execute_command("echo hi")
+            assert rep.value.reason == "replaced"
+            assert rep.value.retryable is True
+            assert rep.value.sandbox_id == ws.env_id
+            assert rep.value.crash_reason == ""
+            assert rep.value.status == "HTTP 503"
+            assert ws.client._transport._final_state == "replaced"
+
+            # 1b) Changed uid with an unreachable guest -> "replaced".
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["uid"] = "uid-new-2"
+            state.envs[ws.env_id]["guest_boot_id"] = "abcd5678" * 4
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_UNREACHABLE
+            with pytest.raises(SandboxLostError) as rep_unreach:
+                ws.execute_command("echo hi")
+            assert rep_unreach.value.reason == "replaced"
+            assert ws.client._transport._final_state == "replaced"
+
+            # 2) Same uid, changed guest_boot_id -> "restarted".
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["guest_boot_id"] = "dcba4321" * 4
+            with pytest.raises(SandboxLostError) as rst:
+                ws.execute_command("echo hi")
+            assert rst.value.reason == "restarted"
+            assert rst.value.retryable is True
+            assert rst.value.sandbox_id == ws.env_id
+            assert rst.value.crash_reason == ""
+            assert rst.value.status == "HTTP 503"
+            assert ws.client._transport._final_state == "restarted"
+        finally:
+            state.refuse = None
+            state.envs[ws.env_id] = orig_env
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+
+
+def test_oh30_crashed_and_deleting_win_over_identity(stack, tmp_path, monkeypatch):
+    """OH-30: CRASHED, DELETING, and NotFound take precedence over uid/boot_id
+    mismatch and keep their OH-17 error types."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            state.refuse = ROUTER_503
+
+            # 1) CRASHED with a different uid -> SandboxStartError(reason="crashed"), not SandboxLostError.
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            state.envs[ws.env_id]["uid"] = "uid-replacement"
+            with pytest.raises(SandboxStartError) as crashed:
+                ws.execute_command("echo hi")
+            assert crashed.value.reason == START_FAILURE_CRASHED
+            assert not isinstance(crashed.value, SandboxLostError)
+
+            # 2) DELETING with a different uid -> plain SandboxUnavailableError, not SandboxLostError.
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.DELETING)
+            state.envs[ws.env_id]["uid"] = "uid-replacement"
+            with pytest.raises(SandboxUnavailableError) as deleting:
+                ws.execute_command("echo hi")
+            assert type(deleting.value) is SandboxUnavailableError
+
+            # 3) NotFound -> plain SandboxUnavailableError, not SandboxLostError.
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs.pop(ws.env_id)
+            with pytest.raises(SandboxUnavailableError) as missing:
+                ws.execute_command("echo hi")
+            assert type(missing.value) is SandboxUnavailableError
+
+            # 4) CRASHED and DELETING also win even if a probe carries both changed uid and guest_boot_id.
+            state.envs[ws.env_id] = dict(orig_env)
+            for status, expected_cls in (
+                (EnvironmentStatus.CRASHED, SandboxStartError),
+                (EnvironmentStatus.DELETING, SandboxUnavailableError),
+            ):
+                ws.client._transport._final_state = None
+                ws.client._transport._last_non_final_check = None
+
+                async def _fake_probe(*args, st=status, **kwargs):
+                    return ProbeResult(
+                        status=st,
+                        guest=GuestProbe.UNREACHABLE,
+                        uid="uid-other",
+                        guest_boot_id="ffff" * 8,
+                    )
+
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(ws._ate(), "probe", _fake_probe)
+                    with pytest.raises(expected_cls) as caught:
+                        ws.client.get("/health")
+                    assert type(caught.value) is expected_cls
+        finally:
+            state.refuse = None
+            state.envs[ws.env_id] = orig_env
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+
+
+def test_oh30_other_states_as_oh17(stack, tmp_path, monkeypatch):
+    """OH-30: non-final probe results, probe failures/timeouts, and non-ambiguous
+    responses behave as in OH-17."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        try:
+            state.refuse = ROUTER_503
+            passthrough_cases = [
+                (int(EnvironmentStatus.RUNNING), env_pb2.GUEST_PROBE_REACHABLE),
+                (int(EnvironmentStatus.RUNNING), env_pb2.GUEST_PROBE_UNSPECIFIED),
+                (int(EnvironmentStatus.RUNNING), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.SUSPENDED), env_pb2.GUEST_PROBE_NOT_PROBED),
+                # Only RUNNING + UNREACHABLE raises "unreachable".
+                (int(EnvironmentStatus.SUSPENDED), env_pb2.GUEST_PROBE_UNREACHABLE),
+                (int(EnvironmentStatus.PAUSED), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.RESUMING), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.SUSPENDING), env_pb2.GUEST_PROBE_NOT_PROBED),
+                (int(EnvironmentStatus.UNSPECIFIED), env_pb2.GUEST_PROBE_NOT_PROBED),
+            ]
+            for st_val, guest_val in passthrough_cases:
+                ws.client._transport._final_state = None
+                ws.client._transport._last_non_final_check = None
+                state.envs[ws.env_id] = dict(orig_env)
+                state.envs[ws.env_id]["status"] = st_val
+                state.envs[ws.env_id]["guest_probe"] = guest_val
+                probes_before = state.probes
+                assert ws.client.get("/health").status_code == 503
+                assert state.probes == probes_before + 1
+                # Armed throttle prevents a second probe inside STATE_CHECK_INTERVAL.
+                assert ws.client.get("/health").status_code == 503
+                assert state.probes == probes_before + 1
+
+            # Non-ambiguous responses send zero probes even when guest is unreachable or replaced.
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_UNREACHABLE
+            state.envs[ws.env_id]["uid"] = "uid-replaced"
+            probes_before = state.probes
+            for refuse in (
+                (503, '{"error":"busy"}', {"Content-Type": "application/json"}),
+                (503, "waking", {"Content-Type": "text/plain", "X-Env-State": "SUSPENDED"}),
+                (503, "waking", {"Content-Type": "text/plain", "X-Env-State": "RESUMING"}),
+                (500, "non-empty error", {"Content-Type": "text/plain"}),
+            ):
+                ws.client._transport._final_state = None
+                ws.client._transport._last_non_final_check = None
+                state.refuse = refuse
+                assert ws.client.get("/health").status_code == refuse[0]
+                assert state.probes == probes_before
+
+            # Probe error / timeout passes through and arms throttle.
+            state.envs[ws.env_id] = dict(orig_env)
+            state.refuse = ROUTER_503
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.15)
+            state.probe_delay = 2.0
+            probes_before = state.probes
+            assert ws.client.get("/health").status_code == 503
+            assert state.probes == probes_before + 1
+            assert ws.client.get("/health").status_code == 503
+            assert state.probes == probes_before + 1
+        finally:
+            state.probe_delay = 0.0
+            state.refuse = None
+            state.envs[ws.env_id] = orig_env
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+
+
+def test_oh30_unimplemented_reads_state(stack, tmp_path, monkeypatch):
+    """OH-30: when ProbeEnvironment returns Unimplemented, the check falls back to
+    GetEnvironment within the remaining OH-17 budget."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        orig_call = ws._call
+        captured_timeouts: list[float] = []
+
+        def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
+            captured_timeouts.append(timeout)
+            return orig_call(coro, timeout=timeout)
+
+        monkeypatch.setattr(ws, "_call", _spy_call)
+        state.probe_unimplemented = True
+        state.refuse = ROUTER_503
+        try:
+            # 1) CRASHED, DELETING, NotFound fall back to GetEnvironment within STATE_READ_TIMEOUT.
+            for outcome, expected_cls in (
+                ("crashed", SandboxStartError),
+                ("deleting", SandboxUnavailableError),
+                ("not_found", SandboxUnavailableError),
+            ):
+                ws.client._transport._final_state = None
+                ws.client._transport._last_non_final_check = None
+                state.envs[ws.env_id] = dict(orig_env)
+                if outcome == "crashed":
+                    state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                elif outcome == "deleting":
+                    state.envs[ws.env_id]["status"] = int(EnvironmentStatus.DELETING)
+                else:
+                    state.envs.pop(ws.env_id)
+                captured_timeouts.clear()
+                probes_before = state.probes
+                gets_before = state.gets
+                with pytest.raises(expected_cls) as caught:
+                    ws.execute_command("echo hi")
+                assert type(caught.value) is expected_cls
+                if outcome == "crashed":
+                    assert caught.value.reason == START_FAILURE_CRASHED
+                assert state.probes == probes_before + 1
+                assert state.gets == gets_before + 1
+                assert len(captured_timeouts) == 2
+                assert captured_timeouts[0] == wsmod.STATE_READ_TIMEOUT
+                assert 0.0 < captured_timeouts[1] <= wsmod.STATE_READ_TIMEOUT
+
+            # 2) RUNNING passes through and arms throttle (neither probe nor get runs again).
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id] = dict(orig_env)
+            probes_before = state.probes
+            gets_before = state.gets
+            assert ws.client.get("/health").status_code == 503
+            assert state.probes == probes_before + 1
+            assert state.gets == gets_before + 1
+            assert ws.client.get("/health").status_code == 503
+            assert state.probes == probes_before + 1
+            assert state.gets == gets_before + 1
+
+            # 3) Fallback GetEnvironment shares the single OH-17 budget (remaining time
+            #    after ProbeEnvironment). Exceeding the full STATE_READ_TIMEOUT passes the
+            #    503 through and arms the throttle; fitting inside it classifies CRASHED.
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 1.0)
+            state.probe_delay = 0.6
+            state.get_delay = 0.6
+            captured_timeouts.clear()
+            t0 = time.monotonic()
+            assert ws.client.get("/health").status_code == 503
+            assert time.monotonic() - t0 < 2.5
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 1.0
+            assert 0.0 < captured_timeouts[1] < 0.6
+            assert ws.client._transport._last_non_final_check is not None
+
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.8)
+            state.probe_delay = 0.1
+            state.get_delay = 0.1
+            captured_timeouts.clear()
+            with pytest.raises(SandboxStartError) as shared_ok:
+                ws.client.get("/health")
+            assert shared_ok.value.reason == START_FAILURE_CRASHED
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 0.8
+            assert 0.0 < captured_timeouts[1] < 0.75
+
+            # 4) Request read timeout below STATE_READ_TIMEOUT bounds probe + fallback
+            #    together and keeps the OH-17 short-timeout rule (no throttle on timeout).
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 5.0)
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.probe_delay = 0.0
+            state.get_delay = 0.0
+            captured_timeouts.clear()
+            with pytest.raises(SandboxStartError) as short_ok:
+                ws.client.get("/health", timeout=0.5)
+            assert short_ok.value.reason == START_FAILURE_CRASHED
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 0.5
+            assert 0.0 < captured_timeouts[1] <= 0.5
+
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.probe_delay = 0.6
+            state.get_delay = 0.6
+            captured_timeouts.clear()
+            t0 = time.monotonic()
+            assert ws.client.get("/health", timeout=1.0).status_code == 503
+            assert time.monotonic() - t0 < 2.5
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 1.0
+            assert 0.0 < captured_timeouts[1] < 0.6
+            assert ws.client._transport._last_non_final_check is None
+
+            # Subsequent full-budget call runs immediately and classifies CRASHED.
+            with pytest.raises(SandboxStartError) as full_ok:
+                ws.client.get("/health", timeout=5.0)
+            assert full_ok.value.reason == START_FAILURE_CRASHED
+
+            # 5) If Unimplemented arrives after the budget is already exhausted, skip
+            #    GetEnvironment and leave the throttle off for a short request timeout.
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.probe_delay = 0.0
+            state.get_delay = 0.0
+            gets_before = state.gets
+            exhausted_calls = 0
+
+            def _slow_unimplemented(coro, timeout=wsmod.CALL_TIMEOUT):
+                nonlocal exhausted_calls
+                exhausted_calls += 1
+                coro.close()
+                time.sleep(0.15)
+                raise RpcError("not implemented", code=grpc.StatusCode.UNIMPLEMENTED)
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(ws, "_call", _slow_unimplemented)
+                assert ws.client.get("/health", timeout=0.05).status_code == 503
+            assert exhausted_calls == 1
+            assert state.gets == gets_before
+            assert ws.client._transport._last_non_final_check is None
+        finally:
+            monkeypatch.undo()
+            state.probe_unimplemented = False
+            state.probe_delay = 0.0
+            state.get_delay = 0.0
+            state.refuse = None
+            state.envs[ws.env_id] = orig_env
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+
+
+# -- bearer token files (OH-37 to OH-39) ----------------------------------------
+
+
+def _atomic_write_token(path: Path, text: str) -> None:
+    tmp = path.parent / f".{path.name}.tmp.{uuid.uuid4().hex}"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _StrPathLike:
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def __fspath__(self) -> str:
+        return self._value
+
+
+class _BytesPathLike:
+    def __init__(self, value: bytes) -> None:
+        self._value = value
+
+    def __fspath__(self) -> bytes:
+        return self._value
+
+
+def test_oh37_workspace_resolves_token_file_and_env(stack, tmp_path, monkeypatch):
+    """OH-37: AteEnvWorkspace accepts api_token_file (str/Path/PathLike) and resolves
+    SUBSTRATE_ENV_AUTH_TOKEN / SUBSTRATE_ENV_AUTH_TOKEN_FILE with CA-15 precedence."""
+    api_url, state = stack
+    token_file = tmp_path / "tok.txt"
+    token_file.write_text("  file-secret \n", encoding="utf-8")
+    state.api_token = "file-secret"
+
+    # 1) Explicit api_token_file as Path -> stored as plain str; overrides ambient env token.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ignored-env-tok")
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        assert type(ws.api_token_file) is str
+        assert ws.api_token_file == str(token_file)
+        assert ws._auth_token_source is not None
+        assert ws._resolved_token is None
+        assert ws._resolved_token_file == str(token_file)
+        assert ws.execute_command("echo path-ok", timeout=30).stdout.strip() == "path-ok"
+        assert ws.proxy_headers() == {"X-Env-Authorization": "Bearer file-secret"}
+        assert "ate-env-capability:v1." in ws.host
+        # Attach mode also resolves api_token_file (PathLike and str subclass normalized to plain str).
+        with AteEnvWorkspace(
+            env_id=ws.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            api_token_file=_StrPathLike(str(token_file)),
+            working_dir=str(tmp_path / "work"),
+        ) as attached:
+            assert type(attached.api_token_file) is str
+            assert attached._resolved_token_file == str(token_file)
+            assert attached.execute_command("echo attach-ok", timeout=30).stdout.strip() == "attach-ok"
+        with AteEnvWorkspace(
+            env_id=ws.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            api_token_file=_StrSubclass(str(token_file)),
+            working_dir=str(tmp_path / "work"),
+        ) as attached_sub:
+            assert type(attached_sub.api_token_file) is str
+    assert state.proxied
+    for req in state.proxied:
+        assert "file-secret" not in str(req["headers"])
+
+    # 2) Ambient SUBSTRATE_ENV_AUTH_TOKEN when both fields are None.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "  env-secret\n")
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+    state.api_token = "env-secret"
+    with make(api_url, state, tmp_path) as ws:
+        assert ws.api_token is None and ws.api_token_file is None
+        assert ws._resolved_token == "env-secret"
+        assert ws._resolved_token_file is None
+        assert ws.execute_command("echo env-tok", timeout=30).stdout.strip() == "env-tok"
+
+    # 3) Ambient SUBSTRATE_ENV_AUTH_TOKEN_FILE when both fields are None.
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    env_file = tmp_path / "env-tok.txt"
+    env_file.write_text("env-file-secret\n", encoding="utf-8")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(env_file))
+    state.api_token = "env-file-secret"
+    with make(api_url, state, tmp_path) as ws:
+        assert ws.api_token is None and ws.api_token_file is None
+        assert ws._resolved_token is None
+        assert ws._resolved_token_file == str(env_file)
+        assert ws.execute_command("echo env-file", timeout=30).stdout.strip() == "env-file"
+
+    # 4) Explicit api_token overrides ambient SUBSTRATE_ENV_AUTH_TOKEN_FILE (CA-15).
+    state.api_token = "explicit-static"
+    with make(api_url, state, tmp_path, api_token="explicit-static") as ws:
+        assert ws._resolved_token == "explicit-static"
+        assert ws._resolved_token_file is None
+        assert ws.execute_command("echo explicit-tok", timeout=30).stdout.strip() == "explicit-tok"
+
+
+def test_oh37_workspace_token_opt_out_and_conflicts_before_create(stack, tmp_path, monkeypatch):
+    """OH-37: api_token='' opts out of both env vars; invalid types, conflicts, bad files,
+    and CA-14 TLS client-cert conflicts raise ValueError before _create() or get()."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    token_file = tmp_path / "tok.txt"
+    token_file.write_text("secret\n", encoding="utf-8")
+
+    # 1) api_token="" opts out of ambient SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE.
+    state.api_token = None
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-secret")
+    with make(api_url, state, tmp_path, api_token="") as ws:
+        assert ws._auth_token_source is None
+        assert ws._resolved_token is None
+        assert ws._resolved_token_file is None
+        assert ws.proxy_headers() == {}
+        assert "ate-env-capability" not in ws.host
+        assert ws.execute_command("echo opt-out-tok", timeout=30).stdout.strip() == "opt-out-tok"
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+    with make(api_url, state, tmp_path, api_token="") as ws:
+        assert ws._auth_token_source is None
+        assert ws.proxy_headers() == {}
+        assert "ate-env-capability" not in ws.host
+        assert ws.execute_command("echo opt-out-file", timeout=30).stdout.strip() == "opt-out-file"
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+
+    creates_before = len(state.creates)
+    gets_before = state.gets
+
+    # 2) Reject bytes, bytearray, non-str/PathLike, and bytes-returning PathLike before Pydantic coercion.
+    for bad in (b"/tmp/tok", bytearray(b"/tmp/tok"), 123, _BytesPathLike(b"/tmp/tok")):
+        with pytest.raises(ValueError, match="api_token_file"):
+            make(api_url, state, tmp_path, api_token_file=bad)
+
+    # 3) Conflicting explicit fields (including api_token="" with api_token_file) before create & attach.
+    for tok in ("tok", ""):
+        with pytest.raises(ValueError, match="not both"):
+            make(api_url, state, tmp_path, api_token=tok, api_token_file=str(token_file))
+        with pytest.raises(ValueError, match="not both"):
+            AteEnvWorkspace(
+                env_id="e1",
+                api_url=api_url,
+                proxy_url=state.proxy_url,
+                api_token=tok,
+                api_token_file=str(token_file),
+            )
+
+    # 4) Conflicting env vars when both fields are None, before create & attach.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+    with pytest.raises(ValueError):
+        make(api_url, state, tmp_path)
+    with pytest.raises(ValueError):
+        AteEnvWorkspace(env_id="e1", api_url=api_url, proxy_url=state.proxy_url)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+
+    # 5) Empty path, missing file, empty file, and multiline file fail before create & attach.
+    empty_file = tmp_path / "empty.txt"
+    empty_file.write_text("   \n", encoding="utf-8")
+    multi_file = tmp_path / "multi.txt"
+    multi_file.write_text("line1\nline2\n", encoding="utf-8")
+    for bad_path in ("", str(tmp_path / "missing.txt"), str(empty_file), str(multi_file)):
+        with pytest.raises(ValueError):
+            make(api_url, state, tmp_path, api_token_file=bad_path)
+        with pytest.raises(ValueError):
+            AteEnvWorkspace(
+                env_id="e1",
+                api_url=api_url,
+                proxy_url=state.proxy_url,
+                api_token_file=bad_path,
+            )
+
+    # 6) CA-14 / OH-25: SUBSTRATE_ENV_TLS_CLIENT_CERT with any active bearer source fails before create & attach.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AteEnvWorkspace, "_verify", lambda self: True)
+        mp.setattr(wsmod, "tls_context_from_env", lambda endpoint: None)
+        mp.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", "/tmp/client.pem")
+        # 6a) api_token_file
+        with pytest.raises(ValueError, match="CA-14"):
+            make(api_url, state, tmp_path, api_token_file=token_file)
+        with pytest.raises(ValueError, match="CA-14"):
+            AteEnvWorkspace(
+                env_id="e1", api_url=api_url, proxy_url=state.proxy_url, api_token_file=token_file
+            )
+        # 6b) SUBSTRATE_ENV_AUTH_TOKEN
+        mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-secret")
+        with pytest.raises(ValueError, match="CA-14"):
+            make(api_url, state, tmp_path)
+        with pytest.raises(ValueError, match="CA-14"):
+            AteEnvWorkspace(env_id="e1", api_url=api_url, proxy_url=state.proxy_url)
+        # 6c) SUBSTRATE_ENV_AUTH_TOKEN_FILE
+        mp.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+        mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+        with pytest.raises(ValueError, match="CA-14"):
+            make(api_url, state, tmp_path)
+        with pytest.raises(ValueError, match="CA-14"):
+            AteEnvWorkspace(env_id="e1", api_url=api_url, proxy_url=state.proxy_url)
+
+    assert len(state.creates) == creates_before
+    assert state.gets == gets_before
+
+
+def test_oh37_workspace_model_copy_preserves_and_reresolves_source(stack, tmp_path, monkeypatch):
+    """OH-37: model_copy() and model_copy(deep=True) keep _auth_token_source without clearing
+    self; updates validate, reject conflicts, re-resolve (including CA-14), and refresh host."""
+    api_url, state = stack
+    f1 = tmp_path / "tok1.txt"
+    f1.write_text("tok-1\n", encoding="utf-8")
+    f2 = tmp_path / "tok2.txt"
+    f2.write_text("tok-2\n", encoding="utf-8")
+    state.api_token = "tok-1"
+
+    with make(api_url, state, tmp_path, api_token_file=f1) as ws:
+        orig_source = ws._auth_token_source
+        orig_host = ws.host
+        assert ws.client is not None
+
+        # 1) Shallow and deep copy keep _auth_token_source intact on both self and copy.
+        shallow = ws.model_copy()
+        deep = ws.model_copy(deep=True)
+        assert ws._auth_token_source is orig_source
+        assert shallow._auth_token_source is orig_source
+        assert deep._auth_token_source is orig_source
+        assert ws.execute_command("echo orig", timeout=30).stdout.strip() == "orig"
+        assert shallow.execute_command("echo shallow", timeout=30).stdout.strip() == "shallow"
+        assert deep.execute_command("echo deep", timeout=30).stdout.strip() == "deep"
+        shallow.cleanup()
+        deep.cleanup()
+
+        # 2) Conflict when update leaves both auth fields non-None.
+        with pytest.raises(ValueError, match="not both"):
+            ws.model_copy(update={"api_token": "static-tok"})
+
+        # 3) Switching auth mode by setting the other field to None refreshes source and host.
+        as_static = ws.model_copy(update={"api_token_file": None, "api_token": "tok-static"})
+        assert as_static.api_token == "tok-static"
+        assert as_static.api_token_file is None
+        assert as_static._resolved_token == "tok-static"
+        assert as_static._resolved_token_file is None
+        assert as_static.proxy_headers() == {"X-Env-Authorization": "Bearer tok-static"}
+        assert as_static.host != orig_host
+        assert "ate-env-capability:v1." in as_static.host
+        # Original workspace is untouched.
+        assert ws._auth_token_source is orig_source
+        assert ws.host == orig_host
+
+        # Conflict in reverse direction (static -> adding api_token_file without clearing api_token).
+        with pytest.raises(ValueError, match="not both"):
+            as_static.model_copy(update={"api_token_file": f2})
+
+        # Static -> file with Path normalizes to plain str and refreshes host.
+        as_file2 = as_static.model_copy(update={"api_token": None, "api_token_file": f2})
+        assert type(as_file2.api_token_file) is str
+        assert as_file2.api_token_file == str(f2)
+        assert as_file2._resolved_token is None
+        assert as_file2._resolved_token_file == str(f2)
+        assert as_file2.proxy_headers() == {"X-Env-Authorization": "Bearer tok-2"}
+        assert as_file2.host != as_static.host
+        assert "ate-env-capability:v1." in as_file2.host
+        # Verify the switched copy's newly opened httpx.Client hook uses the updated source.
+        state.api_token = "tok-2"
+        assert as_file2.execute_command("echo switched-file2", timeout=30).stdout.strip() == "switched-file2"
+        state.api_token = "tok-1"
+
+        # Switching to explicit opt-out removes capability from copy.host.
+        as_unauth = ws.model_copy(update={"api_token_file": None, "api_token": ""})
+        assert as_unauth._auth_token_source is None
+        assert as_unauth._resolved_token is None
+        assert as_unauth._resolved_token_file is None
+        assert as_unauth.proxy_headers() == {}
+        assert "ate-env-capability" not in as_unauth.host
+
+        # Explicit "host" in update is preserved instead of calling _set_host().
+        custom_host = "http://custom-host:8000"
+        with_host = ws.model_copy(
+            update={"api_token_file": None, "api_token": "tok-static", "host": custom_host}
+        )
+        assert with_host.host == custom_host
+
+        # Rejects bytes and bytearray on api_token_file in update.
+        for bad in (b"/tmp/bad", bytearray(b"/tmp/bad")):
+            with pytest.raises(ValueError, match="api_token_file"):
+                ws.model_copy(update={"api_token_file": bad})
+
+        # Re-checks CA-14 SUBSTRATE_ENV_TLS_CLIENT_CERT during model_copy update.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", "/tmp/client.pem")
+            with pytest.raises(ValueError, match="CA-14"):
+                ws.model_copy(update={"api_token_file": f2})
+            with pytest.raises(ValueError, match="CA-14"):
+                as_unauth.model_copy(update={"api_token": "tok-static"})
+
+        as_static.cleanup()
+        as_file2.cleanup()
+        as_unauth.cleanup()
+        with_host.cleanup()
+
+
+def test_oh37_workspace_redacts_resolved_token(stack, tmp_path, monkeypatch):
+    """OH-37: repr, str, model_dump(), and model_dump_json() never expose a resolved token."""
+    api_url, state = stack
+
+    f1 = tmp_path / "tok-file.txt"
+    f1.write_text("file-only-secret\n", encoding="utf-8")
+    f2 = tmp_path / "env-tok-file.txt"
+    f2.write_text("env-file-secret\n", encoding="utf-8")
+
+    cases = [
+        ("file-only-secret", {}, {"api_token_file": f1}),
+        ("env-inline-secret", {"SUBSTRATE_ENV_AUTH_TOKEN": "env-inline-secret"}, {}),
+        ("env-file-secret", {"SUBSTRATE_ENV_AUTH_TOKEN_FILE": str(f2)}, {}),
+    ]
+    for secret, env_vars, kw in cases:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+            mp.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+            for k, v in env_vars.items():
+                mp.setenv(k, v)
+            state.api_token = secret
+            with make(api_url, state, tmp_path, **kw) as ws:
+                capability = _capability_of(ws)
+                texts = (
+                    repr(ws),
+                    str(ws),
+                    str(ws.model_dump()),
+                    ws.model_dump_json(),
+                    repr(ws._auth_token_source),
+                    str(ws._auth_token_source),
+                )
+                for text in texts:
+                    assert secret not in text
+                    assert capability not in text
+                assert "ate-env-capability:***@" in repr(ws)
+                assert ws.model_dump()["host"].startswith("http://ate-env-capability:***@")
+
+
+def test_oh38_workspace_http_and_proxy_headers_reload_on_rotation(stack, tmp_path):
+    """OH-38: proxy_headers() and workspace.client reload rotated token files without
+    recreating the workspace or httpx.Client, omit X-Env-Authorization from client.headers,
+    and raise ValueError before sending an HTTP request on a broken file."""
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        try:
+            orig_client = ws.client
+            assert "x-env-authorization" not in {k.lower() for k in orig_client.headers}
+            assert ws.proxy_headers() == {"X-Env-Authorization": "Bearer tok-v1"}
+            assert ws.execute_command("echo v1", timeout=30).stdout.strip() == "v1"
+
+            # Atomic replace rotates the token without recreating ws or ws.client.
+            _atomic_write_token(token_file, "tok-v2\n")
+            state.api_token = "tok-v2"
+            assert ws.client is orig_client
+            assert ws.proxy_headers() == {"X-Env-Authorization": "Bearer tok-v2"}
+            before_v2 = len(state.received)
+            assert ws.execute_command("echo v2", timeout=30).stdout.strip() == "v2"
+            v2_reqs = [r for r in state.received[before_v2:] if not _is_upgrade(r)]
+            assert v2_reqs
+            for req in v2_reqs:
+                assert req["headers"].get("X-Env-Authorization") == "Bearer tok-v2"
+                assert "authorization" not in {k.lower() for k in req["headers"]}
+            for req in state.proxied:
+                assert "tok-v1" not in str(req["headers"])
+                assert "tok-v2" not in str(req["headers"])
+
+            # Breaking the token file raises ValueError before sending any HTTP request.
+            _atomic_write_token(token_file, "   \n")
+            received_before = len(state.received)
+            with pytest.raises(ValueError):
+                ws.client.get("/health")
+            assert len(state.received) == received_before
+            with pytest.raises(ValueError):
+                ws.proxy_headers()
+        finally:
+            _atomic_write_token(token_file, "tok-v2\n")
+
+
+def test_oh38_workspace_health_wait_and_alive_reload_and_raise_on_bad_file(
+    stack, tmp_path, monkeypatch
+):
+    """OH-38: _wait_for_health rebuilds headers per poll attempt, alive reloads on rotation,
+    and both raise ValueError before sending an HTTP request on a broken token file."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        try:
+            # 1) _wait_for_health rebuilds dict(self._headers) on each poll attempt.
+            seen_auth: list[str | None] = []
+            real_get = httpx.get
+
+            def rotating_get(url, **kw):
+                hdrs = kw.get("headers") or {}
+                seen_auth.append(hdrs.get("X-Env-Authorization"))
+                resp = real_get(url, **kw)
+                if len(seen_auth) == 1:
+                    _atomic_write_token(token_file, "tok-v2\n")
+                    state.api_token = "tok-v2"
+                return resp
+
+            state.unhealthy_polls = 2
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(wsmod.httpx, "get", rotating_get)
+                ws._wait_for_health(timeout=15)
+            assert seen_auth[0] == "Bearer tok-v1"
+            assert seen_auth[1:] and all(h == "Bearer tok-v2" for h in seen_auth[1:])
+
+            # 2) _wait_for_health raises ValueError before sending any HTTP request on broken file.
+            token_file.unlink()
+            received_before = len(state.received)
+            with pytest.raises(ValueError):
+                ws._wait_for_health(timeout=5)
+            assert len(state.received) == received_before
+
+            # 3) alive reloads on rotation.
+            _atomic_write_token(token_file, "tok-v3\n")
+            state.api_token = "tok-v3"
+            received_before = len(state.received)
+            assert ws.alive is True
+            assert state.received[received_before:][-1]["headers"].get("X-Env-Authorization") == (
+                "Bearer tok-v3"
+            )
+
+            # 4a) alive raises ValueError before sending /health or probe when file breaks before probe.
+            _atomic_write_token(token_file, "")
+            probes_before = state.probes
+            received_before = len(state.received)
+            with pytest.raises(ValueError):
+                _ = ws.alive
+            assert state.probes == probes_before
+            assert len(state.received) == received_before
+
+            # 4b) alive also raises ValueError before sending /health when file breaks after probe.
+            _atomic_write_token(token_file, "tok-v3\n")
+            orig_probe = ws._ate().probe
+
+            async def probe_then_break(*args, **kwargs):
+                res = await orig_probe(*args, **kwargs)
+                _atomic_write_token(token_file, "line1\nline2\n")
+                return res
+
+            received_before = len(state.received)
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(ws._ate(), "probe", probe_then_break)
+                with pytest.raises(ValueError):
+                    _ = ws.alive
+            assert len(state.received) == received_before
+        finally:
+            _atomic_write_token(token_file, "tok-v3\n")
+
+
+def test_oh38_workspace_capability_renews_from_rotated_file(stack, tmp_path, monkeypatch):
+    """OH-38: _set_host(), renew_ws_capability(), and resume() sign capabilities from the
+    current rotated token, and omit only the capability step when no source is active."""
+    from openhands.sdk.conversation.exceptions import WebSocketConnectionError
+
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "3")
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        cap_v1 = _capability_of(ws)
+        conv = _open_conversation(ws)
+        try:
+            assert conv.state.id
+        finally:
+            conv.close()
+
+        # Rotate token on disk and proxy: old capability in ws.host is now rejected until renewed.
+        _atomic_write_token(token_file, "tok-v2\n")
+        state.api_token = "tok-v2"
+        with pytest.raises(WebSocketConnectionError):
+            _open_conversation(ws)
+
+        ws.renew_ws_capability()
+        cap_v2 = _capability_of(ws)
+        assert cap_v2 != cap_v1
+        conv2 = _open_conversation(ws)
+        try:
+            assert conv2.state.id
+        finally:
+            conv2.close()
+
+        # Rotate again, pause, and resume: resume() signs a fresh capability from tok-v3.
+        _atomic_write_token(token_file, "tok-v3\n")
+        state.api_token = "tok-v3"
+        ws.pause()
+        ws.resume()
+        cap_v3 = _capability_of(ws)
+        assert cap_v3 != cap_v2
+        conv3 = _open_conversation(ws)
+        try:
+            assert conv3.state.id
+        finally:
+            conv3.close()
+
+    # With no active source, _set_host keeps proxy URL without capability, renew_ws_capability is
+    # a no-op, and resume still waits for /health.
+    state.api_token = None
+    with make(api_url, state, tmp_path, api_token="") as ws_noauth:
+        host_before = ws_noauth.host
+        assert "ate-env-capability" not in host_before
+        ws_noauth.renew_ws_capability()
+        assert ws_noauth.host == host_before
+        ws_noauth.pause()
+        wakes_before = state.wakes
+        ws_noauth.resume()
+        assert state.wakes == wakes_before + 1
+        assert ws_noauth.host == host_before
+
+
+def test_oh38_get_secrets_omits_file_token(agent_server, tmp_path):
+    """OH-38: get_secrets() carries session headers only and never exposes a file-backed token."""
+    port = int(agent_server.rsplit(":", 1)[1])
+    token_file = tmp_path / "token"
+    token_file.write_text("file-api-secret-v1\n", encoding="utf-8")
+    with serve(FakeAteEnv(upstreams={port: agent_server}, api_token="file-api-secret-v1")) as (
+        api_url,
+        state,
+    ):
+        with make(api_url, state, tmp_path, api_token_file=token_file, server_port=port) as ws:
+            _put_secret(ws, "GH_TOKEN", "s3cret-value")
+            lookup = ws.get_secrets(names=["GH_TOKEN"])["GH_TOKEN"]
+            assert lookup.url == f"http://127.0.0.1:{port}/api/settings/secrets/GH_TOKEN"
+            assert lookup.headers.get("X-Session-API-Key") == SESSION_KEY
+            assert "X-Env-Authorization" not in lookup.headers
+            exposed = lookup.model_dump_json(context={"expose_secrets": True})
+            assert "file-api-secret-v1" not in exposed
+
+            _atomic_write_token(token_file, "file-api-secret-v2\n")
+            state.api_token = "file-api-secret-v2"
+            lookup2 = ws.get_secrets(names=["GH_TOKEN"])["GH_TOKEN"]
+            assert "X-Env-Authorization" not in lookup2.headers
+            exposed2 = lookup2.model_dump_json(context={"expose_secrets": True})
+            assert "file-api-secret-v1" not in exposed2
+            assert "file-api-secret-v2" not in exposed2
+
+
+def test_oh39_workspace_grpc_reloads_on_rotation(stack, tmp_path):
+    """OH-39: AteEnvWorkspace._ate() shares one cached Client across Path/str for the same file
+    and reloads rotated tokens on subsequent gRPC RPCs without evicting the cached client."""
+    api_url, state = stack
+    token_file = tmp_path / "grpc-token"
+    token_file.write_text("grpc-v1\n", encoding="utf-8")
+    state.api_token = "grpc-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws_path:
+        with AteEnvWorkspace(
+            env_id=ws_path.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            api_token_file=str(token_file),
+            working_dir=str(tmp_path / "work"),
+        ) as ws_str:
+            client = ws_path._ate()
+            assert ws_str._ate() is client
+            assert any("Bearer grpc-v1" in vals for _, vals in state.grpc_auth)
+
+            # Rotate token on disk: gRPC calls reuse the cached Client and send grpc-v2.
+            _atomic_write_token(token_file, "grpc-v2\n")
+            state.api_token = "grpc-v2"
+            idx_before = len(state.grpc_auth)
+            ws_path.pause()
+            assert ws_path.alive is True
+            assert ws_path._ate() is client
+            post_rotation = state.grpc_auth[idx_before:]
+            assert post_rotation
+            assert all(vals == ["Bearer grpc-v2"] for _, vals in post_rotation)
+    # Delete on exit also used grpc-v2.
+    assert any(
+        method.endswith("/DeleteEnvironment") and vals == ["Bearer grpc-v2"]
+        for method, vals in state.grpc_auth
+    )

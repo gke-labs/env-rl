@@ -14,6 +14,7 @@
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import grpc
@@ -31,7 +32,7 @@ from ate_env_rl import (
     SandboxStartError,
     follow,
 )
-from ate_env_rl._gen.ateenv.v1alpha import env_pb2
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc
 from ate_env_rl.client import Client
 from ate_env_rl.errors import map_rpc_error
 from ate_env_rl.runtime.substrate_env_client import guest_infra_error
@@ -283,14 +284,22 @@ SHARED_SPAN_OPERATIONS = {
     "set_environment_egress_policy",
     "get_environment_egress_policy",
     "check_environment_egress",
+    "probe_environment",
     "suspend_environment",
     "delete_environment",
     "fork_environment",
+    "create_snapshot",
+    "get_snapshot",
+    "list_snapshots",
+    "delete_snapshot",
+    "set_snapshot_time_to_live",
     "get_server_info",
     "get_image_status",
     "ensure_image_template",
     "list_placement_domains",
     "warm_image",
+    "check_image_pull",
+    "mint_port_capability",
     "start_process",
     "exec",
     "read_file",
@@ -343,8 +352,19 @@ async def test_spans_parity(v, spans, fake_stack):
     content = inputs.get("content", "")
     command = inputs.get("command", [])
     timeout_ms = inputs.get("timeout_ms")
+    source_env_id = inputs.get("source_environment_id")
+    source_snapshot = inputs.get("source_snapshot")
+    atespace_kw = {"atespace": atespace} if atespace is not None else {}
 
-    if id_val and op != "create_environment":
+    if op == "create_snapshot":
+        await client.create(source_env_id, **atespace_kw)
+    elif op in ("get_snapshot", "delete_snapshot", "set_snapshot_time_to_live"):
+        await client.create("traced", **atespace_kw)
+        await client.create_snapshot(id_val, "traced", **atespace_kw)
+    elif source_snapshot:
+        await client.create("traced", **atespace_kw)
+        await client.create_snapshot(source_snapshot, "traced", **atespace_kw)
+    elif id_val and op != "create_environment":
         create_kwargs: dict = {"id": id_val}
         if atespace is not None:
             create_kwargs["atespace"] = atespace
@@ -360,7 +380,6 @@ async def test_spans_parity(v, spans, fake_stack):
 
     spans.clear()
 
-    atespace_kw = {"atespace": atespace} if atespace is not None else {}
     env = client.env(id_val, **atespace_kw) if id_val else None
     if op == "create_environment":
         kwargs: dict = {"id": id_val}
@@ -383,20 +402,30 @@ async def test_spans_parity(v, spans, fake_stack):
     elif op == "set_environment_egress_policy":
         await client.set_egress_policy(id_val, EgressPolicy(), **atespace_kw)
     elif op == "get_environment_egress_policy":
-        # The environment needs a policy, or the server answers NOT_FOUND.
-        fake_stack[1].environments.egress_policies[(atespace or "ate-env", id_val)] = (
-            env_pb2.EgressPolicy()
-        )
+        # An existing environment with no stored policy returns an empty deny-all policy.
         await client.get_egress_policy(id_val, **atespace_kw)
     elif op == "check_environment_egress":
         # No hostnames: the server answers without a guest.
         await client.check_egress(id_val, [], **atespace_kw)
+    elif op == "probe_environment":
+        await client.probe(id_val, **atespace_kw)
     elif op == "suspend_environment":
         await client.suspend(id_val, **atespace_kw)
     elif op == "delete_environment":
         await client.delete(id_val, **atespace_kw)
     elif op == "fork_environment":
-        await client.fork(id_val, 1, **atespace_kw)
+        await client.fork(id_val, 1, source_snapshot=source_snapshot, **atespace_kw)
+    elif op == "create_snapshot":
+        await client.create_snapshot(id_val, source_env_id, **atespace_kw)
+    elif op == "get_snapshot":
+        await client.get_snapshot(id_val, **atespace_kw)
+    elif op == "list_snapshots":
+        await client.list_snapshots(**atespace_kw)
+    elif op == "delete_snapshot":
+        await client.delete_snapshot(id_val, **atespace_kw)
+    elif op == "set_snapshot_time_to_live":
+        fakes.environments.environment_store = True
+        await client.set_snapshot_time_to_live(id_val, 60, **atespace_kw)
     elif op == "get_server_info":
         await client.server_info()
     elif op in ("get_image_status", "ensure_image_template"):
@@ -426,6 +455,17 @@ async def test_spans_parity(v, spans, fake_stack):
         if template_atespace is not None:
             kwargs["template_atespace"] = template_atespace
         await client.warm_image(rootfs, nodes=1, **kwargs)
+    elif op == "check_image_pull":
+        kwargs = {}
+        if template is not None:
+            kwargs["template_name"] = template
+        if atespace is not None:
+            kwargs["atespace"] = atespace
+        if template_atespace is not None:
+            kwargs["template_atespace"] = template_atespace
+        await client.check_image_pull(rootfs, **kwargs)
+    elif op == "mint_port_capability":
+        await client.mint_port_capability(id_val, inputs["port"], **atespace_kw)
     elif op == "start_process":
         await env.start_process(command)
     elif op == "exec":
@@ -490,3 +530,87 @@ async def test_spans_parity(v, spans, fake_stack):
         if not (k.startswith("ate.") or k.startswith("ate_env.")):
             continue
         assert k in want, f"op {op}: unexpected {k}={gv}"
+
+
+class _ScriptedMint(env_pb2_grpc.EnvironmentServiceServicer):
+    """Answers MintPortCapability with the reply of one vector of
+    mint_port_capability.json and keeps the requests it got."""
+
+    def __init__(self, reply: dict):
+        self.reply = reply
+        self.requests: list[env_pb2.MintPortCapabilityRequest] = []
+
+    async def MintPortCapability(self, request, context):
+        self.requests.append(request)
+        if "code" in self.reply:
+            code = [c for c in grpc.StatusCode if c.value[0] == self.reply["code"]][0]
+            await context.abort(code, self.reply["message"])
+        resp = env_pb2.MintPortCapabilityResponse(capability=self.reply["capability"])
+        resp.expire_time.FromSeconds(self.reply["expire_time"])
+        return resp
+
+
+@pytest.mark.parametrize("via", ["client", "env"])
+@pytest.mark.parametrize(
+    "v", load_vector("mint_port_capability.json"), ids=lambda v: v["name"]
+)
+async def test_ca73_mint_port_capability_parity(v, via):
+    """CA-73: Client.mint_port_capability and Env.mint_port_capability against
+    a fake server scripted by mint_port_capability.json send the id, the
+    atespace (default ate-env), the port and the ttl as given (unset when not
+    given), return the capability and its expiry, and map the server's errors.
+    The Go suite reads the same file (TestCA73MintPortCapability)."""
+    servicer = _ScriptedMint(v["reply"])
+    server = grpc.aio.server()
+    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    client = Client(f"127.0.0.1:{port}")
+    inputs = v["inputs"]
+    atespace_kw = {"atespace": inputs["atespace"]} if "atespace" in inputs else {}
+    ttl_kw = {"ttl": inputs["ttl"]} if "ttl" in inputs else {}
+    if via == "client":
+        call = client.mint_port_capability(inputs["id"], inputs["port"], **atespace_kw, **ttl_kw)
+    else:
+        call = client.env(inputs["id"], **atespace_kw).mint_port_capability(
+            inputs["port"], **ttl_kw
+        )
+    want = v["want"]
+    try:
+        if "error" not in want:
+            got = await call
+            assert got.capability == want["capability"]
+            assert got.expire_time == datetime.fromtimestamp(
+                want["expire_time"], tz=timezone.utc
+            )
+        else:
+            expected = {
+                "invalid_argument": InvalidArgumentError,
+                "permission_denied": PermissionDeniedError,
+                "failed_precondition": FailedPreconditionError,
+                "rpc": RpcError,
+            }[want["error"]]
+            with pytest.raises(expected) as exc_info:
+                await call
+            if want["error"] == "rpc":
+                assert exc_info.value.code.value[0] == want["code"]
+    finally:
+        await client.close()
+        await server.stop(None)
+
+    assert len(servicer.requests) == 1
+    got_req = servicer.requests[0]
+    want_req = v["want_request"]
+    assert (got_req.id, got_req.atespace, got_req.port) == (
+        want_req["id"],
+        want_req["atespace"],
+        want_req["port"],
+    )
+    if "ttl" in want_req:
+        assert got_req.HasField("time_to_live")
+        assert (got_req.time_to_live.seconds, got_req.time_to_live.nanos) == (
+            want_req["ttl"]["seconds"],
+            want_req["ttl"]["nanos"],
+        )
+    else:
+        assert not got_req.HasField("time_to_live")

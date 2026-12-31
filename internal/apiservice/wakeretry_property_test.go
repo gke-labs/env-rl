@@ -19,13 +19,14 @@ import (
 	"flag"
 	"io"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/internaltest/synctestrapid"
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/internaltest/synctestrapid"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -40,7 +41,7 @@ type wakeAttempt struct {
 	start, done   time.Time
 	answered      bool      // the guest answered the probe
 	unavailable   bool      // the probe answered Unavailable
-	noCapacity    bool      // ... with the router's "no worker has room" text
+	noCapacity    bool      // ... with one of the router's two no-capacity texts (WF-25)
 	routerCrashed bool      // ... with the router's ACTOR_STATE_CRASHED text
 	ctxEnded      bool      // caller ctx ended before or during the parked probe
 	readCtxEnded  bool      // caller ctx ended before readStatus completed
@@ -68,7 +69,7 @@ const (
 // TestAwaitWakeProperties drives awaitWake (ensureAwake's loop) with generated
 // router answers, probe latencies, control-plane states, state-read latencies
 // and errors, budgets and caller cancellations/deadlines on synctest's fake
-// clock, checking WF-1 to WF-7 and WF-17
+// clock, checking WF-1 to WF-7, WF-17 and WF-25
 // (docs/plans/ate-env-api/acceptance-criteria.md) after every run:
 //
 //   - WF-1: a probe the guest answers ends the wait at once, with no error.
@@ -103,11 +104,11 @@ const (
 //     follow-up state read fails transiently (error or read timeout), the wait
 //     fails at once with FailedPrecondition and StartFailureCrashed carrying
 //     the router error text; non-matching Unavailable backs off per WF-5.
+//   - WF-25: a no-capacity answer carries one of two router texts, and the
+//     checks of WF-3 and WF-4 hold for each text and for a run that holds
+//     both.
 func TestAwaitWakeProperties(t *testing.T) {
-	if f := flag.Lookup("rapid.checks"); f != nil && f.Value.String() == f.DefValue {
-		_ = f.Value.Set("2000")
-		defer func() { _ = f.Value.Set(f.DefValue) }()
-	}
+	setDefaultRapidChecks(t, 2000)
 	prevOut := log.Writer()
 	log.SetOutput(io.Discard)
 	t.Cleanup(func() { log.SetOutput(prevOut) })
@@ -115,8 +116,33 @@ func TestAwaitWakeProperties(t *testing.T) {
 	synctestrapid.Check(t, checkAwaitWake)
 }
 
+// setDefaultRapidChecks raises rapid's default check count to defaultChecks
+// when the caller has not explicitly set -rapid.checks on the command line.
+func setDefaultRapidChecks(t *testing.T, defaultChecks int) {
+	t.Helper()
+	f := flag.Lookup("rapid.checks")
+	if f == nil {
+		return
+	}
+	explicit := false
+	flag.Visit(func(fl *flag.Flag) {
+		if fl.Name == "rapid.checks" {
+			explicit = true
+		}
+	})
+	if explicit {
+		return
+	}
+	prev := f.Value.String()
+	if err := f.Value.Set(strconv.Itoa(defaultChecks)); err != nil {
+		t.Fatalf("set rapid.checks=%d: %v", defaultChecks, err)
+	}
+	t.Cleanup(func() { _ = f.Value.Set(prev) })
+}
+
 // wakeStep is what one probe meets: its latency, the router's answer
-// (0: the guest answers; 1-3: no room; 4-5: ACTOR_STATE_CRASHED; 6-9: another Unavailable), and the
+// (0: the guest answers; 1-3: no capacity, with the no-room text for 1 and 2 and the
+// larger-than-every-worker text for 3 (WF-25); 4-5: ACTOR_STATE_CRASHED; 6-9: another Unavailable), and the
 // state the control plane reports after an unreachable probe (an index into
 // wakeStateWeights), after readLatency, or the error it answers instead (an
 // index into wakeReadErrs).
@@ -217,7 +243,13 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 			perr = status.Error(codes.NotFound, "no such process")
 		case step.answer <= 3:
 			a.unavailable, a.noCapacity = true, true
-			perr = status.Error(codes.Unavailable, "503: "+routerNoCapacityText)
+			// WF-25: both texts are no-capacity answers, and a run can
+			// hold both.
+			text := routerNoCapacityText
+			if step.answer == 3 {
+				text = routerActorDoesNotFitText
+			}
+			perr = status.Error(codes.Unavailable, "503: "+text)
 		case step.answer <= 5:
 			a.unavailable, a.routerCrashed = true, true
 			perr = status.Error(codes.Unavailable, "503: actor ns/env unavailable: AssignWorker prerequisite not met for Actor: ns/env "+routerActorCrashedText+" want ACTOR_STATE_SUSPENDED)")

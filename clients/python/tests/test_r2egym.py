@@ -41,6 +41,7 @@ from ate_env_rl import (
     CommandTimeoutError,
     ExecResult,
     InfrastructureError,
+    SandboxLostError,
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
@@ -1296,3 +1297,85 @@ def test_tx33_prop_error_classification_invariants(
     assert isinstance(reward, float)
     assert live_env.runtime._grading is False
     assert live_env.runtime._fatal_error is None
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["crashed", "deleted", "unreachable", "replaced", "restarted", None],
+)
+@pytest.mark.parametrize(
+    "trigger", ["run", "compute_reward", "copy_write", "copy_exec", "copy_timeout_cleanup"]
+)
+def test_fl94_r2egym_latches_sandbox_lost(fake_r2egym, tmp_path, reason, trigger):
+    """FL-94: R2E-Gym adapter latches SandboxLostError of any reason (as TX-13) and sends no further call."""
+    err = SandboxLostError(
+        f"sandbox lost ({reason})",
+        sandbox_id="sb-1",
+        reason=reason,
+        crash_reason="oom" if reason == "crashed" else "",
+    )
+    assert err.retryable is True
+
+    src = tmp_path / "payload.py"
+    src.write_text("print(1)\n")
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    rt = env.runtime
+
+    if trigger == "run":
+        handle.replies["trigger-cmd"] = err
+        with pytest.raises(SandboxLostError) as first_exc:
+            rt.run("trigger-cmd")
+    elif trigger == "compute_reward":
+        handle.replies["run_tests.sh"] = err
+        with pytest.raises(SandboxLostError) as first_exc:
+            env.compute_reward()
+    elif trigger == "copy_write":
+        handle.write_error = err
+        with pytest.raises(SandboxLostError) as first_exc:
+            rt.copy_to_container(str(src), "/tmp/payload.py")
+    elif trigger == "copy_exec":
+        handle.replies["-xmf"] = err
+        with pytest.raises(SandboxLostError) as first_exc:
+            rt.copy_to_container(str(src), "/tmp/payload.py")
+    else:
+        handle.replies["-xmf"] = _ExecResult(None, timed_out=True)
+        handle.replies["rm -f /tmp/ate-env-copy-"] = err
+        with pytest.raises(SandboxLostError) as first_exc:
+            rt.copy_to_container(str(src), "/tmp/payload.py")
+
+    assert first_exc.value is err
+    assert rt._grading is False
+
+    # Clear scripted failures; follow-up calls must raise the latched error without touching the handle.
+    handle.replies.clear()
+    handle.write_error = None
+    execs_before = len(handle.execs)
+    writes_before = handle.write_calls
+
+    with pytest.raises(SandboxLostError) as follow_run:
+        rt.run("echo after")
+    assert follow_run.value is err
+
+    with pytest.raises(SandboxLostError) as follow_copy:
+        rt.copy_to_container(str(src), "/tmp/after.py")
+    assert follow_copy.value is err
+
+    with pytest.raises(SandboxLostError) as follow_reward:
+        env.compute_reward()
+    assert follow_reward.value is err
+    assert rt._grading is False
+
+    assert len(handle.execs) == execs_before
+    assert handle.write_calls == writes_before
+
+    # Rebinding the same sandbox_id keeps the latch; a new sandbox_id clears it.
+    env.reset()
+    with pytest.raises(SandboxLostError) as still_latched:
+        rt.run("echo still-latched")
+    assert still_latched.value is err
+    assert len(handle.execs) == execs_before
+
+    handle.sandbox_id = "sb-fresh"
+    env.reset()
+    assert rt.run("echo fresh") == ("ran: echo fresh\n", "0")

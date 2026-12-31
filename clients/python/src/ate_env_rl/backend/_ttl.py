@@ -182,7 +182,7 @@ class _TtlRenewalController:
         self._pending_calls: dict[concurrent.futures.Future[Any], asyncio.AbstractEventLoop] = {}
         self._pending_teardown_futs: dict[
             concurrent.futures.Future[Any],
-            tuple[asyncio.AbstractEventLoop, str | None, int],
+            tuple[asyncio.AbstractEventLoop, tuple[str, ...], str | None, int],
         ] = {}
         # Leaf lock guarding monotonic teardown generation fences across threads.
         self._teardown_gen_lock = threading.Lock()
@@ -825,7 +825,7 @@ class _TtlRenewalController:
         *,
         loop_stopped: bool = False,
         target_loop: asyncio.AbstractEventLoop | None = None,
-    ) -> None:
+    ) -> list[str]:
         with self._pending_calls_lock:
             if target_loop is None:
                 pending = list(self._pending_calls)
@@ -836,33 +836,46 @@ class _TtlRenewalController:
                     self._pending_calls.pop(f, None)
             if not loop_stopped:
                 teardown_items: list[
-                    tuple[concurrent.futures.Future[Any], str | None, int]
+                    tuple[concurrent.futures.Future[Any], tuple[str, ...], str | None, int]
                 ] = []
             elif target_loop is None:
                 teardown_items = [
-                    (f, run_id, teardown_gen)
-                    for f, (_lp, run_id, teardown_gen) in self._pending_teardown_futs.items()
+                    (f, actor_ids, run_id, teardown_gen)
+                    for f, (
+                        _lp,
+                        actor_ids,
+                        run_id,
+                        teardown_gen,
+                    ) in self._pending_teardown_futs.items()
                 ]
                 self._pending_teardown_futs.clear()
             else:
                 teardown_items = [
-                    (f, run_id, teardown_gen)
-                    for f, (lp, run_id, teardown_gen) in self._pending_teardown_futs.items()
+                    (f, actor_ids, run_id, teardown_gen)
+                    for f, (
+                        lp,
+                        actor_ids,
+                        run_id,
+                        teardown_gen,
+                    ) in self._pending_teardown_futs.items()
                     if lp is target_loop
                 ]
-                for f, _run_id, _teardown_gen in teardown_items:
+                for f, _actor_ids, _run_id, _teardown_gen in teardown_items:
                     self._pending_teardown_futs.pop(f, None)
         for fut in pending:
             if fut.set_running_or_notify_cancel():
                 fut.set_result(None)
-        for cf_fut, run_id, teardown_gen in teardown_items:
+        dropped_teardown_ids: list[str] = []
+        for cf_fut, actor_ids, run_id, teardown_gen in teardown_items:
             if not cf_fut.done() or cf_fut.cancelled():
                 self._record_teardown_gen(run_id, teardown_gen)
+                dropped_teardown_ids.extend(actor_ids)
                 if not cf_fut.done():
                     try:
                         cf_fut.set_result(False)
                     except concurrent.futures.InvalidStateError:
                         pass
+        return dropped_teardown_ids
 
     def _is_dead_injected_loop(self, loop: asyncio.AbstractEventLoop | None) -> bool:
         return not self._owns_client and (
@@ -884,7 +897,11 @@ class _TtlRenewalController:
             self.recover_if_loop_closed(running)
 
     async def _call_on_loop(
-        self, fn: Callable[[], _T], *, allow_while_closing: bool = False
+        self,
+        fn: Callable[[], _T],
+        *,
+        allow_while_closing: bool = False,
+        commit_on_cancel: bool = False,
     ) -> _T | None:
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -930,11 +947,66 @@ class _TtlRenewalController:
             with self._pending_calls_lock:
                 self._pending_calls.pop(fut, None)
             return None
+        if not commit_on_cancel:
+            try:
+                return await asyncio.wrap_future(fut)
+            finally:
+                with self._pending_calls_lock:
+                    self._pending_calls.pop(fut, None)
+
+        # Keep fut queued in _pending_calls if the caller cancels while waiting so
+        # _invoke still executes fn() once on the controller loop (and close_async
+        # can still resolve/drop it if the controller shuts down first).
+        caller_loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[_T] = caller_loop.create_future()
+
+        def _deliver() -> None:
+            if waiter.done():
+                if not fut.cancelled():
+                    exc = fut.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "Committed TTL controller call failed after caller cancelled: %s",
+                            exc,
+                        )
+                return
+            if fut.cancelled():
+                waiter.cancel()
+                return
+            exc = fut.exception()
+            if exc is not None:
+                waiter.set_exception(exc)
+            else:
+                waiter.set_result(fut.result())
+
+        def _on_done(done_fut: concurrent.futures.Future[_T]) -> None:
+            try:
+                caller_loop.call_soon_threadsafe(_deliver)
+            except RuntimeError:
+                if not done_fut.cancelled():
+                    exc = done_fut.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "Committed TTL controller call failed after caller loop closed: %s",
+                            exc,
+                        )
+
+        fut.add_done_callback(_on_done)
         try:
-            return await asyncio.wrap_future(fut)
+            return await waiter
+        except BaseException as caught:
+            if waiter.done() and not waiter.cancelled():
+                exc = waiter.exception()
+                if exc is not None and exc is not caught:
+                    logger.warning(
+                        "Committed TTL controller call failed after caller cancelled: %s",
+                        exc,
+                    )
+            raise
         finally:
-            with self._pending_calls_lock:
-                self._pending_calls.pop(fut, None)
+            if waiter.done() and not waiter.cancelled():
+                with self._pending_calls_lock:
+                    self._pending_calls.pop(fut, None)
 
     def _track_on_loop(
         self,
@@ -1053,6 +1125,17 @@ class _TtlRenewalController:
                 self._set_state_on_loop(actor_id, state, run_id)
                 self._maybe_recover_injected_loop()
 
+    async def is_tracked_async(self, actor_id: str) -> bool:
+        """Whether ``actor_id`` is renewed, after the calls queued before this one ran.
+
+        Returns ``False`` once shutdown begins (``begin_close`` / ``close_async``).
+        """
+        loop = self._loop
+        if self._is_dead_injected_loop(loop):
+            self._maybe_recover_injected_loop()
+            return not self._closing and actor_id in self._entries
+        return bool(await self._call_on_loop(lambda: actor_id in self._entries))
+
     def _cancel_task_if_empty_on_loop(self) -> asyncio.Task[None] | None:
         if self._entries:
             return None
@@ -1080,8 +1163,20 @@ class _TtlRenewalController:
         return entry
 
     async def remove_for_delete_async(
-        self, actor_id: str, *, cancel_if_empty: bool = False
+        self,
+        actor_id: str,
+        *,
+        cancel_if_empty: bool = False,
+        restore_on_cancel: bool = False,
+        teardown_gen: int = 0,
     ) -> _RenewalEntry | None:
+        """Stop renewing ``actor_id`` before a delete and return its entry.
+
+        With ``restore_on_cancel``, a caller cancelled after the controller loop
+        took the entry never receives it, so the entry goes back into renewal
+        instead, refused while closing or after a teardown newer than
+        ``teardown_gen`` (FL-42).
+        """
         loop = self._loop
         if self._is_dead_injected_loop(loop):
             entry = self._remove_for_delete_on_loop(actor_id, cancel_if_empty)
@@ -1089,10 +1184,37 @@ class _TtlRenewalController:
                 self._clear_heaps_on_loop()
             self._maybe_recover_injected_loop()
             return entry
-        return await self._call_on_loop(
-            lambda: self._remove_for_delete_on_loop(actor_id, cancel_if_empty),
-            allow_while_closing=True,
-        )
+        if not restore_on_cancel:
+            return await self._call_on_loop(
+                lambda: self._remove_for_delete_on_loop(actor_id, cancel_if_empty),
+                allow_while_closing=True,
+            )
+        # Whichever side sees the other first restores: the controller loop if
+        # the caller was cancelled before the removal finished, else the caller.
+        taken: list[_RenewalEntry | None] = []
+        abandoned = False
+
+        def _remove() -> _RenewalEntry | None:
+            entry = self._remove_for_delete_on_loop(actor_id, cancel_if_empty)
+            with self._pending_calls_lock:
+                taken.append(entry)
+                restore = abandoned
+            if restore and entry is not None:
+                self._restore_on_loop(actor_id, entry, entry.run_id, teardown_gen)
+                return None
+            return entry
+
+        try:
+            return await self._call_on_loop(_remove, allow_while_closing=True)
+        except BaseException:
+            with self._pending_calls_lock:
+                abandoned = True
+                entry = taken[0] if taken else None
+            if entry is not None:
+                self.restore_after_failed_delete_nowait(
+                    actor_id, entry, run_id=entry.run_id, teardown_gen=teardown_gen
+                )
+            raise
 
     def remove_nowait(self, actor_id: str) -> None:
         loop = self._loop
@@ -1160,7 +1282,8 @@ class _TtlRenewalController:
             if self._loop is None:
                 self._loop = running
         ran = await self._call_on_loop(
-            lambda: self._restore_on_loop(actor_id, entry, run_id, teardown_gen)
+            lambda: self._restore_on_loop(actor_id, entry, run_id, teardown_gen),
+            commit_on_cancel=True,
         )
         if ran is None and not self._closing:
             logger.warning(
@@ -1238,6 +1361,7 @@ class _TtlRenewalController:
         await self._call_on_loop(
             lambda: self._report_warm_claim_not_found_on_loop(actor_id),
             allow_while_closing=True,
+            commit_on_cancel=True,
         )
 
     async def _remove_for_teardown_coro(
@@ -1287,7 +1411,8 @@ class _TtlRenewalController:
         if _running_on_loop(loop):
             await self._remove_for_teardown_coro(actor_ids, run_id, teardown_gen)
             return
-        coro = self._remove_for_teardown_coro(list(actor_ids), run_id, teardown_gen)
+        ids = list(actor_ids)
+        coro = self._remove_for_teardown_coro(ids, run_id, teardown_gen)
         with self._pending_calls_lock:
             if self._loop is not loop:
                 coro.close()
@@ -1302,7 +1427,7 @@ class _TtlRenewalController:
                 else:
                     self._record_teardown_gen(run_id, teardown_gen)
                 return
-            self._pending_teardown_futs[cf_fut] = (loop, run_id, teardown_gen)
+            self._pending_teardown_futs[cf_fut] = (loop, tuple(ids), run_id, teardown_gen)
         ran = False
         try:
             ran = bool(await asyncio.wrap_future(cf_fut))
@@ -1323,12 +1448,29 @@ class _TtlRenewalController:
             return
         if not self._loop.is_closed() and self._loop.is_running():
             return
+        old_loop = self._loop
         self._cancel_restart_timer()
         old_task = self._task
         if old_task is not None:
             self._cancelled_tasks.add(old_task)
             _safe_cancel_task(old_task)
-        if self._entries and not self._closing:
+        with self._pending_calls_lock:
+            self._loop = running_loop
+        self._task = None
+        self._wake = None
+        self._cancelled_tasks.clear()
+        dropped_ids = self._resolve_pending_calls_on_close(
+            loop_stopped=True, target_loop=old_loop
+        )
+        if dropped_ids:
+            for actor_id in dropped_ids:
+                self._entries.pop(actor_id, None)
+                self._failing_ids.discard(actor_id)
+                self._fleet_outage_failing_ids.discard(actor_id)
+                self._restagger_ids.discard(actor_id)
+            self._reset_failure_log_if_clear()
+        restart_task = bool(self._entries and not self._closing)
+        if restart_task:
             logger.error(
                 "TTL renewal event loop closed with %d environment(s) remaining, restarting renewal task on new loop",
                 len(self._entries),
@@ -1336,17 +1478,9 @@ class _TtlRenewalController:
             for entry in self._entries.values():
                 entry.in_flight = False
             self._rebuild_heaps_on_loop()
-            self._loop = running_loop
-            self._task = None
-            self._wake = None
-            self._cancelled_tasks.clear()
             self._ensure_task_on_loop()
         else:
             self._clear_heaps_on_loop()
-            self._loop = running_loop
-            self._task = None
-            self._wake = None
-            self._cancelled_tasks.clear()
 
     def _reset_state_on_loop(self, *, cancel_task: bool) -> asyncio.Task[None] | None:
         self._entries.clear()

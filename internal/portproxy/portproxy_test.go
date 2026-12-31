@@ -33,12 +33,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	"github.com/agent-substrate/env/internal/portproxy"
-	"github.com/agent-substrate/env/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakerouter"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/routertls"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -1189,7 +1189,7 @@ func TestAuthenticate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := mustNew(t, portproxy.Options{ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second, Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy})
+	p := mustNew(t, portproxy.Options{ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second, Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil, nil).AuthenticatePortProxy})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "api") })
 	srv := httptest.NewServer(portproxy.Dispatch(p, mux))
@@ -1316,7 +1316,7 @@ func TestAtespacesLimitTheProxy(t *testing.T) {
 	}
 	p := mustNew(t, portproxy.Options{
 		ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second,
-		Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy, Atespaces: []string{"ate-env", "team-b"},
+		Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil, nil).AuthenticatePortProxy, Atespaces: []string{"ate-env", "team-b"},
 	})
 	srv := httptest.NewServer(portproxy.Dispatch(p, http.NotFoundHandler()))
 	t.Cleanup(srv.Close)
@@ -1372,7 +1372,7 @@ func TestAtespacesLimitTheProxy(t *testing.T) {
 	// atespace targets it and gets 403 when it is not listed.
 	onlyB := httptest.NewServer(portproxy.Dispatch(mustNew(t, portproxy.Options{
 		ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second,
-		Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy, Atespaces: []string{"team-b"},
+		Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil, nil).AuthenticatePortProxy, Atespaces: []string{"team-b"},
 	}), http.NotFoundHandler()))
 	t.Cleanup(onlyB.Close)
 	connects := s.router.connectCount()

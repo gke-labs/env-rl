@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -28,11 +29,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/envstore"
-	"github.com/agent-substrate/env/internal/hostcheck"
-	"github.com/agent-substrate/env/internal/portproxy"
-	"github.com/agent-substrate/env/internal/sidecarenv"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/hostcheck"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/sidecarenv"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -633,6 +634,143 @@ func TestDefaultWakeBudgetCoversSidecarWakeupTimeout(t *testing.T) {
 	if portproxy.DefaultWakeBudget != apiservice.DefaultWakeBudget {
 		t.Errorf("portproxy.DefaultWakeBudget = %s, want apiservice.DefaultWakeBudget %s",
 			portproxy.DefaultWakeBudget, apiservice.DefaultWakeBudget)
+	}
+}
+
+// runManifestTemplate runs "ate-env manifest template" with a guest image
+// and extra, and returns what it printed.
+func runManifestTemplate(t *testing.T, extra ...string) (string, error) {
+	t.Helper()
+	cmd := newManifestCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(append([]string{"template", "--guest-image=example.com/guest@sha256:aaaa"}, extra...))
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+// templateSnapshotConfig returns the snapshotConfig of the ActorTemplate that
+// "ate-env manifest template" prints for extra.
+func templateSnapshotConfig(t *testing.T, extra ...string) map[string]any {
+	t.Helper()
+	out, err := runManifestTemplate(t, extra...)
+	if err != nil {
+		t.Fatalf("manifest template %v: %v", extra, err)
+	}
+	var doc struct {
+		SnapshotConfig map[string]any `json:"snapshotConfig"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("manifest template %v: %v\n%s", extra, err, out)
+	}
+	return doc.SnapshotConfig
+}
+
+// TestTS1ManifestTemplateSnapshotFidelity checks TS-1: --snapshot-fidelity
+// renders snapshotConfig.preferredFidelity, and without the flag the template
+// is MEMORY, names no golden snapshot mode, and equals the one for
+// --snapshot-fidelity=memory.
+func TestTS1ManifestTemplateSnapshotFidelity(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		want  string
+	}{
+		{nil, "SNAPSHOT_FIDELITY_MEMORY"},
+		{[]string{"--snapshot-fidelity=memory"}, "SNAPSHOT_FIDELITY_MEMORY"},
+		{[]string{"--snapshot-fidelity=rootfs"}, "SNAPSHOT_FIDELITY_ROOTFS"},
+	} {
+		sc := templateSnapshotConfig(t, tc.flags...)
+		if got := sc["preferredFidelity"]; got != tc.want {
+			t.Errorf("manifest template %v: preferredFidelity = %v, want %s", tc.flags, got, tc.want)
+		}
+	}
+	unset, err := runManifestTemplate(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memory, err := runManifestTemplate(t, "--snapshot-fidelity=memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unset != memory {
+		t.Errorf("--snapshot-fidelity=memory changes the template:\n%s\nwithout the flag:\n%s", memory, unset)
+	}
+	if strings.Contains(unset, "goldenSnapshotConfig") {
+		t.Errorf("the default template names a golden snapshot mode:\n%s", unset)
+	}
+}
+
+// TestTS2ManifestTemplateGoldenSnapshot checks TS-2: --golden-snapshot renders
+// snapshotConfig.goldenSnapshotConfig.mode with either fidelity, and without
+// the flag the template has no goldenSnapshotConfig.
+func TestTS2ManifestTemplateGoldenSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		want  string // "" means no goldenSnapshotConfig
+	}{
+		{nil, ""},
+		{[]string{"--snapshot-fidelity=rootfs"}, ""},
+		{[]string{"--golden-snapshot=enabled"}, "GOLDEN_SNAPSHOT_MODE_ENABLED"},
+		{[]string{"--golden-snapshot=disabled"}, "GOLDEN_SNAPSHOT_MODE_DISABLED"},
+		{[]string{"--snapshot-fidelity=rootfs", "--golden-snapshot=disabled"}, "GOLDEN_SNAPSHOT_MODE_DISABLED"},
+		{[]string{"--snapshot-fidelity=rootfs", "--golden-snapshot=enabled"}, "GOLDEN_SNAPSHOT_MODE_ENABLED"},
+	} {
+		sc := templateSnapshotConfig(t, tc.flags...)
+		golden, has := sc["goldenSnapshotConfig"].(map[string]any)
+		if tc.want == "" {
+			if has {
+				t.Errorf("manifest template %v: goldenSnapshotConfig = %v, want none", tc.flags, golden)
+			}
+			continue
+		}
+		if got := golden["mode"]; got != tc.want {
+			t.Errorf("manifest template %v: goldenSnapshotConfig.mode = %v, want %s", tc.flags, got, tc.want)
+		}
+	}
+}
+
+// TestTS3TS4ManifestTemplateRejectsBadSnapshotFlags checks TS-3 and TS-4: the
+// volumes fidelity (TS-3), and an unknown value, another case or an empty
+// value of either flag (TS-4), fail the command with an error that names the
+// flag, and print no template.
+func TestTS3TS4ManifestTemplateRejectsBadSnapshotFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		want []string
+	}{
+		{"--snapshot-fidelity=volumes", []string{"--snapshot-fidelity", "no durable volume"}},
+		{"--snapshot-fidelity=disk", []string{"--snapshot-fidelity", "memory or rootfs"}},
+		{"--snapshot-fidelity=ROOTFS", []string{"--snapshot-fidelity", "memory or rootfs"}},
+		{"--snapshot-fidelity=", []string{"--snapshot-fidelity", "must not be empty"}},
+		{"--golden-snapshot=off", []string{"--golden-snapshot", "enabled or disabled"}},
+		{"--golden-snapshot=Disabled", []string{"--golden-snapshot", "enabled or disabled"}},
+		{"--golden-snapshot=", []string{"--golden-snapshot", "must not be empty"}},
+	} {
+		out, err := runManifestTemplate(t, tc.flag)
+		if err == nil {
+			t.Errorf("%s: no error", tc.flag)
+			continue
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: error %q lacks %q", tc.flag, err, w)
+			}
+		}
+		// cobra prints the usage on an error, so look for a template key.
+		if strings.Contains(out, "containers:") {
+			t.Errorf("%s printed a template:\n%s", tc.flag, out)
+		}
+	}
+}
+
+// TestTS4BuildTemplateRejectsUnknownFidelity checks TS-4 below the command:
+// buildTemplate refuses a fidelity that snapshotConfig would read as memory.
+func TestTS4BuildTemplateRejectsUnknownFidelity(t *testing.T) {
+	cfg := testTemplateConfig()
+	cfg.snapshotFidelity = "disk"
+	if _, err := buildTemplate(cfg); err == nil || !strings.Contains(err.Error(), "--snapshot-fidelity") {
+		t.Errorf("buildTemplate with fidelity %q: err %v, want one that names --snapshot-fidelity", cfg.snapshotFidelity, err)
 	}
 }
 
@@ -2318,6 +2456,267 @@ func TestWF18ManifestRouterPoolAndReactiveWake(t *testing.T) {
 	}
 }
 
+// TestWF21ManifestWakeNoCapacityGrace checks WF-21: a positive
+// --wake-no-capacity-grace renders ate-env-api's -wake-no-capacity-grace with
+// the same duration, in a form that the server's flag parses. 0 and an unset
+// flag render nothing. A negative value fails the command and prints no
+// manifest.
+func TestWF21ManifestWakeNoCapacityGrace(t *testing.T) {
+	const grace = "-wake-no-capacity-grace"
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+	}{
+		{flags: nil},
+		{flags: []string{"--wake-no-capacity-grace=5s"}, want: []string{grace + "=5s"}},
+		{flags: []string{"--wake-no-capacity-grace=1m30s"}, want: []string{grace + "=1m30s"}},
+		{flags: []string{"--wake-no-capacity-grace=1500ms"}, want: []string{grace + "=1.5s"}},
+		{flags: []string{"--wake-no-capacity-grace=0"}},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.HasPrefix(arg, grace) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for the grace = %v, want %v", tc.flags, got, tc.want)
+		}
+		for _, arg := range got {
+			// ate-env-api declares the flag with flag.Duration.
+			if _, err := time.ParseDuration(strings.TrimPrefix(arg, grace+"=")); err != nil {
+				t.Errorf("manifest %v: %s does not parse as a duration: %v", tc.flags, arg, err)
+			}
+		}
+	}
+	out, err := runManifest(t, "--wake-no-capacity-grace=-1s")
+	if err == nil || !strings.Contains(err.Error(), "--wake-no-capacity-grace") {
+		t.Errorf("--wake-no-capacity-grace=-1s: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--wake-no-capacity-grace=-1s printed a manifest:\n%s", out)
+	}
+}
+
+// TestManifestTG7DerivedTemplateQuota checks TG-7: a positive
+// --api-derived-templates-per-atespace=N renders
+// --derived-templates-per-atespace=N on ate-env-api, in a form Go's flag
+// package parses. 0 and an unset flag render no such flag. A negative value
+// fails the command and prints no manifest.
+func TestManifestTG7DerivedTemplateQuota(t *testing.T) {
+	const name = "derived-templates-per-atespace"
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+		val   int
+	}{
+		{flags: nil},
+		{flags: []string{"--api-derived-templates-per-atespace=0"}},
+		{flags: []string{"--api-derived-templates-per-atespace=1"}, want: []string{"--" + name + "=1"}, val: 1},
+		{flags: []string{"--api-derived-templates-per-atespace=250"}, want: []string{"--" + name + "=250"}, val: 250},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.Contains(arg, name) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for quota = %v, want %v", tc.flags, got, tc.want)
+		}
+		if len(got) == 1 {
+			fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+			parsed := fs.Int(name, 0, "")
+			if err := fs.Parse(got); err != nil || *parsed != tc.val {
+				t.Errorf("manifest %v: flag.Parse(%v) = (%d, %v), want (%d, nil)", tc.flags, got, *parsed, err, tc.val)
+			}
+		}
+	}
+	out, err := runManifest(t, "--api-derived-templates-per-atespace=-1")
+	if err == nil || !strings.Contains(err.Error(), "--api-derived-templates-per-atespace") {
+		t.Errorf("--api-derived-templates-per-atespace=-1: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--api-derived-templates-per-atespace=-1 printed a manifest:\n%s", out)
+	}
+}
+
+// TestSN11ManifestMaxSnapshotsFlag checks SN-11: a positive
+// --max-snapshots-per-atespace=N renders -max-snapshots-per-atespace=N on
+// ate-env-api with or without --environment-metadata, in a form Go's flag
+// package parses. 0 and an unset flag omit the arg, no RBAC is added without
+// --environment-metadata, and a negative value fails before printing YAML.
+func TestSN11ManifestMaxSnapshotsFlag(t *testing.T) {
+	const name = "max-snapshots-per-atespace"
+	for _, tc := range []struct {
+		flags     []string
+		want      []string
+		val       int
+		wantStore bool
+	}{
+		{flags: nil},
+		{flags: []string{"--max-snapshots-per-atespace=0"}},
+		{flags: []string{"--max-snapshots-per-atespace=1"}, want: []string{"-" + name + "=1"}, val: 1},
+		{flags: []string{"--max-snapshots-per-atespace=250"}, want: []string{"-" + name + "=250"}, val: 250},
+		{flags: []string{"--environment-metadata", "--max-snapshots-per-atespace=0"}, wantStore: true},
+		{flags: []string{"--environment-metadata", "--max-snapshots-per-atespace=250"}, want: []string{"-" + name + "=250"}, val: 250, wantStore: true},
+	} {
+		args := apiArgs(t, tc.flags...)
+		var got []string
+		for _, arg := range args {
+			if strings.Contains(arg, name) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for quota = %v, want %v", tc.flags, got, tc.want)
+		}
+		if hasStore := slices.Contains(args, "-environment-store=configmaps"); hasStore != tc.wantStore {
+			t.Errorf("manifest %v: has -environment-store=configmaps = %v, want %v", tc.flags, hasStore, tc.wantStore)
+		}
+		if len(got) == 1 {
+			fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+			parsed := fs.Int(name, 0, "")
+			if err := fs.Parse(got); err != nil || *parsed != tc.val {
+				t.Errorf("manifest %v: flag.Parse(%v) = (%d, %v), want (%d, nil)", tc.flags, got, *parsed, err, tc.val)
+			}
+		}
+	}
+
+	base, err := runManifest(t)
+	if err != nil {
+		t.Fatalf("runManifest(): %v", err)
+	}
+	zero, err := runManifest(t, "--max-snapshots-per-atespace=0")
+	if err != nil {
+		t.Fatalf("runManifest(0): %v", err)
+	}
+	if zero != base {
+		t.Errorf("--max-snapshots-per-atespace=0 changed the rendered manifest")
+	}
+	withQuota, err := runManifest(t, "--max-snapshots-per-atespace=10")
+	if err != nil {
+		t.Fatalf("runManifest(10): %v", err)
+	}
+	for _, kind := range []string{"kind: Role\n", "kind: RoleBinding\n", "kind: ClusterRole\n", "kind: ClusterRoleBinding\n"} {
+		if got, want := strings.Count(withQuota, kind), strings.Count(base, kind); got != want {
+			t.Errorf("--max-snapshots-per-atespace=10 changed %q count: got %d, want %d", strings.TrimSpace(kind), got, want)
+		}
+	}
+
+	out, err := runManifest(t, "--max-snapshots-per-atespace=-1")
+	if err == nil || !strings.Contains(err.Error(), "--max-snapshots-per-atespace") {
+		t.Errorf("--max-snapshots-per-atespace=-1: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--max-snapshots-per-atespace=-1 printed a manifest:\n%s", out)
+	}
+}
+
+// TestManifestTG38TemplateGC checks TG-38: --api-template-gc-idle requires
+// --environment-metadata, validates bounds and companion flags without printing
+// a manifest, renders the sweep flags in a form Go's flag package parses, and
+// keeps the Role's verbs equal to envstore.Verbs with no cluster-wide RBAC.
+func TestManifestTG38TemplateGC(t *testing.T) {
+	for _, tc := range []struct {
+		flags      []string
+		want       []string
+		wantIdle   time.Duration
+		wantFailed time.Duration
+		wantDryRun bool
+	}{
+		{flags: nil, wantFailed: apiservice.DefaultTemplateGCFailedIdle},
+		{flags: []string{"--api-template-gc-idle=0"}, wantFailed: apiservice.DefaultTemplateGCFailedIdle},
+		{flags: []string{"--environment-metadata", "--api-template-gc-idle=0"}, wantFailed: apiservice.DefaultTemplateGCFailedIdle},
+		{
+			flags:      []string{"--environment-metadata", "--api-template-gc-idle=24h"},
+			want:       []string{"--template-gc-idle=24h0m0s"},
+			wantIdle:   24 * time.Hour,
+			wantFailed: apiservice.DefaultTemplateGCFailedIdle,
+		},
+		{
+			flags:      []string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=20m", "--api-template-gc-dry-run"},
+			want:       []string{"--template-gc-idle=1h0m0s", "--template-gc-failed-idle=20m0s", "--template-gc-dry-run"},
+			wantIdle:   time.Hour,
+			wantFailed: 20 * time.Minute,
+			wantDryRun: true,
+		},
+		{
+			flags:      []string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=1h", "--api-template-gc-dry-run=false"},
+			want:       []string{"--template-gc-idle=1h0m0s", "--template-gc-failed-idle=1h0m0s"},
+			wantIdle:   time.Hour,
+			wantFailed: time.Hour,
+		},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.Contains(arg, "template-gc-") {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: template GC args = %v, want %v", tc.flags, got, tc.want)
+		}
+		fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+		idle := fs.Duration("template-gc-idle", 0, "")
+		failed := fs.Duration("template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "")
+		dryRun := fs.Bool("template-gc-dry-run", false, "")
+		if err := fs.Parse(got); err != nil || *idle != tc.wantIdle || *failed != tc.wantFailed || *dryRun != tc.wantDryRun {
+			t.Errorf("manifest %v: flag.Parse(%v) = (%s, %s, %v, %v), want (%s, %s, %v, nil)",
+				tc.flags, got, *idle, *failed, *dryRun, err, tc.wantIdle, tc.wantFailed, tc.wantDryRun)
+		}
+	}
+
+	for _, tc := range []struct {
+		flags   []string
+		wantErr string
+	}{
+		{[]string{"--api-template-gc-idle=1h"}, "--environment-metadata"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=-1h"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1ns"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=59m59s"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=-1m"}, "--api-template-gc-failed-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=0"}, "--api-template-gc-failed-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=19m59s"}, "--api-template-gc-failed-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-failed-idle=30m"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=0", "--api-template-gc-failed-idle=1h"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-dry-run"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=0", "--api-template-gc-dry-run"}, "--api-template-gc-idle"},
+	} {
+		out, err := runManifest(t, tc.flags...)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("manifest %v: err = %v, want error containing %q", tc.flags, err, tc.wantErr)
+		}
+		if strings.Contains(out, "kind:") {
+			t.Errorf("manifest %v printed a manifest:\n%s", tc.flags, out)
+		}
+	}
+
+	cfg := testManifestConfig()
+	cfg.environmentMetadata = true
+	cfg.templateGCIdle = 24 * time.Hour
+	cfg.templateGCFailedIdle = 20 * time.Minute
+	cfg.templateGCFailedIdleSet = true
+	cfg.templateGCDryRun = true
+	var roles []*rbacv1.Role
+	for _, o := range buildManifests(cfg) {
+		switch v := o.(type) {
+		case *rbacv1.Role:
+			roles = append(roles, v)
+		case *rbacv1.ClusterRole, *rbacv1.ClusterRoleBinding:
+			t.Errorf("template GC needs no cluster-wide permission, got %T", o)
+		}
+	}
+	if len(roles) != 1 || len(roles[0].Rules) != 1 {
+		t.Fatalf("roles = %+v, want one Role with one rule", roles)
+	}
+	rule := roles[0].Rules[0]
+	if !slices.Equal(rule.APIGroups, []string{""}) || !slices.Equal(rule.Resources, []string{"configmaps"}) ||
+		!slices.Equal(rule.Verbs, envstore.Verbs) {
+		t.Errorf("role rule = %+v, want configmaps with verbs %v", rule, envstore.Verbs)
+	}
+}
+
 // TestEG28ManifestDefaultEgressPolicy checks EG-28: with
 // --default-egress-policy-file, the manifest carries the file in a ConfigMap,
 // mounts it read-only into ate-env-api, passes its path to the server and
@@ -2672,7 +3071,7 @@ func mh9Egress() []networkingv1.NetworkPolicyEgressRule {
 }
 
 // TestMH6ManifestNoNetworkPolicyByDefault: MH-6, no NetworkPolicy without
-// --network-policy, and its two companion flags fail without it.
+// --network-policy, and its three companion flags fail without it.
 func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	for name, extra := range mh1Cases {
 		t.Run(name, func(t *testing.T) {
@@ -2687,6 +3086,7 @@ func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	}
 	checkManifestFails(t, []string{"--network-policy-ingress-namespaces=probe"}, "--network-policy-ingress-namespaces", "--network-policy")
 	checkManifestFails(t, []string{"--environment-metadata", "--network-policy-kube-api=10.0.0.2:443"}, "--network-policy-kube-api", "--network-policy")
+	checkManifestFails(t, []string{"--network-policy-oidc-issuer=203.0.113.10:443"}, "--network-policy-oidc-issuer", "--network-policy")
 }
 
 // TestMH7NetworkPolicyIngress: MH-7, the policy selects ate-env-api, has
@@ -2792,7 +3192,8 @@ func TestMH9NetworkPolicyEgress(t *testing.T) {
 }
 
 // TestMH10NetworkPolicyKubeAPI: MH-10, --environment-metadata needs
-// --network-policy-kube-api, and each value adds one ipBlock rule.
+// --network-policy-kube-api, and each unique CIDR and port pair adds one
+// ipBlock rule.
 func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 	kubeAPI := func(cidr string, port int32) networkingv1.NetworkPolicyEgressRule {
 		return networkingv1.NetworkPolicyEgressRule{
@@ -2810,6 +3211,8 @@ func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 		{[]string{"--network-policy-kube-api=[fd00::/64]:6443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("fd00::/64", 6443)}},
 		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.3:443", "--network-policy-kube-api=[fd00::1]:65535"},
 			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443), kubeAPI("10.0.0.3/32", 443), kubeAPI("fd00::1/128", 65535)}},
+		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.2/32:443", "--network-policy-kube-api=10.0.0.2:443"},
+			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443)}},
 	} {
 		np := manifestNetworkPolicy(t, append(tc.flags, "--environment-metadata")...)
 		if want := append(mh9Egress(), tc.want...); !reflect.DeepEqual(np.Spec.Egress, want) {

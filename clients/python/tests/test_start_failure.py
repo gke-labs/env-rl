@@ -29,6 +29,7 @@ from ate_env_rl.errors import (
     START_FAILURE_NO_CAPACITY,
     FailedPreconditionError,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     map_rpc_error,
 )
@@ -96,12 +97,14 @@ async def test_exec_on_an_environment_that_crashed_while_waking(fake_stack):
         START_FAILURE_CRASHED,
     )
     rt = SubstrateEnvClientRuntime(client=client, env_id="dev1")
-    with pytest.raises(SandboxStartError) as exc:
+    with pytest.raises(SandboxLostError) as exc:
         await rt.exec_async("true")
     assert exc.value.reason == START_FAILURE_CRASHED
     assert exc.value.sandbox_id == "dev1"
     assert exc.value.retryable
     assert "assigned worker is draining" in str(exc.value)
+    assert isinstance(exc.value.__cause__, SandboxStartError)
+    assert exc.value.__cause__.reason == START_FAILURE_CRASHED
 
 
 async def test_read_file_when_no_worker_has_room(fake_stack):
@@ -162,3 +165,26 @@ async def test_check_egress_when_no_worker_has_room(fake_stack):
         await rt.check_egress_async(["pypi.org"])
     assert exc.value.reason == START_FAILURE_NO_CAPACITY
     assert exc.value.sandbox_id == "dev1"
+
+
+async def test_tg6_create_quota_error_is_rpc_error(fake_stack):
+    """TG-6: a derived-template quota refusal without ate-env-start-failure
+    makes Client.create raise RpcError(RESOURCE_EXHAUSTED) without turning it
+    into SandboxStartError."""
+    client, fakes = fake_stack
+    msg = (
+        'atespace "ate-env" has 2 derived templates, the limit '
+        "(--derived-templates-per-atespace) is 2; delete unused ones or "
+        "turn on --template-gc-idle"
+    )
+    fakes.environments.create_fail = (grpc.StatusCode.RESOURCE_EXHAUSTED, msg)
+    image = "example.com/task@sha256:" + "1" * 64
+    with pytest.raises(RpcError) as exc:
+        await client.create("over-quota", rootfs_image=image)
+    assert exc.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+    assert not isinstance(exc.value, SandboxStartError)
+    assert str(exc.value) == msg
+    cause = exc.value.__cause__
+    assert isinstance(cause, grpc.RpcError)
+    assert all(k != START_FAILURE_KEY for k, _ in (cause.trailing_metadata() or ()))
+    assert ("ate-env", "over-quota") not in fakes.environments.environments

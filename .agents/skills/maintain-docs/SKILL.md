@@ -97,7 +97,8 @@ authoritative code entry points:
   `internal/mcp/server.go` (MCP tool mapping to `DialGuest`).
 - **In-actor daemon, PID 1 init, and processes**: Inspect `cmd/ate-env-guest/init_linux.go`
   (`runIfPID1`, `supervise`), `cmd/ate-env-guest/sidecar.go` (readiness URL probing on `/readyz`),
-  `guest/process/tracker.go` (process groups, PTY allocation, spooling, signal delivery), and
+  `guest/process/tracker.go` (process groups, PTY allocation, signal delivery),
+  `guest/process/output.go` (the copy of the output pipes into the spool), and
   `guest/filesystem/service.go` (path confinement and read chunk buffers).
 - **Python SDK and concurrency**: Inspect `clients/python/src/ate_env_rl/loop_runner.py`,
   `handle.py`, `client.py`, `fleet.py`, and `backend/substrate.py`. Check how coroutines are

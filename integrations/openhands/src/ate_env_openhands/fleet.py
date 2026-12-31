@@ -69,8 +69,9 @@ def _reject_fleet_owned(kwargs: dict[str, Any], what: str) -> None:
 
 def _defaults_from_handle(handle: Any) -> dict[str, Any]:
     """What the handle knows that the workspace needs: the ate-env-api
-    address its data plane points at, and the atespace and caller token of
-    its backend (``FleetConfig.auth_token``). A caller's explicit kwargs win."""
+    address its data plane points at, and the atespace and caller auth of
+    its backend (``FleetConfig.auth_token`` or ``auth_token_file``). A
+    caller's explicit kwargs win."""
     defaults: dict[str, Any] = {}
     data_plane = getattr(handle, "data_plane", None)
     address = getattr(data_plane, "address", None)
@@ -80,10 +81,22 @@ def _defaults_from_handle(handle: Any) -> dict[str, Any]:
     atespace = getattr(backend, "atespace", None)
     if atespace:
         defaults["atespace"] = atespace
-    token = getattr(backend, "auth_token", None)
-    if isinstance(token, str) and token:
-        defaults["api_token"] = token
+    token_file = getattr(backend, "auth_token_file", None)
+    if isinstance(token_file, str) and token_file:
+        defaults["api_token_file"] = token_file
+    else:
+        token = getattr(backend, "auth_token", None)
+        if isinstance(token, str):
+            defaults["api_token"] = token
     return defaults
+
+
+def _merge_handle_defaults(handle: Any, workspace_kwargs: dict[str, Any]) -> dict[str, Any]:
+    defaults = _defaults_from_handle(handle)
+    if "api_token" in workspace_kwargs or "api_token_file" in workspace_kwargs:
+        defaults.pop("api_token", None)
+        defaults.pop("api_token_file", None)
+    return {**defaults, **workspace_kwargs}
 
 
 def make_handle_workspace(handle: Any, **workspace_kwargs: Any) -> AteEnvWorkspace:
@@ -94,11 +107,11 @@ def make_handle_workspace(handle: Any, **workspace_kwargs: Any) -> AteEnvWorkspa
     to the function and releases the handle when it returns, so
     ``workspace.cleanup()`` only drops HTTP state. ``api_url``, ``proxy_url``,
     ``api_key`` and the timeouts pass through; ``api_url``, ``atespace`` and
-    ``api_token`` default from the handle when it carries them. Fleet-owned fields
+    caller auth default from the handle when it carries them. Fleet-owned fields
     (``template``, ``image``, ``env_id``, ``delete_on_exit``) raise.
     """
     _reject_fleet_owned(workspace_kwargs, "make_handle_workspace")
-    kwargs = {**_defaults_from_handle(handle), **workspace_kwargs}
+    kwargs = _merge_handle_defaults(handle, workspace_kwargs)
     return AteEnvWorkspace(env_id=handle.sandbox_id, delete_on_exit=False, **kwargs)
 
 
@@ -111,10 +124,13 @@ class FleetWorkspace(AteEnvWorkspace):
     _release: Any = PrivateAttr(default=None)
 
     def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False):  # type: ignore[override]
-        """Copy the configuration. Pydantic copies private attributes too, so
-        the copy would share ``_release``; only the workspace that acquired the
-        handle releases it."""
-        copy = super().model_copy(update=update, deep=deep)
+        """Copy the configuration. Detach ``_release`` around the copy so even a
+        failed ``update`` cannot finalize a copy holding the live fleet handle."""
+        release, self._release = self._release, None
+        try:
+            copy = super().model_copy(update=update, deep=deep)
+        finally:
+            self._release = release
         copy._release = None
         return copy
 
@@ -124,7 +140,7 @@ class FleetWorkspace(AteEnvWorkspace):
             super().cleanup()
         finally:
             release, self._release = self._release, None
-            if release is not None:
+            if release is not None and not self._is_copy:
                 release()
 
 
@@ -138,7 +154,7 @@ def make_fleet_workspace(fleet: Any, task: Any, **workspace_kwargs: Any) -> Flee
     """
     _reject_fleet_owned(workspace_kwargs, "make_fleet_workspace")
     handle = fleet.acquire(task)
-    kwargs = {**_defaults_from_handle(handle), **workspace_kwargs}
+    kwargs = _merge_handle_defaults(handle, workspace_kwargs)
     released = False
 
     def release() -> None:

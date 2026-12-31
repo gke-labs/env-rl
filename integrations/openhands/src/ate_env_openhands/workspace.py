@@ -20,14 +20,18 @@ agent-server next to itself (see this package's README and ``layer/``).
 ate-env-api's port proxy forwards ``/v1alpha/atespaces/<a>/envs/<id>/ports/<p>/...``
 to that port in the environment, so the proxy URL is the workspace host: the
 SDK appends its ``/api/...`` paths to it, and ``RemoteConversation`` builds
-its event WebSocket from it. With ``api_token``, each request carries it in
-``X-Env-Authorization``, which ate-env-api checks and removes before it
+its event WebSocket from it. With a bearer token (``api_token``,
+``api_token_file``, or ``SUBSTRATE_ENV_AUTH_TOKEN*``), each request carries it
+in ``X-Env-Authorization``, which ate-env-api checks and removes before it
 forwards the request. The SDK opens the event WebSocket without extra headers
 and drops the host's query string, but keeps its user info, which the
-WebSocket client sends as ``Authorization: Basic``. Thus with ``api_token`` the
-host carries a port capability in its user info: an HMAC of this environment
-port and an expiry, keyed with the token. ate-env-api accepts it on WebSocket
-upgrades only and never forwards it; the token itself is never in a URL. Only
+WebSocket client sends as ``Authorization: Basic``. Thus with a caller
+credential the host carries a port capability in its user info. A server that
+lists ``port_capability_mint`` mints it for the caller's principal, for a
+bearer token or a client certificate. On an older server it is a v1
+capability: an HMAC of this environment port and an expiry, keyed with the
+bearer token. ate-env-api accepts it on WebSocket upgrades only and never
+forwards it; the token itself is never in a URL. Only
 the event WebSocket uses the user info: the REST client gets the host without
 it and never sends the capability, and ``repr``, dumps, errors and the known
 loggers mask it.
@@ -49,6 +53,7 @@ import contextlib
 import hashlib
 import hmac
 import logging
+import math
 import os
 import re
 import secrets
@@ -58,26 +63,30 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Coroutine, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import grpc
 import httpx
 from ate_env_rl import (
+    AuthTokenSource,
     EnvError,
     EnvironmentStatus,
+    GuestProbe,
     InfrastructureError,
     NotFoundError,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
+    resolve_auth_token_source,
     tls_context_from_env,
 )
 from ate_env_rl.errors import START_FAILURE_CRASHED
 from openhands.sdk.logger import get_logger
 from openhands.sdk.workspace import RemoteWorkspace
-from pydantic import Field, PrivateAttr, field_serializer
+from pydantic import Field, PrivateAttr, field_serializer, field_validator
 
 from . import _runtime
 
@@ -100,6 +109,8 @@ ENV_AUTHORIZATION_HEADER = "X-Env-Authorization"
 # port_capability), and the latest expiry ate-env-api accepts.
 CAPABILITY_USER = "ate-env-capability"
 MAX_CAPABILITY_TTL = 7 * 24 * 3600.0
+# The GetServerInfo feature of an ate-env-api that mints port capabilities.
+PORT_CAPABILITY_MINT = "port_capability_mint"
 # ws_capability_ttl stays this far below the maximum, because the proxy checks
 # the expiry against its own clock and a client clock can run ahead.
 CAPABILITY_CLOCK_MARGIN = 300.0
@@ -135,11 +146,18 @@ ENV_STATE_HEADER = "X-Env-State"
 # port proxy passes the router's 503 unchanged.
 STATE_CHECK_INTERVAL = 5.0
 # Deadline of that read, or the time left in the wait if less (at least 1 s).
+# Also bounds the liveness probe on ambiguous HTTP responses (OH-30), above
+# the server's 3 s ProbeRunningBudget.
 STATE_READ_TIMEOUT = 5.0
+# Deadline of the liveness probe in AteEnvWorkspace.alive (OH-28).
+ALIVE_PROBE_TIMEOUT = 5.0
+# Deadline of the initial identity probe after the first health wait (OH-29).
+START_PROBE_TIMEOUT = 10.0
 
 # HTTP statuses that may come from either the proxy/router on a lost sandbox
 # or from the agent-server itself; text/plain answers (or empty 500s) are
-# disambiguated against GetEnvironment.
+# disambiguated against ProbeEnvironment (falling back to GetEnvironment on
+# Unimplemented).
 _AMBIGUOUS_STATUSES = frozenset({404, 502, 503, 504})
 # Proxy X-Env-State values for a waking environment.
 _WAKING_STATES = frozenset({"SUSPENDED", "RESUMING"})
@@ -147,6 +165,48 @@ _MAX_DETAIL_READ = 1024
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _PEER_TRANSPORT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError)
 _INFRA_LOCAL = threading.local()
+# Guards _uid/_guest_boot_id on workspace instances without storing a Lock in
+# __pydantic_private__ (so model_copy(deep=True) works).
+_IDENTITY_LOCK = threading.Lock()
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Whether an RPC failure came from a deadline/timeout expiring."""
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, RpcError) and exc.code == grpc.StatusCode.DEADLINE_EXCEEDED
+    )
+
+
+def _normalize_token_file_value(value: Any, field_name: str) -> str | None:
+    """Validate and normalize a token-file field to plain ``str`` before Pydantic coercion."""
+    if value is None:
+        return None
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(
+            f"{field_name} must be a str or os.PathLike[str], not {type(value).__name__}"
+        )
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"{field_name} must be a str or os.PathLike[str], not {type(value).__name__}"
+        ) from exc
+    if not isinstance(path, str):
+        raise ValueError(
+            f"{field_name} must be a str or os.PathLike[str], not {type(value).__name__}"
+        )
+    if type(path) is not str:
+        path = str.__str__(path)
+    return path
+
+
+def _make_auth_request_hook(source: AuthTokenSource) -> Callable[[httpx.Request], None]:
+    """Build an httpx request hook capturing only ``source`` (no workspace reference cycle)."""
+
+    def _inject_proxy_auth(request: httpx.Request) -> None:
+        request.headers[ENV_AUTHORIZATION_HEADER] = f"Bearer {source()}"
+
+    return _inject_proxy_auth
 
 
 def _infra_stacks() -> dict[int, list[_InfraFrame]]:
@@ -181,7 +241,9 @@ def port_capability(token: str, atespace: str, env_id: str, port: int, expiry: i
     ate-env-api's bearer token, of the atespace, the environment id, the port
     and ``expiry`` (Unix seconds). ate-env-api's port proxy accepts it on
     WebSocket upgrades to that port until ``expiry``, at most seven days
-    ahead.
+    ahead. On a server that lists ``port_capability_mint``, use
+    ``ate_env_rl.Client.mint_port_capability`` instead: it works for every
+    caller principal.
     """
     msg = f"ate-env port capability v1\n{atespace}\n{env_id}\n{port}\n{expiry}"
     mac = hmac.new(token.encode(), msg.encode(), hashlib.sha256).hexdigest()
@@ -440,7 +502,7 @@ class _LostSandboxStream(httpx.SyncByteStream):
 
 
 class _StateRead:
-    """One in-flight control-plane GetEnvironment read shared across callers."""
+    """One in-flight control-plane ProbeEnvironment check (or GetEnvironment fallback) shared across callers."""
 
     __slots__ = ("done", "budget", "final", "short_timeout")
 
@@ -527,21 +589,53 @@ class _LostSandboxTransport(httpx.BaseTransport):
             completed = False
             short_timeout = False
             try:
-                info = ws._call(
-                    ws._ate().get(env_id, atespace=atespace),
-                    timeout=call_timeout,
-                )
-                completed = True
-                if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
-                    final = info.status
+                client = ws._ate()
+                attempt_deadline = min(deadline, time.monotonic() + call_timeout)
+                try:
+                    probe = ws._call(
+                        client.probe(env_id, atespace=atespace, timeout=call_timeout),
+                        timeout=call_timeout,
+                    )
+                except RpcError as exc:
+                    if exc.code != grpc.StatusCode.UNIMPLEMENTED:
+                        raise
+                    fallback_timeout = attempt_deadline - time.monotonic()
+                    if fallback_timeout <= 0:
+                        raise TimeoutError(
+                            f"state check budget ({state_timeout}s) exhausted before GetEnvironment"
+                        ) from None
+                    # OH-30: older server without ProbeEnvironment falls back to
+                    # GetEnvironment within the remaining OH-17 budget. Each state
+                    # check sends two RPCs (probe then get) against that server.
+                    info = ws._call(
+                        client.get(env_id, atespace=atespace),
+                        timeout=fallback_timeout,
+                    )
+                    completed = True
+                    if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                        final = info.status
+                else:
+                    completed = True
+                    uid_mismatch, boot_mismatch = ws._record_and_compare_identity(
+                        probe.uid, probe.guest_boot_id
+                    )
+                    if probe.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                        final = probe.status
+                    elif uid_mismatch:
+                        final = "replaced"
+                    elif boot_mismatch:
+                        final = "restarted"
+                    elif (
+                        probe.status == EnvironmentStatus.RUNNING
+                        and probe.guest == GuestProbe.UNREACHABLE
+                    ):
+                        final = "unreachable"
             except NotFoundError:
                 completed = True
                 final = "not_found"
             except Exception as exc:
                 completed = True
-                short_timeout = state_timeout < STATE_READ_TIMEOUT and isinstance(
-                    exc, TimeoutError
-                )
+                short_timeout = state_timeout < STATE_READ_TIMEOUT and _is_timeout_error(exc)
                 logger.debug("state check of %s skipped: %s", where, exc)
             finally:
                 read.final = final
@@ -684,6 +778,25 @@ class _LostSandboxTransport(httpx.BaseTransport):
             ws._record_infra_error(err)
             raise err
 
+        if final in ("replaced", "restarted", "unreachable"):
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            reason_msg = {
+                "replaced": "was replaced under the same ID",
+                "restarted": "guest restarted",
+                "unreachable": "guest is unreachable",
+            }[final]
+            err = SandboxLostError(
+                f"{where} {reason_msg} ({detail})",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+                reason=final,
+            )
+            ws._record_infra_error(err)
+            raise err
+
         return self._wrap_response(resp)
 
 
@@ -772,15 +885,26 @@ class AteEnvWorkspace(RemoteWorkspace):
         description="Bearer token for ate-env-api (its -auth-token-file). Sent on gRPC "
         "calls, and on port-proxy requests in X-Env-Authorization, which ate-env-api "
         "checks and removes before it forwards a request. The conversation event "
-        "WebSocket carries a port capability derived from it instead (see "
-        "ws_capability_ttl); the token is never in a URL.",
+        "WebSocket carries a port capability instead, minted with it or, on a server "
+        "without port_capability_mint, derived from it (see ws_capability_ttl); the "
+        "token is never in a URL. Pass '' to opt out of "
+        "SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE.",
+    )
+    api_token_file: str | Path | None = Field(
+        default=None,
+        description="Path to a file whose trimmed content is sent as the bearer token for "
+        "ate-env-api. Reloaded on atomic replace without recreating the workspace or HTTP "
+        "client. Mutually exclusive with api_token; when both are None, falls back to "
+        "SUBSTRATE_ENV_AUTH_TOKEN or SUBSTRATE_ENV_AUTH_TOKEN_FILE.",
     )
     ws_capability_ttl: float = Field(
         default=86400.0,
         gt=0.0,
         le=MAX_CAPABILITY_TTL - CAPABILITY_CLOCK_MARGIN,
-        description="Seconds the port capability in host stays valid, with api_token. "
-        "A conversation's event WebSocket keeps the capability it opened with and "
+        description="Seconds the port capability in host stays valid. A server that "
+        "mints capabilities gets this TTL rounded up to whole seconds, and refuses a "
+        "value of 59 or less. A conversation's event WebSocket keeps the capability it opened with "
+        "and "
         "reconnects with it, thus a conversation that lives longer needs a longer value "
         "(at most seven days less five minutes), or a reattach after "
         "renew_ws_capability() or resume().",
@@ -824,6 +948,40 @@ class AteEnvWorkspace(RemoteWorkspace):
     _created: bool = PrivateAttr(default=False)
     _attached: bool = PrivateAttr(default=False)
     _deleted: bool = PrivateAttr(default=False)
+    # First non-empty control-plane UID and guest boot ID returned by probes
+    # (OH-29). Plain strings so model_copy(deep=True) preserves them.
+    _uid: str = PrivateAttr(default="")
+    _guest_boot_id: str = PrivateAttr(default="")
+    # Resolved bearer token source (OH-37): PrivateAttr so dumps and repr never expose tokens.
+    _auth_token_source: AuthTokenSource | None = PrivateAttr(default=None)
+    _resolved_token: str | None = PrivateAttr(default=None)
+    _resolved_token_file: str | None = PrivateAttr(default=None)
+
+    @field_validator("api_token_file", mode="before")
+    @classmethod
+    def _validate_api_token_file(cls, value: Any) -> str | None:
+        return _normalize_token_file_value(value, "api_token_file")
+
+    def _resolve_auth(self) -> None:
+        source = resolve_auth_token_source(
+            auth_token=self.api_token,
+            auth_token_file=self.api_token_file,
+        )
+        if source is not None and os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip():
+            raise ValueError(
+                f"{_TLS_CLIENT_CERT_ENV} and bearer token auth together: ate-env-api refuses "
+                "a request with a client certificate and an API credential (caller-auth CA-14)"
+            )
+        self._auth_token_source = source
+        if source is None:
+            self._resolved_token = None
+            self._resolved_token_file = None
+        elif source.path is not None:
+            self._resolved_token = None
+            self._resolved_token_file = source.path
+        else:
+            self._resolved_token = source()
+            self._resolved_token_file = None
 
     def model_post_init(self, context: Any) -> None:
         """Create or attach the environment, wait for the agent-server, initialize."""
@@ -845,10 +1003,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         self._verify()
         if self.proxy_url:
             tls_context_from_env(_base_url(self.api_url))
-        if self.api_token and os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip():
-            raise ValueError(
-                f"{_TLS_CLIENT_CERT_ENV} and api_token together: ate-env-api refuses a request "
-                "with a client certificate and an API credential (caller-auth CA-14)")
+        self._resolve_auth()
 
         if self.env_id is None:
             self._create()
@@ -862,6 +1017,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         try:
             self._set_host()
             self._wait_for_health(timeout=self.health_check_timeout)
+            self._record_initial_identity()
             super().model_post_init(context)
             self._check_session_key()
             self._ensure_working_dir()
@@ -873,13 +1029,25 @@ class AteEnvWorkspace(RemoteWorkspace):
 
     def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False):  # type: ignore[override]
         """Copy the configuration. The copy never deletes the environment and
-        opens its own HTTP client."""
+        opens its own HTTP client. With api_token or api_token_file in update,
+        the copy gets a new port capability, and a mint error is raised."""
         client, self._client = self._client, None
         try:
             copy = super().model_copy(update=update, deep=deep)
         finally:
             self._client = client
         copy._is_copy = True
+        if update and ("api_token" in update or "api_token_file" in update):
+            if copy.api_token is not None and copy.api_token_file is not None:
+                raise ValueError(
+                    "ate_env_openhands: pass either api_token or api_token_file, not both"
+                )
+            if "api_token_file" in update:
+                normalized = _normalize_token_file_value(copy.api_token_file, "api_token_file")
+                object.__setattr__(copy, "api_token_file", normalized)
+            copy._resolve_auth()
+            if copy.env_id is not None and "host" not in update:
+                copy._set_host()
         return copy
 
     def __repr_args__(self):  # type: ignore[no-untyped-def]
@@ -892,13 +1060,49 @@ class AteEnvWorkspace(RemoteWorkspace):
     def _serialize_host(self, host: str) -> str:
         return _redact(host)
 
+    def _has_credential(self) -> bool:
+        """Whether a bearer token source or SUBSTRATE_ENV_TLS_CLIENT_CERT is active."""
+        return (getattr(self, "_auth_token_source", None) is not None
+                or bool(os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip()))
+
+    def _server_mints(self) -> bool:
+        """Whether ate-env-api lists port_capability_mint. A server older than
+        GetServerInfo does not."""
+        try:
+            info = self._call(self._ate().server_info())
+        except RpcError as exc:
+            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
+                return False
+            raise
+        return PORT_CAPABILITY_MINT in info.features
+
+    def _ws_capability(self) -> str | None:
+        """A port capability for the event WebSocket, or None (CA-74).
+
+        A server that lists port_capability_mint mints it for the caller's
+        principal, with ws_capability_ttl rounded up to whole seconds. A mint
+        error is raised, with no v1 fallback. Another server gets a v1
+        capability from the active bearer token source, and none for a client
+        certificate alone.
+        """
+        if not self._has_credential():
+            return None
+        if self._server_mints():
+            minted = self._call(self._ate().mint_port_capability(
+                self.env_id, self.server_port, atespace=self.atespace,
+                ttl=math.ceil(self.ws_capability_ttl)))
+            return minted.capability
+        source = getattr(self, "_auth_token_source", None)
+        if source is None:
+            return None
+        expiry = int(time.time() + self.ws_capability_ttl)
+        return port_capability(source(), self.atespace, self.env_id, self.server_port, expiry)
+
     def _set_host(self) -> None:
-        """Set host from the proxy URL, with a new port capability when api_token is set."""
+        """Set host from the proxy URL, with a new port capability when a credential is active."""
         host = self.port_url(self.server_port)
-        if self.api_token:
-            expiry = int(time.time() + self.ws_capability_ttl)
-            capability = port_capability(self.api_token, self.atespace, self.env_id,
-                                         self.server_port, expiry)
+        capability = self._ws_capability()
+        if capability is not None:
             host = _with_capability(host, capability)
             _redact_capabilities_in_logs()
         object.__setattr__(self, "host", host)
@@ -906,13 +1110,16 @@ class AteEnvWorkspace(RemoteWorkspace):
     def renew_ws_capability(self) -> None:
         """Put a new port capability, valid ``ws_capability_ttl`` from now, in host.
 
-        A ``RemoteConversation`` keeps the host it opened with, thus only a
+        On a server that lists ``port_capability_mint`` it mints one with the
+        current bearer token or client certificate, else it makes a v1
+        capability from the current bearer token. A ``RemoteConversation``
+        keeps the host it opened with, thus only a
         conversation opened or reattached after this call uses the new
         capability for its event WebSocket. The HTTP client stays open: REST
         requests do not use the capability, thus a live conversation can still
-        send messages. No-op without ``api_token``.
+        send messages. No-op when no bearer source or client certificate is active.
         """
-        if self.api_token:
+        if self._has_credential():
             self._set_host()
 
     @property
@@ -932,10 +1139,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         if self._client is None:
             # The SDK's client (openhands-sdk 1.55.0 RemoteWorkspace.client),
             # with the port proxy's TLS: httpx fixes verify at construction.
+            # Omit X-Env-Authorization here; the request hook below reads the
+            # live token from _auth_token_source on every outgoing request.
             self._client = httpx.Client(
                 base_url=self._rest_host,
                 timeout=httpx.Timeout(connect=10.0, read=self.read_timeout, write=10.0, pool=10.0),
-                headers=self._headers,
+                headers=super()._headers,
                 limits=httpx.Limits(max_connections=self.max_connections),
                 verify=self._verify(),
             )
@@ -944,8 +1153,12 @@ class AteEnvWorkspace(RemoteWorkspace):
             client.base_url = httpx.URL(self._rest_host)
             client.auth = httpx.Auth()
             hooks = client.event_hooks
+            request_hooks = [*hooks.get("request", []), _strip_userinfo_from_request]
+            source = getattr(self, "_auth_token_source", None)
+            if source is not None:
+                request_hooks.append(_make_auth_request_hook(source))
             client.event_hooks = {
-                "request": [*hooks.get("request", []), _strip_userinfo_from_request],
+                "request": request_hooks,
                 "response": list(hooks.get("response", [])),
             }
             # _transport and _mounts are private httpx attributes verified on httpx 0.27-0.28.
@@ -1067,16 +1280,98 @@ class AteEnvWorkspace(RemoteWorkspace):
             if not stack:
                 stacks.pop(key, None)
 
+    def _record_and_compare_identity(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
+        """Record the first non-empty uid and guest_boot_id and report mismatches (OH-29, AE-29)."""
+        with _IDENTITY_LOCK:
+            kept_uid = getattr(self, "_uid", "")
+            if not kept_uid and uid:
+                self._uid = uid
+                kept_uid = uid
+            uid_mismatch = bool(kept_uid and uid and uid != kept_uid)
+            kept_boot = getattr(self, "_guest_boot_id", "")
+            if not kept_boot and guest_boot_id and (not kept_uid or uid == kept_uid):
+                self._guest_boot_id = guest_boot_id
+                kept_boot = guest_boot_id
+            boot_mismatch = bool(kept_boot and guest_boot_id and guest_boot_id != kept_boot)
+            return uid_mismatch, boot_mismatch
+
+    def _record_initial_identity(self) -> None:
+        """Probe once after the first health wait to record sandbox identity (OH-29).
+
+        A probe failure does not fail workspace start; the first later probe records it.
+        """
+        if self.env_id is None:
+            return
+        try:
+            result = self._call(
+                self._ate().probe(
+                    self.env_id,
+                    atespace=self.atespace,
+                    timeout=START_PROBE_TIMEOUT,
+                ),
+                timeout=START_PROBE_TIMEOUT,
+            )
+        except Exception as exc:
+            logger.debug(
+                "initial liveness probe of %s/%s skipped: %s",
+                self.atespace,
+                self.env_id,
+                exc,
+            )
+            return
+        self._record_and_compare_identity(result.uid, result.guest_boot_id)
+
     @property
     def alive(self) -> bool:
-        """Whether the agent-server answers /health, through the authenticated proxy.
+        """Whether the sandbox is usable and the agent-server answers /health (OH-28).
 
-        Raises ``ValueError`` when a ``SUBSTRATE_ENV_TLS_*`` file fails to load
-        or one of those variables is set with a plaintext proxy URL.
+        Checks the port proxy's TLS settings first, then probes ``ate-env-api``
+        (5 s deadline) for state, guest reachability and identity (``uid`` and
+        ``guest_boot_id``), and finally queries ``/health`` through the port
+        proxy (5 s timeout, waking a suspended workspace). Raises ``ValueError``
+        when ``SUBSTRATE_ENV_TLS_*`` settings are invalid for ``proxy_url`` or
+        ``api_url`` or when a file-backed bearer token fails to reload, and
+        raises ``RuntimeError`` when called on the shared loop
+        thread. Falls back to ``/health`` alone on ``Unimplemented``.
         """
+        verify = self._verify()
+        if self.env_id is None:
+            return False
+        client = self._ate()
         try:
-            resp = httpx.get(f"{self._rest_host}/health", headers=dict(self._headers),
-                             timeout=5.0, verify=self._verify())
+            result = self._call(
+                client.probe(
+                    self.env_id,
+                    atespace=self.atespace,
+                    timeout=ALIVE_PROBE_TIMEOUT,
+                ),
+                timeout=ALIVE_PROBE_TIMEOUT,
+            )
+        except NotFoundError:
+            return False
+        except RpcError as exc:
+            if exc.code != grpc.StatusCode.UNIMPLEMENTED:
+                return False
+        except (EnvError, TimeoutError):
+            return False
+        else:
+            uid_mismatch, boot_mismatch = self._record_and_compare_identity(
+                result.uid, result.guest_boot_id
+            )
+            if (
+                result.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING)
+                or result.guest == GuestProbe.UNREACHABLE
+                or uid_mismatch
+                or boot_mismatch
+            ):
+                return False
+        try:
+            resp = httpx.get(
+                f"{self._rest_host}/health",
+                headers=dict(self._headers),
+                timeout=5.0,
+                verify=verify,
+            )
         except httpx.HTTPError:
             return False
         return 200 <= resp.status_code < 300
@@ -1138,16 +1433,25 @@ class AteEnvWorkspace(RemoteWorkspace):
         """Headers that authenticate a request to the port proxy itself.
 
         Add them to a request that goes to ``port_url(...)`` outside the SDK.
-        Empty when ``api_token`` is unset.
+        Empty when no bearer token source is active.
         """
-        if not self.api_token:
+        source = getattr(self, "_auth_token_source", None)
+        if source is None:
             return {}
-        return {ENV_AUTHORIZATION_HEADER: f"Bearer {self.api_token}"}
+        return {ENV_AUTHORIZATION_HEADER: f"Bearer {source()}"}
 
     def _ate(self):
-        return _runtime.client(self.api_url, self.api_token)
+        return _runtime.client(
+            self.api_url,
+            getattr(self, "_resolved_token", None),
+            token_file=getattr(self, "_resolved_token_file", None),
+        )
 
     def _call[T](self, coro: Coroutine[Any, Any, T], timeout: float = CALL_TIMEOUT) -> T:
+        if _runtime.on_loop_thread():
+            # Pass coro directly so _runtime.run closes it before raising RuntimeError,
+            # instead of closing an unstarted asyncio.wait_for wrapper and leaking coro.
+            return _runtime.run(coro, timeout=timeout)
         return _runtime.run(asyncio.wait_for(coro, timeout))
 
     def _owns(self) -> bool:
@@ -1233,7 +1537,6 @@ class AteEnvWorkspace(RemoteWorkspace):
         """
         deadline = time.monotonic() + timeout
         url = f"{self._rest_host}/health"
-        headers = dict(self._headers)
         last = "no attempt"
         next_state_check = 0.0
         checked_at_deadline = False
@@ -1248,6 +1551,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             # proxy with the state check), which the loop retries. A shorter
             # client timeout would only cut that hold short.
             budget = max(remaining, 1.0)
+            headers = dict(self._headers)
             try:
                 resp = httpx.get(url, headers=headers, verify=self._verify(),
                                  timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
@@ -1266,7 +1570,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 if code in (401, 403):
                     raise PermissionError(
                         f"the port proxy refused the request for {self.atespace}/{self.env_id} "
-                        f"({last}); api_token must be ate-env-api's bearer token")
+                        f"({last}); api_token / api_token_file must provide ate-env-api's bearer token")
                 if code == 400:
                     raise ValueError(f"the port proxy rejected {url} ({last})")
                 if code == 404:
@@ -1361,7 +1665,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 # The token can change after the health wait, e.g. a rotation.
                 raise PermissionError(
                     f"the port proxy refused the request for {self.atespace}/{self.env_id} "
-                    f"({detail}); api_token must be ate-env-api's current bearer token")
+                    f"({detail}); api_token / api_token_file must provide ate-env-api's current bearer token")
             raise PermissionError(
                 f"agent-server in {self.atespace}/{self.env_id} rejected the session key "
                 f"({detail}); api_key must match the template's OH_SESSION_API_KEYS_0")
@@ -1420,8 +1724,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         """Wake the environment and wait for the agent-server.
 
         Any request wakes a suspended environment; this one makes the wait
-        explicit. With ``api_token``, host gets a new port capability first
-        (``renew_ws_capability()``), thus a conversation reattached after the
+        explicit. With an active bearer token source or client certificate, host gets a new
+        port capability first (``renew_ws_capability()``), thus a conversation reattached after the
         resume can open its event WebSocket however long the pause was. The
         HTTP client does not change, thus a ``RemoteConversation`` created
         before pause() keeps working.
@@ -1429,7 +1733,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         if self.env_id is None or self._deleted:
             raise RuntimeError("Cannot resume: no active environment")
         logger.info("Resuming environment %s/%s", self.atespace, self.env_id)
-        if self.api_token:
+        if self._has_credential():
             self._set_host()
         self._wait_for_health(timeout=self.health_check_timeout)
 

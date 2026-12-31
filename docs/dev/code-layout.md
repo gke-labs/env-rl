@@ -16,9 +16,9 @@ cmd/
     swebench-loader/     # Benchmark driver: SWE-bench trajectories, placement, preflight, event recording, reports
 internal/
   apiservice/            # gRPC server implementation: auth, image template derivation, wake retries
-  ate/                   # Substrate client adapter: dials ateapi control plane and atenet router
+  ate/                   # Substrate client adapter: ateapi, atenet, derived-template naming/checks
   benchmarking/          # Benchmark packages: job, measure, overlay, schema, sut, swebench, trace
-  envstore/              # Environment metadata store: per-environment ConfigMaps (labels/deadlines) and orphan sweep
+  envstore/              # ConfigMap stores: environment metadata (labels/deadlines), template GC records/epoch, and orphan sweeps
   fleetsite/             # Fleet site: IAP assertion check, snapshot cache, BigQuery actor events, PromQL proxy, run folders, pages, JSON API
   hostcheck/             # HTTP middleware: DNS-rebinding defense on Host headers
   internaltest/          # Test doubles and bridges: fakecontrol, fakerouter, synctestrapid, testcerts
@@ -28,6 +28,7 @@ internal/
   reporter/              # Fleet inventory snapshot writer: control-plane and Kubernetes lists, bucket and directory stores
   routertls/             # TLS config: dynamic SPIFFE client certificate and CA reload
   sidecarenv/            # Sidecar-only env: ATE_SIDECAR_ENV_<NAME> on the container; Take strips it for the sidecars
+  snapstore/             # ConfigMap store: snapshot labels, deadlines, deletion tombstones, fork-* GC, and orphan sweep
   telemetry/             # OpenTelemetry tracing setup and Prometheus metric collectors
   tool/                  # Generic MCP tool registry
   unknownfields/         # gRPC interceptors rejecting requests with unknown protobuf fields
@@ -52,7 +53,7 @@ clients/
 integrations/            # Framework integrations: e2b (envd runtime layer), harbor (Harbor), nemo-gym (NeMo Gym), openhands, uni-agent (R2E-Gym)
 benchmarking/            # Benchmark scenarios (scenarios/), SWE-bench (swebench/), telemetry report (telemetry_report/)
 docs/                    # Architecture, glossary, release, rootfs images, security, dev guides
-examples/                # Examples: e2b-envd-layer, env-lifecycle, grpo, harbor, harbor-tools-layer, openhands, python-quickstart, verl_swebench, Qwen3-1.7B-verl, Qwen3.5-35B-A3B-verl, Qwen3.5-397B-A17B-verl, runtime-layers, guest-daemon, mcp
+examples/                # Examples: e2b-envd-layer, env-lifecycle, gpu-rl-eval, grpo, harbor, harbor-tools-layer, openhands, python-quickstart, verl_swebench, Qwen-common, Qwen3-1.7B-verl, Qwen3.5-35B-A3B-verl, Qwen3.5-397B-A17B-verl, runtime-layers, guest-daemon, mcp
 hack/                    # Repository scripts: CI (ci/), release (release/), verification (verify/, boilerplate/)
 ```
 
@@ -71,7 +72,7 @@ import `internal/ate` or `go.ate.dev/substrate`, and `internal/`, `clients/`, an
 ### `clients/go` vs. `internal/ate`
 
 Put public Go SDK code (`package env`) in `clients/go` and internal control-plane client code in
-`internal/ate` (`cmd/ate-env` imports `clients/go`, `apiservice`, `hostcheck`, `inventory`,
+`internal/ate` (`cmd/ate-env` imports `clients/go`, `apiservice`, `ate`, `hostcheck`, `inventory`,
 `portproxy`, `routertls`, and `sidecarenv`). External clients talk to `ate-env-api`, never to
 Substrate directly. Outside tests, `clients/go` imports only `proto/ateenv/v1alpha` from this repo
 (never `internal/`, `go.ate.dev/`, or `k8s.io/`); shared values like `DefaultAtespace` are copied

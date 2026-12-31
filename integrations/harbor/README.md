@@ -35,7 +35,7 @@ Each setting is a constructor kwarg and an `--ek key=value` flag (repeatable).
 | Kwarg | Default | Meaning |
 |---|---|---|
 | `api_url` | `$SUBSTRATE_ENV_API`, else `127.0.0.1:7777` | `ate-env-api` endpoint, the variable the `ate-env` CLI reads |
-| `api_token` | `$SUBSTRATE_ENV_AUTH_TOKEN` | Caller token; sent as gRPC metadata. Set the variable rather than `--ek api_token=`: Harbor records the kwargs in each trial's `result.json`, and the provider warns when it sees the kwarg |
+| `api_token` | `$SUBSTRATE_ENV_AUTH_TOKEN` | Caller token; sent as gRPC metadata and passed to the `ate-env` child of `attach()` in `SUBSTRATE_ENV_AUTH_TOKEN`. Set the variable rather than `--ek api_token=`: Harbor records the kwargs in each trial's `result.json`, and the provider warns when it sees the kwarg |
 | `atespace` | `ate-env` | Atespace of the environments |
 | `template` | `default-template` | Base template when the task sets no resources, and the fallback under the `auto` policy |
 | `template_prefix` | `harbor-` | Resource class templates are named `<prefix>c<cpus>-m<memory_mb>` |
@@ -163,7 +163,9 @@ applied) select the base:
 ## What a trial looks like
 
 1. `start`: resolve the image, create the environment from the class template,
-   wait for the guest to answer, learn the image's user, create the working
+   wait for the guest to answer, probe once for the sandbox identity (`uid` and
+   guest boot ID, 10 s deadline outside `create_timeout_sec`; failures are
+   ignored), learn the image's user, create the working
    directory when the image lacks it, upload `environment/` for prebuilt-image
    tasks, and write `trial_dir/ate_env.json` (environment id, atespace,
    template, image digest, worker selector, session and context ids; never the token). A verifier that Harbor runs in a separate environment
@@ -187,6 +189,56 @@ applied) select the base:
    instead: it costs no worker, keeps its filesystem in the snapshot and wakes
    on the next call; the log names the `ate-env <id> shell '<command>'` form
    to inspect it.
+
+## Interactive attach
+
+Open a live shell in a task environment with Harbor's `start-env` command:
+
+```bash
+harbor tasks start-env -p /path/to/task -e ate_env_harbor:AteEnvEnvironment --interactive
+```
+
+`harbor tasks start-env` calls `start(force_build=True)` on Harbor 0.25 and 0.26. A task with
+`environment/Dockerfile` rebuilds and pushes even when `docker_image` is set. Pass
+`--ek registry=<repo>` (or set `SUBSTRATE_ENV_HARBOR_REGISTRY`) with `build=local` or
+`cloud-build` for those tasks, because `--ek build=none` fails on them.
+
+`attach()` looks up `ate-env` on `PATH` and runs `ate-env <id> attach --api <url> --atespace <ns>`
+as a child process with the parent's stdin, stdout and stderr. It waits for the child and returns
+for any exit code, so Harbor's `finally` block still runs `stop(delete=True)`.
+
+- **Requirements.** Put `ate-env` on `PATH` from a release after `v0.3.0` that includes
+  `ate-env <id> attach` (unreleased as of `v0.3.0`) at https://github.com/gke-labs/env-rl/releases,
+  or build it from this checkout with `go install ./cmd/ate-env` or `make build-cli` (which writes
+  `bin/ate-env` to add to `PATH`). Older CLIs (`v0.3.0` and earlier) lack the `attach` subcommand.
+  With a working directory, they print `ate-env: unknown flag: --cwd` and exit 1. Without one, they
+  print the `ate-env <id>` usage help and exit 0. In both cases, `attach()` returns and Harbor
+  deletes the environment. The CLI also requires a terminal on stdin and an `ate-env-api` whose
+  `GetServerInfo` lists `pty`. `attach()` requires Unix (Linux or macOS) and the main thread, and
+  callers must run only one `attach()` at a time per process because it shares stdio and
+  process-wide signal handlers.
+- **Working directory and `PATH`.** `attach()` passes `--cwd` with the task's `workdir`, else the
+  Dockerfile's `WORKDIR`, else the `workdir` kwarg. It omits `--cwd` when none is set. With
+  `tool_paths`, it passes `-- /bin/sh -c` with the `tool_paths` prefix before the CLI's default
+  shell script (`bash` when present, else `sh`). Without `tool_paths`, it omits `--` and the CLI's
+  default runs.
+- **User and timeout.** The shell runs as the guest user and does not switch to `default_user`.
+  `attach()` omits `--timeout`, so the guest's default timeout (one hour) applies. The CLI copies
+  only `TERM` from the local environment into the guest process.
+- **Credentials and TLS.** When the provider holds a token (`api_token` or
+  `SUBSTRATE_ENV_AUTH_TOKEN` read at construction), the child gets a copy of the parent environment
+  with `SUBSTRATE_ENV_AUTH_TOKEN` set to it and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` removed. Without a
+  token, the child gets an unchanged copy of the parent environment, including
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` and `SUBSTRATE_ENV_TLS_*`. No argument carries the token.
+- **Signals and errors.** While the child runs, Harbor ignores `SIGINT` and `SIGHUP`, and restores
+  the previous handlers when `attach()` returns or raises (using `SIG_DFL` when a previous handler
+  was installed outside Python and returned `None`). Cancelling `attach()` sends `SIGTERM` to a
+  running child and waits up to 10 seconds. If the child is still running after 10 seconds or a
+  second cancellation arrives, `attach()` sends `SIGKILL` and waits before restoring the handlers
+  and re-raising. Before `start` or after `stop`, `attach()` raises `RuntimeError`. Without
+  `ate-env` on `PATH`, it raises `NotImplementedError` naming the release download URL, which
+  Harbor prints without a traceback. It propagates `ValueError` when called off the main thread and
+  `OSError` from `signal.signal`, spawning, or signalling the child.
 
 ## Tools as a second layer
 
@@ -299,7 +351,8 @@ environment is the baseline, so Harbor runs the verifier without another
 switch. Thus after any failed switch, `exec`, `upload_file` and `upload_dir`
 fail with the switch's error until a later switch succeeds. The verifier then
 fails at its first command, and the trial gets no reward. Downloads still
-work, so Harbor collects the agent's logs.
+work, so Harbor collects the agent's logs. `attach()` also still runs after a
+failed switch.
 
 A switch to `public` writes the rules of the server default that the create
 got, read back after the create, or the `*` rules with
@@ -323,6 +376,10 @@ Differences from Harbor's Docker provider:
   and misses `a.b.example.com`.
 - `tls_passthrough` forwards on the TLS SNI and does not decrypt, so the
   task image needs no gateway CA.
+- Denied hostnames return `NXDOMAIN` in DNS, including under `no-network`.
+  Harbor's Docker provider leaves DNS open to the container's resolver in
+  0.25 and 0.26 (fixed upstream in Harbor 0.31.0,
+  [harbor-framework/harbor#4979](https://github.com/harbor-framework/harbor/pull/4979)).
 
 ## Lost sandboxes and error mapping
 
@@ -358,11 +415,12 @@ Non-infrastructure outcomes stay unchanged:
 - In-guest command failures and timeouts (`return_code` 137) still return `ExecResult`.
 - Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when
   the path contains `actor` or `environment` (such as `/testbed/factory.py`).
-- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only
-  filesystem or opening a directory) stay `RpcError`, guest filesystem permission errors (path
-  outside the sandbox root or permission denied reading or opening a file) stay
-  `PermissionDeniedError`, and guest filesystem argument rejections (empty path, negative
-  `seek_offset`, or empty write stream) stay `InvalidArgumentError`.
+- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only filesystem
+  or opening a directory) stay `RpcError`, guest filesystem permission errors (path outside the
+  sandbox root or permission denied reading or opening a file) stay `PermissionDeniedError`, and
+  guest filesystem argument rejections (empty path, negative `seek_offset`, empty write stream,
+  malformed `expected_sha256`, sandbox root overwrite, or directory target) stay
+  `InvalidArgumentError`.
 - Guest concurrent-process limit rejections (`RESOURCE_EXHAUSTED` matching
   `maximum concurrent processes limit reached (...)`) on command calls stay `RpcError` instead of
   mapping to `SandboxProtocolError`.
@@ -415,6 +473,46 @@ name, so overriding `RpcError` or `InvalidArgumentError` also covers raw guest f
 process-limit errors of those types. `NotFoundError` and `PermissionDeniedError` already have
 built-in policies as noted above.
 
+### Liveness checks (`lost`)
+
+Harbor has no built-in liveness hook. If a sandbox is deleted and recreated under the same ID or
+cold-boots on resume, subsequent commands can still succeed without raising an error.
+
+Call `await env.lost(timeout=10.0)` between steps and before grading to verify that the sandbox is
+still the same live instance:
+
+```python
+from ate_env_rl import SandboxLostError
+
+lost: SandboxLostError | None = await env.lost()
+if lost is not None:
+    # Discard the episode instead of grading; lost.crash_reason is set for "crashed".
+    print(lost.reason, lost.crash_reason)
+```
+
+- `start` runs one best-effort liveness probe right after readiness succeeds (10 s deadline,
+  outside `create_timeout_sec`) so the underlying `Env` records the sandbox's `uid` and guest boot
+  ID. A failed probe during `start` does not fail `start`. The first later probe on the `Env` (such
+  as the first `lost()` call) records the identity instead.
+- `lost(timeout=10.0)` calls `lost_sandbox_error` on the underlying `Env` with `timeout` (seconds,
+  `timedelta`, or `None`) as the gRPC deadline. It returns a `SandboxLostError` with `reason`
+  (`"crashed"`, `"deleted"`, `"unreachable"`, `"replaced"`, or `"restarted"`) and `crash_reason`
+  (populated for `"crashed"`, empty otherwise) when the sandbox is lost.
+- It returns `None` when the sandbox is alive (including one suspended while started, without
+  waking it), on a transient probe failure (`UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+  `RESOURCE_EXHAUSTED`, `ABORTED`, `INTERNAL`, or a local `TimeoutError`), or before `start` and
+  after `stop` (with no RPC).
+- It raises `SandboxProtocolError` on `UNIMPLEMENTED` and any other permanent client error
+  (`PermissionDeniedError`, `FailedPreconditionError`, `InvalidArgumentError`, `UNAUTHENTICATED`,
+  or another non-transient client error) so liveness checks are never silently disabled. Task
+  cancellation (`asyncio.CancelledError`) and invalid `timeout` values (`ValueError` or
+  `TypeError`) also propagate.
+
+The provider's raised error classes (`SandboxStartError`, `SandboxUnavailableError`,
+`SandboxProtocolError`, `CommandStartError`) and the Harbor 0.26 `override_error_policy` names
+above stay unchanged. The provider never raises `SandboxLostError`: `lost()` returns it so
+harnesses can inspect `reason` and `crash_reason` directly.
+
 ## Limits
 
 - One container per environment: Docker Compose tasks are rejected.
@@ -426,8 +524,9 @@ built-in policies as noted above.
 - `public` needs a server default policy or `public_policy=allow-all`, and
   `allow-all` covers ports 80 and 443 only.
 - No run-as-user in the guest: see `exec` above.
-- No host mounts, no SSH stream mode, no `attach` (the error names the CLI
-  command instead).
+- No host mounts and no SSH stream mode. Interactive `attach()` needs the
+  `ate-env` CLI on `PATH` and runs as the guest user without switching to
+  `default_user` (see [Interactive attach](#interactive-attach)).
 - No labels on environments: the mapping to Harbor's ids is in `ate_env.json`
   (and `ate_env.verifier.<step>.json` for a separate verifier environment).
 
@@ -444,5 +543,9 @@ drives `harbor run` itself, as a subprocess, with each environment a container
 started from the task's image through the same fake; it needs a docker daemon
 and is skipped without one, as is `tests/test_tools_layer_docker.py` (the
 tool paths inside a login shell, against a real image). `tests/test_e2e.py`
-runs the same trial against a live `ate-env-api` when `SUBSTRATE_E2E_API_URL`
-is set, with `public_policy=allow-all`, so the server needs no default policy.
+runs two live oracle trials against `ate-env-api` when `SUBSTRATE_E2E_API_URL`
+is set. The first runs the echo task with `public_policy=allow-all`, so the
+server needs no default policy. The second runs a single-environment task with
+an `allowlist` agent phase and a `no-network` verifier phase under
+`dynamic_network_policy=true`. It needs `egress_policy_wait` and DNS
+resolution for `HB_E2E_ALLOWED_HOST` (default `example.com`).

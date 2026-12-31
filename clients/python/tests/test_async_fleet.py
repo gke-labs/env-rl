@@ -35,6 +35,7 @@ from ate_env_rl.errors import (
     NotFoundError,
     PreflightError,
     RpcError,
+    SandboxLostError,
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
@@ -701,15 +702,17 @@ async def test_fl58_async_recycle_deletes_after_sandbox_loss_error(
         assert ("ate-env", h1.sandbox_id) not in fakes.environments.environments
         assert fleet.pool_size(POL_IMG) == 0
 
-        # 2. write_file_async -> SandboxStartError while actor is RUNNING, via h.recycle_async.
+        # 2. write_file_async -> SandboxLostError (from crashed SandboxStartError, FL-93) while actor is RUNNING, via h.recycle_async.
         h2 = await fleet.acquire(Task(id="a-write", image=POL_IMG))
         fakes.filesystem.start_failure = (
             grpc.StatusCode.UNAVAILABLE,
             "guest crashed",
             START_FAILURE_CRASHED,
         )
-        with pytest.raises(SandboxStartError):
+        with pytest.raises(SandboxLostError) as exc_h2:
             await h2.write_file_async("/x", "data")
+        assert exc_h2.value.reason == START_FAILURE_CRASHED
+        assert isinstance(exc_h2.value.__cause__, SandboxStartError)
         fakes.filesystem.start_failure = None
 
         suspends.clear()

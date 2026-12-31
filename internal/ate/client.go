@@ -36,7 +36,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/agent-substrate/env/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/routertls"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
@@ -507,17 +507,36 @@ func (c *Client) ListAtespaces(ctx context.Context) ([]*ateapipb.Atespace, error
 	}
 }
 
+// ListActorTemplates returns every ActorTemplate in atespace, following the
+// control plane's pagination. If atespace is empty, DefaultAtespace is used.
+func (c *Client) ListActorTemplates(ctx context.Context, atespace string) ([]*ateapipb.ActorTemplate, error) {
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	return c.listActorTemplates(ctx, atespace)
+}
+
 // ListAllActorTemplates returns every ActorTemplate of every atespace,
 // following the control plane's pagination.
 func (c *Client) ListAllActorTemplates(ctx context.Context) ([]*ateapipb.ActorTemplate, error) {
+	return c.listActorTemplates(ctx, "")
+}
+
+// listActorTemplates lists the ActorTemplates of atespace, or of every
+// atespace when it is empty.
+func (c *Client) listActorTemplates(ctx context.Context, atespace string) ([]*ateapipb.ActorTemplate, error) {
 	var templates []*ateapipb.ActorTemplate
 	token := ""
 	for {
 		resp, err := c.control.ListActorTemplates(ctx, &ateapipb.ListActorTemplatesRequest{
-			Options: &ateapipb.ListOptions{PageToken: token, PageSize: 1000},
+			Atespace: atespace,
+			Options:  &ateapipb.ListOptions{PageToken: token, PageSize: 1000},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("ate: listing templates: %w", wrapGRPCError(err))
+			if atespace == "" {
+				return nil, fmt.Errorf("ate: listing templates: %w", wrapGRPCError(err))
+			}
+			return nil, fmt.Errorf("ate: listing templates in %q: %w", atespace, wrapGRPCError(err))
 		}
 		templates = append(templates, resp.GetActorTemplates()...)
 		token = resp.GetNextPageToken()
@@ -527,24 +546,76 @@ func (c *Client) ListAllActorTemplates(ctx context.Context) ([]*ateapipb.ActorTe
 	}
 }
 
+// GetTag reads the Tag name in atespace. A missing tag is ErrNotFound. If
+// atespace is empty, DefaultAtespace is used.
+func (c *Client) GetTag(ctx context.Context, atespace, name string) (*ateapipb.Tag, error) {
+	if name == "" {
+		return nil, errors.New("ate: tag name is required")
+	}
+	tag, err := c.control.GetTag(ctx, &ateapipb.GetTagRequest{Tag: c.ref(atespace, name)})
+	if err != nil {
+		return nil, fmt.Errorf("ate: getting tag %q: %w", name, wrapGRPCError(err))
+	}
+	return tag, nil
+}
+
+// ListTags returns every Tag in atespace, following the control plane's
+// pagination. If atespace is empty, DefaultAtespace is used.
+func (c *Client) ListTags(ctx context.Context, atespace string) ([]*ateapipb.Tag, error) {
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	return c.listTags(ctx, atespace)
+}
+
 // ListAllTags returns every Tag of every atespace, following the control
 // plane's pagination.
 func (c *Client) ListAllTags(ctx context.Context) ([]*ateapipb.Tag, error) {
+	return c.listTags(ctx, "")
+}
+
+// ListTagsPage returns one page of the Tags in atespace and the control
+// plane's token for the next page, empty on the last one. pageToken is the
+// token of the previous page, empty for the first. If atespace is empty,
+// DefaultAtespace is used.
+func (c *Client) ListTagsPage(ctx context.Context, atespace string, pageSize int32, pageToken string) ([]*ateapipb.Tag, string, error) {
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	return c.listTagsPage(ctx, atespace, pageSize, pageToken)
+}
+
+// listTags lists the tags of atespace, or of every atespace when it is empty.
+func (c *Client) listTags(ctx context.Context, atespace string) ([]*ateapipb.Tag, error) {
 	var tags []*ateapipb.Tag
 	token := ""
 	for {
-		resp, err := c.control.ListTags(ctx, &ateapipb.ListTagsRequest{
-			Options: &ateapipb.ListOptions{PageToken: token, PageSize: 1000},
-		})
+		page, next, err := c.listTagsPage(ctx, atespace, 1000, token)
 		if err != nil {
-			return nil, fmt.Errorf("ate: listing tags: %w", wrapGRPCError(err))
+			return nil, err
 		}
-		tags = append(tags, resp.GetTags()...)
-		token = resp.GetNextPageToken()
+		tags = append(tags, page...)
+		token = next
 		if token == "" {
 			return tags, nil
 		}
 	}
+}
+
+// listTagsPage reads one page of the tags of atespace, or of every atespace
+// when it is empty.
+func (c *Client) listTagsPage(ctx context.Context, atespace string, pageSize int32, pageToken string) ([]*ateapipb.Tag, string, error) {
+	resp, err := c.control.ListTags(ctx, &ateapipb.ListTagsRequest{
+		Atespace: atespace,
+		Options:  &ateapipb.ListOptions{PageToken: pageToken, PageSize: pageSize},
+	})
+	if err != nil {
+		if atespace == "" {
+			return nil, "", fmt.Errorf("ate: listing tags: %w", wrapGRPCError(err))
+		}
+		return nil, "", fmt.Errorf("ate: listing tags in %q: %w", atespace, wrapGRPCError(err))
+	}
+	return resp.GetTags(), resp.GetNextPageToken(), nil
 }
 
 // ListWorkers returns every worker the control plane knows, following its
@@ -703,14 +774,17 @@ func (c *Client) CreateActorTemplate(ctx context.Context, tmpl *ateapipb.ActorTe
 	return created, nil
 }
 
-// DeleteActorTemplate deletes the ActorTemplate name in atespace, but only
-// while it still has uid: a template that a concurrent caller created
-// under the same name since is kept, and Substrate answers Aborted. A
-// missing template is ErrNotFound.
+// DeleteActorTemplate deletes the ActorTemplate name in atespace, and when
+// uid is non-empty only while it still has that uid: a template that a
+// concurrent caller created under the same name since is kept, and Substrate
+// answers Aborted. An empty uid sends no precondition. A missing template is
+// ErrNotFound.
 func (c *Client) DeleteActorTemplate(ctx context.Context, atespace, name, uid string) error {
 	req := &ateapipb.DeleteActorTemplateRequest{
 		ActorTemplate: c.ref(atespace, name),
-		Options:       &ateapipb.DeleteOptions{Uid: uid},
+	}
+	if uid != "" {
+		req.Options = &ateapipb.DeleteOptions{Uid: uid}
 	}
 	if _, err := c.control.DeleteActorTemplate(ctx, req); err != nil {
 		return fmt.Errorf("ate: deleting template %q: %w", name, wrapGRPCError(err))
@@ -814,7 +888,21 @@ func (c *Client) CreateTag(ctx context.Context, atespace, id, name string) (*ate
 // unrecoverable, so callers delete a tag only once no such actor exists. If
 // atespace is empty, DefaultAtespace is used.
 func (c *Client) DeleteTag(ctx context.Context, atespace, name string) error {
-	if _, err := c.control.DeleteTag(ctx, &ateapipb.DeleteTagRequest{Tag: c.ref(atespace, name)}); err != nil {
+	return c.DeleteTagWithPrecondition(ctx, atespace, name, "", 0)
+}
+
+// DeleteTagWithPrecondition deletes the Tag name in atespace as DeleteTag
+// does, and only while it still matches uid (when non-empty) and version (when
+// non-zero). If the tag was recreated or updated (for example, promoted to
+// TAG_SCOPE_PUBLISHED or finalized from PENDING) since the caller read it,
+// Substrate refuses the delete with Aborted and the tag stays. A missing tag
+// is ErrNotFound.
+func (c *Client) DeleteTagWithPrecondition(ctx context.Context, atespace, name, uid string, version int64) error {
+	req := &ateapipb.DeleteTagRequest{Tag: c.ref(atespace, name)}
+	if uid != "" || version != 0 {
+		req.Options = &ateapipb.DeleteOptions{Uid: uid, Version: version}
+	}
+	if _, err := c.control.DeleteTag(ctx, req); err != nil {
 		return fmt.Errorf("ate: deleting tag %q: %w", name, wrapGRPCError(err))
 	}
 	return nil

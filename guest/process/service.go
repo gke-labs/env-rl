@@ -16,23 +16,36 @@ package process
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math"
 	"os"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
+const guestBootIDHeader = "x-ate-env-guest-boot-id"
+
 // Service implements ateenvv1alpha.ProcessServiceServer on top of a Tracker.
 type Service struct {
 	ateenvv1alpha.UnimplementedProcessServiceServer
 	tracker     *Tracker
 	idempotency *idempotencyTable
+	bootID      string
+}
+
+func newGuestBootID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("guest/process: reading random boot id: " + err.Error())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // NewService creates a new ProcessServiceServer instance.
@@ -40,11 +53,18 @@ func NewService(tracker *Tracker) *Service {
 	return &Service{
 		tracker:     tracker,
 		idempotency: newIdempotencyTable(defaultIdempotencyCapacity, defaultIdempotencyTTL),
+		bootID:      newGuestBootID(),
 	}
 }
 
 func (s *Service) setGuestCapsTrailer(ctx context.Context) {
 	_ = grpc.SetTrailer(ctx, metadata.Pairs("x-ate-env-guest-caps", "start-request-id"))
+}
+
+func (s *Service) setGuestBootIDTrailer(ctx context.Context) {
+	if s.bootID != "" {
+		_ = grpc.SetTrailer(ctx, metadata.Pairs(guestBootIDHeader, s.bootID))
+	}
 }
 
 // StartProcess launches a process in the background and returns its resource.
@@ -102,12 +122,13 @@ func (s *Service) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProc
 	}
 
 	state, err := s.tracker.Start(StartOptions{
-		Command: req.GetCommand(),
-		Cwd:     req.GetCwd(),
-		Env:     req.GetEnv(),
-		Stdin:   req.GetStdin(),
-		TTY:     tty,
-		Timeout: req.GetTimeout().AsDuration(),
+		Command:          req.GetCommand(),
+		Cwd:              req.GetCwd(),
+		Env:              req.GetEnv(),
+		Stdin:            req.GetStdin(),
+		TTY:              tty,
+		Timeout:          req.GetTimeout().AsDuration(),
+		WaitForOutputEOF: req.GetWaitForOutputEof(),
 	})
 	if err != nil {
 		rpcErr = rpcError(err, "")
@@ -120,6 +141,7 @@ func (s *Service) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProc
 // GetProcess returns the current state of a process.
 func (s *Service) GetProcess(ctx context.Context, req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
 	s.setGuestCapsTrailer(ctx)
+	s.setGuestBootIDTrailer(ctx)
 	state, err := s.lookup(req.GetProcessId())
 	if err != nil {
 		return nil, err
@@ -169,12 +191,20 @@ func (s *Service) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequ
 		}
 
 		if state.Exited() {
-			// The reaper flushed the spool before marking the process exited;
-			// pick up anything written after our last read, then finish. The
-			// spool no longer grows, so this read has no bound.
+			// The reaper put the output in the spool and closed it to its
+			// writers before marking the process exited; pick up anything
+			// written after our last read, then finish. The spool no longer
+			// grows, so this read has no bound.
 			cursor.stdoutEnd, cursor.stderrEnd = -1, -1
 			if err := cursor.flush(); err != nil {
 				return err
+			}
+			// The pruner may have removed the spool before the stream read
+			// all of it, and ReadSpool reads a removed spool as an end. Fail
+			// as a new stream would rather than send an exit after missing
+			// output (RS-48).
+			if state.lostOutput(cursor.stdout, cursor.stderr) {
+				return rpcError(ErrNotFound, state.ProcessID)
 			}
 			return stream.Send(&ateenvv1alpha.ProcessOutput{
 				Output: &ateenvv1alpha.ProcessOutput_Exit{Exit: state.ToProto()},

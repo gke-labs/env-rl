@@ -25,18 +25,28 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
 from .errors import SandboxProtocolError
 
+if TYPE_CHECKING:
+    from .env import Env
+    from .handle import SandboxHandle
+
 __all__ = [
     "EnvironmentStatus",
+    "GuestProbe",
+    "PullCheckStatus",
+    "SnapshotStatus",
+    "SnapshotOrigin",
     "SuspendMode",
     "ProcessState",
     "Signal",
     "Template",
     "EnvironmentInfo",
+    "ProbeResult",
+    "PullCheckResult",
     "EgressPolicy",
     "EgressRule",
     "EgressHostCheck",
@@ -47,6 +57,11 @@ __all__ = [
     "TlsPassthroughRule",
     "Ports",
     "EnvironmentPage",
+    "SnapshotInfo",
+    "SnapshotPage",
+    "SnapshotPoolKey",
+    "ForkResult",
+    "FleetForkResult",
     "ProcessInfo",
     "ProcessOutput",
     "ShellResult",
@@ -77,6 +92,42 @@ class EnvironmentStatus(enum.IntEnum):
     PAUSED = 6
     CRASHED = 7
     DELETING = 8
+
+
+class GuestProbe(enum.IntEnum):
+    """Outcome of the guest reachability check in ``Client.probe()`` (ateenv.v1alpha.GuestProbe)."""
+
+    UNSPECIFIED = env_pb2.GUEST_PROBE_UNSPECIFIED
+    NOT_PROBED = env_pb2.GUEST_PROBE_NOT_PROBED
+    REACHABLE = env_pb2.GUEST_PROBE_REACHABLE
+    UNREACHABLE = env_pb2.GUEST_PROBE_UNREACHABLE
+
+
+class PullCheckStatus(enum.IntEnum):
+    """Outcome of ``Client.check_image_pull()`` (ateenv.v1alpha.PullCheckStatus)."""
+
+    UNSPECIFIED = env_pb2.PULL_CHECK_STATUS_UNSPECIFIED
+    OK = env_pb2.PULL_CHECK_STATUS_OK
+    DENIED = env_pb2.PULL_CHECK_STATUS_DENIED
+    NOT_FOUND = env_pb2.PULL_CHECK_STATUS_NOT_FOUND
+    ERROR = env_pb2.PULL_CHECK_STATUS_ERROR
+
+
+class SnapshotStatus(enum.IntEnum):
+    """Lifecycle status of a snapshot (ateenv.v1alpha.SnapshotStatus)."""
+
+    UNSPECIFIED = env_pb2.SNAPSHOT_STATUS_UNSPECIFIED
+    PENDING = env_pb2.SNAPSHOT_STATUS_PENDING
+    READY = env_pb2.SNAPSHOT_STATUS_READY
+    DELETING = env_pb2.SNAPSHOT_STATUS_DELETING
+
+
+class SnapshotOrigin(enum.IntEnum):
+    """How a snapshot was created (ateenv.v1alpha.SnapshotOrigin)."""
+
+    UNSPECIFIED = env_pb2.SNAPSHOT_ORIGIN_UNSPECIFIED
+    USER = env_pb2.SNAPSHOT_ORIGIN_USER
+    FORK = env_pb2.SNAPSHOT_ORIGIN_FORK
 
 
 class SuspendMode(enum.IntEnum):
@@ -174,6 +225,25 @@ class EnvironmentInfo:
     # Control-plane crash message when status is EnvironmentStatus.CRASHED;
     # "" in all other states or when talking to an older server.
     crash_reason: str = ""
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Result of ``Client.probe()`` / ``Env.probe()`` (ateenv.v1alpha.ProbeEnvironmentResponse).
+
+    ``status`` and ``crash_reason`` match ``Client.get()``. ``guest`` is the
+    outcome of the in-guest check (``NOT_PROBED`` unless ``status`` is
+    ``RUNNING``). ``uid`` is the actor's control-plane UID, and
+    ``guest_boot_id`` is the guest process's boot ID when reachable (``""``
+    otherwise, against an older guest, or when the server rejects an invalid,
+    non-UTF-8, oversized, or multi-value trailer).
+    """
+
+    status: EnvironmentStatus
+    crash_reason: str = ""
+    guest: GuestProbe = GuestProbe.UNSPECIFIED
+    uid: str = ""
+    guest_boot_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -295,7 +365,7 @@ class EgressPolicyUpdate:
 
 @dataclass(frozen=True)
 class TeardownReport:
-    """What ``teardown(verify=True)`` or ``verify_by_label`` found (FL-18, FL-19, FL-73).
+    """What ``teardown(verify=True)`` or ``verify_by_label`` found (FL-18, FL-19, FL-73, FL-84).
 
     For ``teardown(verify=True)``, ``checked`` is how many environments the
     reaps of the run deleted or tried to delete: the ones the fleet's backend
@@ -305,34 +375,46 @@ class TeardownReport:
     environments (``len(surviving)``).
 
     ``surviving`` lists the environments that still exist, and ``by_status``
-    counts them per status. In-process ``teardown(verify=True)`` never checks
-    environments that the fleet did not create (nor one whose create raised),
-    and a backend keeps targets for its last 64 reaped runs, so a verify past
-    that checks nothing and reports ``clean``.
+    counts them per status. ``snapshot_delete_failures`` maps each run-owned
+    snapshot ID to its error message for snapshots whose teardown delete failed
+    (stored as an unaliased ``dict``, empty by default). In-process ``teardown(verify=True)`` never
+    checks environments that the fleet did not create (nor one whose create
+    raised), and a backend keeps targets for its last 64 reaped runs, so a
+    verify past that checks nothing and reports ``clean`` when no snapshot
+    delete failed.
     """
 
     checked: int
     surviving: tuple[str, ...] = ()
     by_status: Mapping[EnvironmentStatus, int] = field(default_factory=dict)
+    snapshot_delete_failures: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "snapshot_delete_failures",
+            dict(self.snapshot_delete_failures),
+        )
 
     @property
     def clean(self) -> bool:
-        """True when no surviving environments remain.
+        """True when no surviving environments remain and no snapshot delete failed.
 
-        Also true when ``checked`` is 0 (for ``teardown(verify=True)``, no
-        reap of the run was recorded or all earlier targets were read as gone;
-        for ``verify_by_label``, no matching environments were found).
+        Also true when ``checked`` is 0 and ``snapshot_delete_failures`` is
+        empty (for ``teardown(verify=True)``, no reap of the run was recorded
+        or all earlier targets were read as gone; for ``verify_by_label``, no
+        matching environments were found).
         """
-        return not self.surviving
+        return not self.surviving and not self.snapshot_delete_failures
 
 
 @dataclass(frozen=True)
 class ReapReport:
-    """Result of cross-process ``reap_by_label`` or ``reap_orphans`` (FL-67 to FL-72).
+    """Result of ``reap_by_label``, ``reap_snapshots_by_label``, or ``reap_orphans`` (FL-67 to FL-72, FL-85).
 
-    ``matched`` lists the environment ids selected for deletion. When
-    ``dry_run`` is False, ``deleted``, ``already_gone``, and ``failed`` keys
-    partition ``matched``.
+    ``matched`` lists the environment or snapshot ids selected for deletion.
+    When ``dry_run`` is False, ``deleted``, ``already_gone``, and ``failed``
+    keys partition ``matched``.
     """
 
     matched: tuple[str, ...] = ()
@@ -358,6 +440,84 @@ class EnvironmentPage:
 
     environments: tuple[EnvironmentInfo, ...]
     next_page_token: str = ""
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    """Details and status of a snapshot (ateenv.v1alpha.Snapshot)."""
+
+    id: str
+    atespace: str
+    source_environment_id: str
+    template: Template | None
+    template_uid: str
+    status: SnapshotStatus
+    origin: SnapshotOrigin
+    # When Substrate created the tag, in UTC; None when not reported.
+    create_time: datetime | None = None
+    # Deadline after which the snapshot expires, in UTC; None when unset or
+    # when the server does not advertise "snapshot_policy".
+    expire_time: datetime | None = None
+    # Caller-supplied labels for the snapshot; {} when unset. Left out of the
+    # hash so SnapshotInfo stays hashable, matching EnvironmentInfo.
+    labels: Mapping[str, str] = field(default_factory=dict, hash=False)
+
+
+@dataclass(frozen=True)
+class SnapshotPage:
+    """One page of ``Client.list_snapshots``.
+
+    ``next_page_token`` is "" on the last page. Because the server filters
+    golden, non-TAG_SCOPE_ATESPACE, and internal ``fork-*`` tags (and skips
+    missing or UID-mismatched orphans when ``label_selector`` is set), a page
+    can hold fewer snapshots than ``page_size``, or none, while the token is
+    set.
+    """
+
+    snapshots: tuple[SnapshotInfo, ...]
+    next_page_token: str = ""
+
+
+@dataclass(frozen=True)
+class SnapshotPoolKey:
+    """Warm-pool key naming a source snapshot (FL-86).
+
+    Distinct from plain ``str`` image keys, so a snapshot and an image with the
+    same string never share a warm pool, target, or claim counter.
+    """
+
+    source_snapshot: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source_snapshot, str) or not self.source_snapshot:
+            raise ValueError(
+                f"source_snapshot must be a non-empty str, got {self.source_snapshot!r}"
+            )
+
+
+@dataclass(frozen=True)
+class ForkResult:
+    """Result of ``Client.fork_with_snapshot`` and ``Env.fork_with_snapshot``.
+
+    ``environments`` is a ``list[Env]``, so ``ForkResult`` is unhashable.
+    ``Env`` is imported under ``TYPE_CHECKING`` to avoid an import cycle; pass
+    ``localns={"Env": Env}`` when calling ``typing.get_type_hints(ForkResult)``.
+    """
+
+    environments: list[Env]
+    source_tag: str
+
+
+@dataclass(frozen=True)
+class FleetForkResult:
+    """Result of ``SandboxFleet.fork_with_snapshot`` and ``AsyncSandboxFleet.fork_with_snapshot``.
+
+    ``handles`` is a ``list[SandboxHandle]``, so ``FleetForkResult`` is
+    unhashable.
+    """
+
+    handles: list[SandboxHandle]
+    source_tag: str
 
 
 class GoldenSnapshotState(enum.IntEnum):
@@ -397,9 +557,11 @@ PreflightStatus = Literal["ok", "failed", "skipped"]
 class PreflightCheck:
     """One check of ``preflight_report()`` (FL-1).
 
-    ``name`` is ``connectivity``, ``placement``, or ``image:<image>``.
-    ``status`` is ``ok``, ``failed``, or ``skipped`` (the server lacks the
-    RPC, or the connectivity check failed); ``detail`` says what was seen.
+    ``name`` is ``connectivity``, ``placement``, ``image:<image>``,
+    ``labels``, ``time_to_live``, ``disk`` / ``disk:*``, or ``pull`` /
+    ``pull:*``. ``status`` is ``ok``, ``failed``, or ``skipped`` (the server
+    lacks the RPC, or the connectivity check failed); ``detail`` says what
+    was seen.
     """
 
     name: str
@@ -452,7 +614,8 @@ class PlacementDomain:
     ``selector`` is the labels the pool's workers carry: a ``worker_selector``
     equal to them keeps an environment in the pool. ``nodes`` and ``workers``
     count the active ones; ``node_slots`` is the environments one node runs
-    at once, 0 when unknown.
+    at once, 0 when unknown. ``node_cache_bytes`` is usable unpacked
+    image-cache bytes per node, 0 when unknown or unreported by the server.
 
     An ``ImagePlacement`` plan's domains are this type too: the plan file
     carries ``name``, ``selector``, ``nodes`` and ``node_slots``, and
@@ -466,6 +629,24 @@ class PlacementDomain:
     nodes: int = 0
     workers: int = 0
     node_slots: int = 0
+    node_cache_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class PullCheckResult:
+    """Result of ``Client.check_image_pull()`` (ateenv.v1alpha.CheckImagePullResponse).
+
+    ``duration`` is elapsed seconds (matching ``WarmProbe.duration``).
+    ``undeleted_actor`` and ``undeleted_template`` are non-empty only when
+    cleanup left a probe resource behind.
+    """
+
+    status: PullCheckStatus
+    detail: str = ""
+    node: str = ""
+    duration: float = 0.0
+    undeleted_actor: str = ""
+    undeleted_template: str = ""
 
 
 @dataclass(frozen=True)
@@ -486,8 +667,8 @@ class WarmImageCoverage:
     ``complete`` is True when ``nodes`` reached ``wanted``; ``error`` is the
     last probe error when the call stopped short. ``undeleted_probes`` are the
     probe environments the server could not delete (the delete failed after
-    its retries, or the probe ended CRASHED, which Substrate cannot delete
-    today): ids in the call's atespace, for the caller to sweep with
+    its retries, or an older control plane refused deleting a CRASHED probe):
+    ids in the call's atespace, for the caller to sweep with
     ``delete()``. ``waited`` is the time, in seconds, the rounds waited for
     probe slots on the worker selector held by other ``warm_image`` calls.
     """
@@ -518,6 +699,18 @@ class ServerInfo:
 
 
 @dataclass(frozen=True)
+class PortCapability:
+    """A port capability that ``Client.mint_port_capability`` returns.
+
+    Pass ``capability`` as ``ate-env-capability:<capability>@`` in the user
+    info of a WebSocket URL to the port proxy, until ``expire_time``.
+    """
+
+    capability: str
+    expire_time: datetime
+
+
+@dataclass(frozen=True)
 class ProcessInfo:
     """Identity, lifecycle state, and exit status of a process."""
 
@@ -542,8 +735,10 @@ class ProcessInfo:
 class ProcessOutput:
     """One message from a process output stream; exactly one field is set.
 
-    exit is the final message: the process has exited and all output was
-    delivered. It is absent if the stream ends while the process runs.
+    exit is the final message: the process has exited and the output the
+    guest spooled was delivered. What a descendant of the process writes to
+    the same stdout or stderr after the guest recorded the exit is dropped.
+    It is absent if the stream ends while the process runs.
     """
 
     stdout: bytes | None = None
@@ -582,6 +777,34 @@ def _environment_info_from_pb(pb: env_pb2.Environment) -> EnvironmentInfo:
         ),
         labels=dict(pb.labels),
         crash_reason=pb.crash_reason,
+    )
+
+
+def _snapshot_info_from_pb(pb: env_pb2.Snapshot) -> SnapshotInfo:
+    template = _template_from_pb(pb.template) if pb.HasField("template") else None
+    try:
+        status = SnapshotStatus(pb.status)
+    except ValueError:
+        status = SnapshotStatus.UNSPECIFIED
+    try:
+        origin = SnapshotOrigin(pb.origin)
+    except ValueError:
+        origin = SnapshotOrigin.UNSPECIFIED
+    return SnapshotInfo(
+        id=pb.id,
+        atespace=pb.atespace,
+        source_environment_id=pb.source_environment_id,
+        template=template,
+        template_uid=pb.template_uid,
+        status=status,
+        origin=origin,
+        create_time=(
+            pb.create_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("create_time") else None
+        ),
+        expire_time=(
+            pb.expire_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("expire_time") else None
+        ),
+        labels=dict(pb.labels),
     )
 
 
@@ -716,6 +939,24 @@ def _egress_host_check_from_pb(pb: env_pb2.EgressHostCheck) -> EgressHostCheck:
     raise SandboxProtocolError(f"CheckEnvironmentEgress returned no known result for {pb.hostname!r}")
 
 
+def _probe_result_from_pb(pb: env_pb2.ProbeEnvironmentResponse) -> ProbeResult:
+    try:
+        status = EnvironmentStatus(pb.status)
+    except ValueError:
+        status = EnvironmentStatus.UNSPECIFIED
+    try:
+        guest = GuestProbe(pb.guest)
+    except ValueError:
+        guest = GuestProbe.UNSPECIFIED
+    return ProbeResult(
+        status=status,
+        crash_reason=pb.crash_reason,
+        guest=guest,
+        uid=pb.uid,
+        guest_boot_id=pb.guest_boot_id,
+    )
+
+
 def _image_status_from_pb(pb: env_pb2.ImageStatus) -> ImageStatus:
     return ImageStatus(
         rootfs_image=pb.rootfs_image,
@@ -733,6 +974,13 @@ def _server_info_from_pb(pb: env_pb2.GetServerInfoResponse) -> ServerInfo:
         version=pb.version,
         substrate_version=pb.substrate_version,
         features=tuple(pb.features),
+    )
+
+
+def _port_capability_from_pb(pb: env_pb2.MintPortCapabilityResponse) -> PortCapability:
+    return PortCapability(
+        capability=pb.capability,
+        expire_time=pb.expire_time.ToDatetime(tzinfo=timezone.utc),
     )
 
 
@@ -901,6 +1149,9 @@ class RawSandboxInstance:
     rootfs_image: str | None = None
     # The egress policy of the create, None for a create without one (FL-20).
     egress_policy: EgressPolicy | None = None
+    # The snapshot tag that seeded this instance, or None for image/template
+    # creates (FL-81, FL-82, FL-86).
+    source_snapshot: str | None = None
     # The key of egress_policy, computed once here: a recycle pools the
     # sandbox by this key, not by a key computed again from a policy object
     # whose lists the caller can change after the create (FL-27). The
@@ -957,6 +1208,22 @@ def _placement_domain_from_pb(pb: env_pb2.PlacementDomain) -> PlacementDomain:
         nodes=pb.nodes,
         workers=pb.workers,
         node_slots=pb.node_slots,
+        node_cache_bytes=pb.node_cache_bytes,
+    )
+
+
+def _pull_check_result_from_pb(pb: env_pb2.CheckImagePullResponse) -> PullCheckResult:
+    try:
+        status = PullCheckStatus(pb.status)
+    except ValueError:
+        status = PullCheckStatus.UNSPECIFIED
+    return PullCheckResult(
+        status=status,
+        detail=pb.detail,
+        node=pb.node,
+        duration=pb.duration.ToTimedelta().total_seconds() if pb.HasField("duration") else 0.0,
+        undeleted_actor=pb.undeleted_actor,
+        undeleted_template=pb.undeleted_template,
     )
 
 

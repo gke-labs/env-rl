@@ -32,6 +32,7 @@ __all__ = [
     "map_rpc_error",
     "InfrastructureError",
     "SandboxUnavailableError",
+    "SandboxLostError",
     "SandboxProtocolError",
     "CommandStartError",
     "ProcessLostError",
@@ -84,7 +85,8 @@ START_FAILURE_KEY = "ate-env-start-failure"
 # The control plane moved the environment to CRASHED while it was waking.
 START_FAILURE_CRASHED = "crashed"
 # No worker had room to run the environment for ate-env-api's
-# --wake-no-capacity-grace.
+# --wake-no-capacity-grace, or a local FleetConfig.max_running_per_pool cap
+# timed out waiting for a pool slot.
 START_FAILURE_NO_CAPACITY = "no-capacity"
 
 
@@ -196,6 +198,64 @@ class SandboxUnavailableError(InfrastructureError):
     default_retryable = True
 
 
+class SandboxLostError(SandboxUnavailableError):
+    """The sandbox is no longer usable or no longer the same instance (FL-88).
+
+    Attributes:
+        reason: Why the sandbox was lost: ``"crashed"``, ``"deleted"``,
+            ``"unreachable"``, ``"replaced"``, or ``"restarted"``.
+        crash_reason: The environment's control-plane crash message when
+            ``reason`` is ``"crashed"``; ``""`` otherwise.
+    """
+
+    default_retryable = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sandbox_id: str | None = None,
+        status: str | None = None,
+        retryable: bool | None = None,
+        reason: str | None = None,
+        crash_reason: str = "",
+    ):
+        super().__init__(message, sandbox_id=sandbox_id, status=status, retryable=retryable)
+        self.reason = reason
+        self.crash_reason = crash_reason
+
+    def __reduce__(self):
+        return (
+            _rebuild_lost_error,
+            (
+                str(self),
+                self.sandbox_id,
+                self.status,
+                self.retryable,
+                self.reason,
+                self.crash_reason,
+            ),
+        )
+
+
+def _rebuild_lost_error(
+    message: str,
+    sandbox_id: str | None,
+    status: str | None,
+    retryable: bool,
+    reason: str | None,
+    crash_reason: str,
+) -> SandboxLostError:
+    return SandboxLostError(
+        message,
+        sandbox_id=sandbox_id,
+        status=status,
+        retryable=retryable,
+        reason=reason,
+        crash_reason=crash_reason,
+    )
+
+
 class SandboxProtocolError(InfrastructureError):
     """Request rejected or response malformed: a contract or configuration bug.
 
@@ -279,7 +339,8 @@ class SandboxStartError(InfrastructureError):
     """Raised when sandbox instantiation, template lookup, or boot fails.
 
     Attributes:
-        reason: Why, when ate-env-api said so: START_FAILURE_CRASHED or
+        reason: Why, when ate-env-api (or a local FleetConfig.max_running_per_pool
+            cap) reported a structured start failure: START_FAILURE_CRASHED or
             START_FAILURE_NO_CAPACITY; None otherwise.
     """
 

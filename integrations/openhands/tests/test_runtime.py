@@ -245,3 +245,67 @@ def test_close_all_ends_a_graceful_close_in_progress(own_runtime):
         assert not _runtime._retired
         with pytest.raises(Exception):
             call.result(timeout=5)  # cancelled by the shutdown, not left hanging
+
+
+def test_oh39_runtime_client_caches_by_token_file_and_rejects_both(monkeypatch, tmp_path):
+    """OH-39: _client_key includes token_file (4-tuple), caches file clients, and rejects both."""
+    calls: list[tuple[str, object, object]] = []
+
+    class RecordingClient:
+        def __init__(self, endpoint, *, auth_token=None, auth_token_file=None):
+            self.endpoint = endpoint
+            self.auth_token = auth_token
+            self.auth_token_file = auth_token_file
+            self.closed = False
+            calls.append((endpoint, auth_token, auth_token_file))
+
+        async def close(self, grace=None):
+            self.closed = True
+
+    monkeypatch.setattr(_runtime, "_clients", OrderedDict())
+    monkeypatch.setattr(_runtime, "Client", RecordingClient)
+
+    # 2-arg callers stay compatible and produce the 4-tuple with token_file=None.
+    key2 = _runtime._client_key("localhost:10", "tok")
+    assert len(key2) == 4 and key2[:3] == ("localhost:10", "tok", None)
+    key3 = _runtime._client_key("localhost:10", None, "/tmp/tok")
+    assert len(key3) == 4 and key3[:3] == ("localhost:10", None, "/tmp/tok")
+
+    # Rejects both token and token_file (including "") before mutating _clients or creating Client.
+    for tok in ("tok", ""):
+        with pytest.raises(ValueError, match="token.*token_file"):
+            _runtime.client("localhost:10", tok, token_file="/tmp/tok")
+    assert calls == []
+    assert _runtime._clients == {}
+
+    # File-backed client passes auth_token_file and reuses the same cached client.
+    tok_file = str(tmp_path / "tok")
+    c1 = _runtime.client("localhost:10", None, token_file=tok_file)
+    c2 = _runtime.client("localhost:10", None, token_file=tok_file)
+    assert c1 is c2
+    assert calls == [("localhost:10", None, tok_file)]
+    # Distinct token_file gets a distinct cache entry.
+    tok_file2 = str(tmp_path / "tok2")
+    c3 = _runtime.client("localhost:10", None, token_file=tok_file2)
+    assert c3 is not c1
+    assert calls[-1] == ("localhost:10", None, tok_file2)
+
+
+def test_oh39_runtime_none_still_ignores_auth_env_vars(monkeypatch, tmp_path):
+    """OH-39: _runtime.client(endpoint, None) passes auth_token='' and ignores both auth env vars."""
+    calls: list[tuple[str, object, object]] = []
+
+    class RecordingClient:
+        def __init__(self, endpoint, *, auth_token=None, auth_token_file=None):
+            calls.append((endpoint, auth_token, auth_token_file))
+
+        async def close(self, grace=None):
+            pass
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ambient-tok")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+    monkeypatch.setattr(_runtime, "_clients", OrderedDict())
+    monkeypatch.setattr(_runtime, "Client", RecordingClient)
+
+    _runtime.client("localhost:11", None)
+    assert calls == [("localhost:11", "", None)]

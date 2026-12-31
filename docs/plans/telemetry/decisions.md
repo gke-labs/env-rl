@@ -138,8 +138,12 @@ Append-only. Each entry: date, who, what, why.
   too. `Client.create_environment` has no `ate_env.run_id` attribute: inside a fleet task the trace
   recorder takes the run id from `task_context` for its JSONL event, not for the OTel span.
 - 2026-10-22, recorded from #93: the first exec started on each acquired sandbox carries
-  `ate_env.first_command=true`. It holds the wake and readiness wait and ends the time to first
-  command window, which `ate_env_client_ready_to_first_command_seconds` also records.
+  `ate_env.first_command=true`. In `ENV_BENCH_MODE=off` it holds the wake and readiness wait and
+  ends the time to first command window, which `ate_env_client_ready_to_first_command_seconds` also
+  records; in `ENV_BENCH_MODE=measure|trace` (#18, #313), a fleet `SandboxHandle` runs a `true`
+  readiness probe (shared across concurrent `exec_async` callers on the same handle) beforehand so
+  the wake wait lands in `ttfi` and `ready_to_first_command` (adding one `true` round trip even on
+  an awake sandbox) rather than the first `exec`.
 - 2026-10-23, spec author: AC-9. A Dafny model of `repo_family` (not in the repository) failed the
   property "`other` only on overflow" with a repo literally named `other`: it got the overflow
   label, so dashboards could not tell the two apart, and it used a registry slot although reserved
@@ -532,3 +536,14 @@ Append-only. Each entry: date, who, what, why.
   tiers. Fifth, `ate_env.fault.*` span attributes are Python-only under `AC-17.2` (the Go client
   stays out of scope for #141), and `example_err` and `ate_env.fault.detail` use structured fields
   only on tier 1 and tier 3 and are omitted on tier 2.
+- 2026-12-18, #297 (Ref #246, AC-15.9): cancelling a post-teardown delete
+  (`_delete_unpooled_after_teardown` with `torn_down=True`, or `_delete_abandoned` after a teardown)
+  outside `close()` now spawns a deduplicated background delete (at most one pending per actor)
+  instead of leaving the environment live until another run's `reap()` arrives. With
+  `time_to_live_s=None` the environment previously had no expiry if no other run reaped; if the
+  background delete fails, the actor still stays under `WARM_POOL_RUN_ID` for any later reap.
+- 2026-12-23, #313 review: follow up on two readiness probe differences before changing timeout
+  semantics. For `timeout_s <= 0`, `exec` still calls the runtime to probe while `exec_async` times
+  out before probing. With `check=True`, a probe timeout records `ate_env_client_exec_seconds` with
+  `status="error"`. A regular command that returns a timed-out result records `status="ok"` because
+  the handle raises `CommandTimeoutError` after leaving `metrics.timed("exec")`.

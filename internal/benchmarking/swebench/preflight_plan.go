@@ -26,7 +26,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // DefaultUnpackFactor is the ratio of an image's unpacked size on a node to
@@ -38,8 +38,8 @@ const DefaultUnpackFactor = 2.5
 // describes once per cluster shape: for each, the labels its worker pools
 // carry, its node count and the unpacked bytes one node may hold for a plan.
 // The output of `ate-env placement-domains --json` (ListPlacementDomains)
-// has the same shape, with workers and worker_namespace and without
-// node_cache_bytes.
+// has the same shape, including workers, worker_namespace, and
+// node_cache_bytes (0 when Substrate does not report image-cache capacity).
 type PlacementDomainsFile struct {
 	Domains []schema.PlacementDomain `json:"domains"`
 }

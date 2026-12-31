@@ -28,8 +28,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -291,9 +291,10 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // database queues, a create a few seconds after the derived template was
 // made) are retried within the probe's timeout, so one api-server restart
 // does not fail every probe of a round, and with it the call. A probe's
-// delete is retried too; a probe still there when the budget ends, which a
-// CRASHED probe is because Substrate cannot delete one today, is listed in
-// the coverage's undeleted_probes for the caller to sweep. A probe with a
+// delete is retried too; a probe still there when the budget ends (for example
+// on an older control plane that refuses to delete a CRASHED probe, though
+// Substrate v1.1.0 accepts CRASHED deletes) is listed in the coverage's
+// undeleted_probes for the caller to sweep. A probe with a
 // create attempt that was cut off can still be committed by the control
 // plane after its delete, even when a later attempt was confirmed: its
 // delete is repeated for a short settle window, and before the round gives
@@ -320,15 +321,35 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 //
 // Errors: InvalidArgument for a bad request, probes_per_node above the
 // server's cap, nodes above the distinct nodes of the workers the selector
-// matches (when the server can list them), or nodes x probes_per_node above
-// MaxWarmProbes; FailedPrecondition when the base template is missing, the
-// selector contradicts the template's or no active worker matches it;
+// matches (when the server can list them), nodes x probes_per_node above
+// MaxWarmProbes, or (with TemplateGCIdle positive or Store set) an atespace
+// that is not a valid resource name; FailedPrecondition when the base template
+// is missing, the selector contradicts the template's, no active worker matches
+// it, or (with TemplateGCIdle positive) the template's record is marked
+// gc=failed for its uid; Aborted when TemplateGCIdle is positive or Store is
+// set and a round's template check finds a merged worker selector other than
+// the one the probe budget was sized for (no probe is created for that round);
+// Unavailable when the initial template check (or, with TemplateGCIdle positive
+// or Store set, a per-round check) finds delete_time, an active cross-replica
+// recreate, or a fresh gc=deleting mark still set after
+// templateRecreateTimeout, or when a required template record write fails on a
+// missing, other-uid, marked, or older-than-T/4 record, a post-conflict re-read
+// fails, the template record is invalid, the template store is unsynced, or the
+// cross-replica recreate guard fails (no probe is created for that round);
+// ResourceExhausted (with no ate-env-start-failure trailer, no template or
+// probe created for that round) when DerivedTemplatesPerAtespace is positive,
+// the derived template is missing, and the atespace already holds at least that
+// many derived templates without delete_time; Internal when TemplateGCIdle is
+// misconfigured or a template lacks a uid;
 // PermissionDenied when nodes is 0 and the server may not list workers
 // (with nodes given, that permission's absence leaves nodes trusted); the
 // control plane's own error when the workers cannot be listed for another
 // reason after the transient failures are retried; Canceled or
 // DeadlineExceeded when the stream ends first (the probes of the round are
-// still deleted).
+// still deleted), and DeadlineExceeded when a round's 10-minute cap from its
+// record check to a probe's CreateActor (TG-22, TemplateGCIdle positive) or
+// 60-second cross-replica recreate reader fence (AE-5, Store set on pending or
+// failed templates) expires (after deleting any probes started in that round).
 func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.WarmImageEvent]) error {
 	ctx := stream.Context()
 	baseName, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
@@ -338,13 +359,23 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 	if err != nil {
 		return err
 	}
-	templateName, tmpl, release, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage())
+	templateName, tmpl, release, _, _, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage(), false)
 	if err != nil {
 		return err
 	}
-	// The lease guards a recreate of the template during a create; the probes
-	// below create by name and report a vanished template as a probe error.
+	// Release before listing workers and waiting for probe slots. With both
+	// TemplateGCIdle zero and Store nil, the probes below create by name
+	// without re-reading the template and report a vanished template as a
+	// probe error. With TemplateGCIdle positive or Store set, each round calls
+	// ensureImageTemplate again after acquiring probe slots (re-checking the
+	// merged worker selector) and holds the read lock (and AE-5 reader guard
+	// when pending or failed) until every probe in the round finishes
+	// CreateActor (TG-12, TG-22, AE-5).
 	release()
+	_, gcOn, err := s.templateGCConfig()
+	if err != nil {
+		return err
+	}
 
 	selector, err := warmSelector(tmpl.GetWorkerSelector().GetMatchLabels(), req.GetWorkerSelector())
 	if err != nil {
@@ -412,7 +443,47 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 			break
 		}
 		waited += w
-		results := s.warmRound(ctx, atespace, templateName, req.GetWorkerSelector(), opts, round, width, send)
+		var (
+			roundRelease func()
+			capDeadline  time.Time
+			readerFenced bool
+		)
+		if gcOn || s.Store != nil {
+			roundName, roundTmpl, rel, checkedAt, readerDL, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage(), true)
+			if err != nil {
+				slots.release(width)
+				return err
+			}
+			roundSelector, err := warmSelector(roundTmpl.GetWorkerSelector().GetMatchLabels(), req.GetWorkerSelector())
+			if err != nil {
+				rel()
+				slots.release(width)
+				return err
+			}
+			// The node count, width, and slots were sized for selector. A
+			// template replaced since then with another selector could put
+			// more probes on each of its nodes than the per-node cap allows,
+			// so the call stops before starting probes.
+			if got := selectorKey(roundSelector); got != key {
+				rel()
+				slots.release(width)
+				return status.Errorf(codes.Aborted, "the worker selector of template %q changed during WarmImage (from %q to %q); try again", roundName, key, got)
+			}
+			var useCap time.Time
+			if !checkedAt.IsZero() {
+				useCap = checkedAt.Add(templateUseCap)
+			}
+			capDeadline = earliestDeadline(useCap, readerDL)
+			readerFenced = !readerDL.IsZero() && (useCap.IsZero() || !useCap.Before(readerDL))
+			if err := checkCreateDeadline(ctx, roundName, capDeadline, readerFenced); err != nil {
+				rel()
+				slots.release(width)
+				return err
+			}
+			templateName = roundName
+			roundRelease = rel
+		}
+		results := s.warmRound(ctx, atespace, templateName, req.GetWorkerSelector(), opts, round, width, capDeadline, readerFenced, roundRelease, send)
 		undeleted, uncertain := s.deleteWarmProbes(ctx, atespace, results)
 		// A probe whose create lands after its delete still holds a slot
 		// until it is gone, so the round sweeps for such probes before it
@@ -421,12 +492,16 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 		slots.release(width)
 		cov.UndeletedProbes = append(cov.UndeletedProbes, undeleted...)
 		failed := 0
+		var capErr error
 		for _, r := range results {
 			cov.Probes++
 			if r.err != nil {
 				cov.Failed++
 				failed++
 				cov.Error = r.err.Error()
+				if r.capErr != nil && capErr == nil {
+					capErr = r.capErr
+				}
 			} else {
 				nodes[r.node] = true
 			}
@@ -434,13 +509,19 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 		if sendErr != nil {
 			return sendErr
 		}
+		if capErr != nil {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			return capErr
+		}
 		if failed == width {
 			log.Printf("apiservice: warm %s in %v: every probe of round %d failed: %v", req.GetRootfsImage(), req.GetWorkerSelector(), round, cov.Error)
 			break
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return status.FromContextError(err).Err()
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return cerr
 	}
 	for n := range nodes {
 		cov.Nodes = append(cov.Nodes, n)
@@ -454,8 +535,25 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 }
 
 // warmRound starts width probes at once, streams each as it settles and
-// returns their results once all have.
-func (s *Server) warmRound(ctx context.Context, atespace, template string, selector map[string]string, opts warmOptions, round, width int, send func(*ateenvv1alpha.WarmImageEvent)) []warmResult {
+// returns their results once all have. When releaseCreate is non-nil, it runs
+// once after every probe finishes its CreateActor phase (without waiting for
+// Resume and waitRunning to finish), and when capDeadline is non-zero each
+// probe's CreateActor is bounded by capDeadline (TG-12, TG-22).
+func (s *Server) warmRound(ctx context.Context, atespace, template string, selector map[string]string, opts warmOptions, round, width int, capDeadline time.Time, readerFenced bool, releaseCreate func(), send func(*ateenvv1alpha.WarmImageEvent)) []warmResult {
+	var releaseOnce sync.Once
+	release := func() {
+		if releaseCreate != nil {
+			releaseOnce.Do(releaseCreate)
+		}
+	}
+	defer release()
+	var pendingCreates atomic.Int32
+	pendingCreates.Store(int32(width))
+	onCreateDone := func() {
+		if pendingCreates.Add(-1) == 0 {
+			release()
+		}
+	}
 	results := make([]warmResult, width)
 	var wg sync.WaitGroup
 	for k := range width {
@@ -463,7 +561,7 @@ func (s *Server) warmRound(ctx context.Context, atespace, template string, selec
 		go func(k int) {
 			defer wg.Done()
 			id := fmt.Sprintf("%s-%d-%d", opts.runID, round, k)
-			results[k] = s.warmProbe(ctx, atespace, template, selector, id, opts.probeTimeout)
+			results[k] = s.warmProbe(ctx, atespace, template, selector, id, opts.probeTimeout, capDeadline, readerFenced, onCreateDone)
 			r := results[k]
 			send(&ateenvv1alpha.WarmImageEvent{Event: &ateenvv1alpha.WarmImageEvent_Probe{Probe: &ateenvv1alpha.WarmProbe{
 				Id: r.id, Node: r.node, Round: int32(round), Duration: durationpb.New(r.dur), Error: errMessage(r.err),
@@ -694,13 +792,18 @@ type warmResult struct {
 	// still be committed after the call's delete, even when a later attempt
 	// was confirmed (succeeded or found the name taken); see deleteWarmProbe.
 	uncertain bool
+	// capErr is set when the probe's CreateActor hit the 10-minute template
+	// record-check cap (TG-22) before an earlier probe timeout or caller end.
+	capErr error
 }
 
 // warmProbe creates one probe environment, resumes it and waits until it is
 // RUNNING on a node, within timeout. The create and the resume are retried
 // on the transient failures of warmRetryable until then: a probe fails for
-// one of those only once its budget is spent.
-func (s *Server) warmProbe(ctx context.Context, atespace, template string, selector map[string]string, id string, timeout time.Duration) (r warmResult) {
+// one of those only once its budget is spent. When capDeadline is non-zero,
+// CreateActor is also capped at capDeadline (TG-22), and onCreateDone runs
+// once the CreateActor phase ends.
+func (s *Server) warmProbe(ctx context.Context, atespace, template string, selector map[string]string, id string, timeout time.Duration, capDeadline time.Time, readerFenced bool, onCreateDone func()) (r warmResult) {
 	start := time.Now()
 	defer func() { r.dur = time.Since(start) }()
 	pctx, cancel := context.WithTimeout(ctx, timeout)
@@ -714,21 +817,68 @@ func (s *Server) warmProbe(ctx context.Context, atespace, template string, selec
 	// environment: a final failure, and not this call's to delete. The
 	// atespace exists (WarmImage ensured it), so each attempt is one
 	// CreateActor call and its failure is that call's.
+	cctx, cancelCreate := pctx, func() {}
+	if !capDeadline.IsZero() {
+		cctx, cancelCreate = context.WithDeadline(pctx, capDeadline)
+	}
 	cut := false
-	err := warmRetry(pctx, warmCreateAttemptTimeout, func(ctx context.Context, _ int) error {
-		_, err := s.client.CreateActor(ctx, opts)
+	capStopped := false
+	err := warmRetry(cctx, warmCreateAttemptTimeout, func(actx context.Context, _ int) error {
+		if !capDeadline.IsZero() {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if !time.Now().Before(capDeadline) {
+				if pdl, ok := pctx.Deadline(); ok && pdl.Before(capDeadline) {
+					return status.FromContextError(context.DeadlineExceeded).Err()
+				}
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
+				}
+				capStopped = true
+				if readerFenced {
+					return errRecreateReaderFence(template)
+				}
+				return errTemplateUseCap(template)
+			}
+			if cerr := callerContextErr(pctx); cerr != nil {
+				return cerr
+			}
+		}
+		_, err := s.client.CreateActor(actx, opts)
 		if err == nil || (cut && grpcCode(err) == codes.AlreadyExists) {
 			return nil
 		}
 		cut = cut || createMayHaveLanded(err)
 		return err
 	})
-	// Created, or may be: the last attempt made it, or an attempt was cut
-	// off (cut) and may have made it even when a later attempt was refused
-	// for good. Either way the call deletes it.
-	r.created = err == nil || cut || createMayHaveLanded(err)
+	cctxErr := cctx.Err()
+	cancelCreate()
+	if onCreateDone != nil {
+		onCreateDone()
+	}
+	// Created, or may be: the last attempt made it, or a CreateActor attempt
+	// was cut off (cut) and may have made it even when a later attempt was
+	// refused for good. Stopping before CreateActor leaves cut false so the
+	// round does not delete a probe it never sent.
+	r.created = err == nil || cut
 	r.uncertain = cut
 	if err != nil {
+		if !capDeadline.IsZero() && callerContextErr(ctx) == nil {
+			pdl, hasPDL := pctx.Deadline()
+			capFirst := !hasPDL || !pdl.Before(capDeadline)
+			capElapsed := capStopped || cctxErr != nil || !time.Now().Before(capDeadline)
+			if capFirst && capElapsed && (capStopped || warmRetryable(err) || deadlineEndedCall(err, toGRPCError(err), cctxErr, capDeadline)) {
+				if callerContextErr(ctx) == nil {
+					if readerFenced {
+						r.capErr = errRecreateReaderFence(template)
+					} else {
+						r.capErr = errTemplateUseCap(template)
+					}
+					err = r.capErr
+				}
+			}
+		}
 		r.err = fmt.Errorf("create: %w", err)
 		return r
 	}
@@ -766,18 +916,21 @@ func grpcCode(err error) codes.Code {
 	return status.Code(errors.Unwrap(err))
 }
 
-// createMayHaveLanded reports whether a CreateActor that failed with err may
-// have made the actor all the same: the call was cut off (an api server
-// restarting, the attempt's deadline, the probe's budget or the stream
-// ending) rather than refused, and the control plane may have kept the
-// actor. A refusal (InvalidArgument, FailedPrecondition, AlreadyExists,
-// ResourceExhausted, PermissionDenied, ...) made nothing.
+// createMayHaveLanded reports whether a CreateActor or CreateActorTemplate
+// that failed with err may have stored the resource all the same: the call was
+// cut off (an api server restarting, the attempt's deadline, the probe's budget
+// or the stream ending) rather than refused, and the control plane may have
+// kept the resource. A refusal (InvalidArgument, FailedPrecondition,
+// AlreadyExists, ResourceExhausted, PermissionDenied, ...) made nothing.
 func createMayHaveLanded(err error) bool {
-	switch grpcCode(err) {
+	if err == nil {
+		return false
+	}
+	switch grpcStatus(err).Code() {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
 		return true
 	}
-	return false
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // warmRetryable reports whether err is one of the transient failures a
@@ -852,13 +1005,28 @@ func withAttempts(err error, attempts int) error {
 
 // waitRunning polls the actor until the control plane reports it RUNNING on
 // a node, it crashes or ends up in a state a fresh actor never reaches, or
-// ctx ends. A failed read is retried until then.
+// ctx ends. Transient reads are retried until then; control-plane auth errors
+// (PermissionDenied, Unauthenticated) fail immediately.
 func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout time.Duration) (string, error) {
+	node, err := s.waitRunningActor(ctx, atespace, id, timeout)
+	if err != nil {
+		return "", err
+	}
+	return node, nil
+}
+
+// waitRunningActor is waitRunning returning the actor's placed node on crash
+// (when available) so CheckImagePull can report the node a crashed probe ran on.
+func (s *Server) waitRunningActor(ctx context.Context, atespace, id string, timeout time.Duration) (string, error) {
 	wait := warmPollInitial
 	last := "unread"
 	for {
 		actor, err := s.client.Get(ctx, atespace, id)
-		if err == nil {
+		if err != nil {
+			if isAuthGRPCError(err) {
+				return "", err
+			}
+		} else {
 			st := actor.GetStatus()
 			last = st.GetState().String()
 			switch st.GetState() {
@@ -868,9 +1036,9 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 				}
 				last = "RUNNING without a node"
 			case ateapipb.ActorState_ACTOR_STATE_CRASHED:
-				return "", fmt.Errorf("crashed: %s", st.GetCrash().GetMessage())
+				return actorNode(st), fmt.Errorf("crashed: %s", st.GetCrash().GetMessage())
 			case ateapipb.ActorState_ACTOR_STATE_SUSPENDING, ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ateapipb.ActorState_ACTOR_STATE_DELETING:
-				return "", fmt.Errorf("unexpected state %s", st.GetState())
+				return actorNode(st), fmt.Errorf("unexpected state %s", st.GetState())
 			}
 		}
 		select {
@@ -886,9 +1054,9 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 // within warmDeleteTimeout. Aborted, Unavailable and ResourceExhausted, the
 // failures a control plane under load hands 3 to 13% of deletes, are retried
 // with backoff; a probe that never existed is fine. The error returned is a
-// probe still there, logged here and listed in the coverage for a sweep. A
-// CRASHED probe (a resume that failed) is one: Substrate refuses to delete it
-// today (its DeleteVolumes prerequisite is not met), and that refusal is
+// probe still there, logged here and listed in the coverage for a sweep.
+// Substrate v1.1.0 accepts DeleteActor on CRASHED probes, though older control
+// planes may still refuse it with FailedPrecondition, and that refusal is
 // final.
 //
 // For an uncertain probe (a create attempt was cut off), a probe that is gone
@@ -901,6 +1069,14 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 func (s *Server) deleteWarmProbe(ctx context.Context, atespace, id string, uncertain bool) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), warmDeleteTimeout.Load())
 	defer cancel()
+	return s.deleteWarmProbeWithContext(dctx, atespace, id, uncertain)
+}
+
+// deleteWarmProbeWithContext runs deleteWarmProbe's retry and late-create
+// settle logic within the caller-provided detached context dctx so callers
+// such as CheckImagePull can share one warmDeleteTimeout budget across actor
+// and template cleanup.
+func (s *Server) deleteWarmProbeWithContext(dctx context.Context, atespace, id string, uncertain bool) error {
 	wait, retryMax := warmRetryInitial.Load(), warmRetryMax.Load()
 	rechecks := 0
 	settle := warmLateCreateSettle.Load()

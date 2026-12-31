@@ -34,10 +34,13 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
+import signal
 import stat
 import tarfile
 import time
 from collections.abc import Mapping
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -58,13 +61,19 @@ from ate_env_rl import (
     Ports,
     ProcessExitedError,
     RpcError,
+    SandboxLostError,
+    SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
     ShellResult,
     TlsPassthroughRule,
 )
+from ate_env_rl.client import _grpc_timeout
 from ate_env_rl.errors import START_FAILURE_CRASHED
-from ate_env_rl.runtime.substrate_env_client import guest_infra_error
+from ate_env_rl.runtime.substrate_env_client import (
+    guest_infra_error,
+    lost_sandbox_error,
+)
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (
     EnvironmentCapabilities,
@@ -103,7 +112,19 @@ VERIFIER_RECORD_FORMAT = "ate_env.verifier.{step}.json"
 # The same variables the ate-env CLI reads, plus one for the image registry.
 API_ENV = "SUBSTRATE_ENV_API"
 TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
+_TOKEN_FILE_ENV = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
 REGISTRY_ENV = "SUBSTRATE_ENV_HARBOR_REGISTRY"
+_CLI_BIN = "ate-env"
+_CLI_RELEASES_URL = "https://github.com/gke-labs/env-rl/releases"
+# Inner script of the CLI's default attach command (defaultAttachShellScript in
+# cmd/ate-env/attach.go, AT-15 and AT-42). Pinned by
+# test_attach_default_command_matches_the_cli.
+_DEFAULT_ATTACH_SHELL_SCRIPT = (
+    "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
+)
+# Bound on waiting for ate-env to exit after SIGTERM when attach() is cancelled.
+# The CLI restores the terminal and waits up to 5 s for SIGHUP (AT-26, AT-37).
+_ATTACH_TERMINATE_TIMEOUT = 10.0
 # The probe that learns which user the image runs as; the test fakes answer it.
 WHOAMI_COMMAND = "id -un"
 # Login shells source /etc/profile, which overwrites PATH on Debian, Ubuntu and
@@ -144,7 +165,7 @@ _GUEST_MISSING_FILE_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found\Z')
 # Guest ReadFile and WriteFile filesystem INTERNAL formats from guest/filesystem/service.go.
 _GUEST_FS_INTERNAL_RE = re.compile(
     r'^failed to (?:open file|read file|create parent directories for|'
-    r'create file|seek in file|write to file|close file) '
+    r'create file|seek in file|write to file|close file|stat file|chmod file|rename file) '
     r'"(?:[^"\\]|\\.)*": '
 )
 # Guest ReadFile and WriteFile permission and argument formats from guest/filesystem/service.go.
@@ -154,11 +175,13 @@ _GUEST_FS_PERMISSION_DENIED_RE = re.compile(
     r'|permission denied opening "(?:[^"\\]|\\.)*": )'
 )
 _GUEST_FS_INVALID_ARG_RE = re.compile(
-    r"^(?:file path cannot be empty|seek_offset cannot be negative|no file data received)\Z"
+    r"^(?:file path cannot be empty|seek_offset cannot be negative|no file data received|"
+    r"expected_sha256 must be 64 lowercase hexadecimal characters|"
+    r"cannot overwrite sandbox root directory|target path is a directory)\Z"
 )
 # Guest Tracker.Start command-start INTERNAL format from guest/process/tracker.go.
 # Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
-# other Tracker.Start errors (log creation, PTY allocation, stdin pipe) are guest
+# other Tracker.Start errors (log creation, PTY allocation, output and stdin pipes) are guest
 # OS/resource faults and map through guest_infra_error to SandboxUnavailableError.
 # Known limit (shared with integrations/uni-agent): cmd.Start() resource errors such
 # as EAGAIN ("starting process: fork/exec ...: resource temporarily unavailable")
@@ -170,6 +193,8 @@ _GUEST_PROCESS_CAP_RE = re.compile(r"^maximum concurrent processes limit reached
 _STATE_CHECK_INTERVAL = 5.0
 # Bound on one control-plane env.info() lookup during readiness wait and suspend error confirmation.
 _STATE_LOOKUP_TIMEOUT = 5.0
+# Deadline of the identity probe at start (HB-55) and default deadline of lost() (HB-56).
+_LIVENESS_PROBE_TIMEOUT = 10.0
 # gRPC statuses a guest call answers with while the actor is still coming up.
 _RETRY_CODES = frozenset(
     {
@@ -194,7 +219,9 @@ class AteEnvEnvironment(BaseEnvironment):
     - ``api_url``: ate-env-api endpoint; default ``$SUBSTRATE_ENV_API`` (the
       variable the ``ate-env`` CLI reads), else ``127.0.0.1:7777``.
     - ``api_token``: caller token; default ``$SUBSTRATE_ENV_AUTH_TOKEN``. Sent as
-      gRPC metadata only, never written to trial artifacts.
+      gRPC metadata and passed to the ``ate-env`` child of ``attach()`` in
+      ``SUBSTRATE_ENV_AUTH_TOKEN``. Never written to the provider's record file
+      (Harbor records ``--ek`` kwargs in ``result.json``).
     - ``atespace``: atespace of the environments; default ``ate-env``.
     - ``template``: base template when the task sets no resources, or as the
       fallback under the ``auto`` policy; default ``default-template``.
@@ -499,6 +526,7 @@ class AteEnvEnvironment(BaseEnvironment):
         try:
             env = await self._create(client, image, egress_policy)
             await self._wait_ready(env, deadline)
+            await self._probe_identity(env)
             if self._dynamic_network_policy and egress_policy is None:
                 # HB-43: the server default applied. SetEnvironmentEgressPolicy
                 # needs explicit rules, thus a switch back to public writes these.
@@ -709,6 +737,20 @@ class AteEnvEnvironment(BaseEnvironment):
                 await maybe_check_state(last)
             await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
+    async def _probe_identity(self, env: Env) -> None:
+        """HB-55: probe once after readiness so Env records uid and guest boot ID."""
+        try:
+            await env.probe(timeout=_LIVENESS_PROBE_TIMEOUT)
+        except RpcError as exc:
+            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
+                self.logger.warning(
+                    "identity probe after readiness is unsupported by server: %s", exc
+                )
+                return
+            self.logger.debug("identity probe failed after readiness: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - best-effort identity capture (HB-55)
+            self.logger.debug("identity probe failed after readiness: %s", exc)
+
     async def _probe_user(self, env: Env) -> None:
         try:
             result = await self._run_shell(env, WHOAMI_COMMAND, timeout=30)
@@ -872,12 +914,138 @@ class AteEnvEnvironment(BaseEnvironment):
             self._atespace,
         )
 
+    async def lost(
+        self, timeout: float | timedelta | None = _LIVENESS_PROBE_TIMEOUT
+    ) -> SandboxLostError | None:
+        """Probe once without waking and return why the sandbox is lost, or None (HB-56).
+
+        Validates ``timeout`` (seconds, ``timedelta``, or ``None``) with
+        ``_grpc_timeout`` first, so invalid values raise ``TypeError`` or
+        ``ValueError`` before ``start`` and after ``stop``. A ``timeout`` of
+        ``0`` sends a zero gRPC deadline, which expires with
+        ``DEADLINE_EXCEEDED`` and returns ``None``.
+
+        With a valid ``timeout``, returns ``None`` with no call before ``start``
+        and after ``stop``. Otherwise returns what ``lost_sandbox_error``
+        (AE-33) returns: a ``SandboxLostError`` with ``reason`` and
+        ``crash_reason`` when the sandbox is crashed, deleted, unreachable,
+        replaced, or restarted, and ``None`` when it is alive (including
+        suspended while started, without waking it) or when the probe fails
+        transiently. Raises ``SandboxProtocolError`` for ``UNIMPLEMENTED`` and
+        any other permanent client error that ``lost_sandbox_error`` raises
+        (``PermissionDeniedError``, ``FailedPreconditionError``,
+        ``InvalidArgumentError``, ``UNAUTHENTICATED``, or another non-transient
+        error). Propagates ``asyncio.CancelledError`` unchanged.
+        """
+        _grpc_timeout(timeout)
+        env = self._env
+        if env is None:
+            return None
+        try:
+            return await lost_sandbox_error(env, timeout=timeout)
+        except EnvError as exc:
+            mapped = guest_infra_error(exc, self._env_id)
+            if not isinstance(mapped, SandboxProtocolError):
+                mapped = SandboxProtocolError(
+                    str(exc), sandbox_id=self._env_id, status=mapped.status
+                )
+            if mapped is exc:
+                raise
+            raise mapped from exc
+
     async def attach(self) -> None:
-        raise RuntimeError(
-            "attach is not supported on ate-env; use: "
-            f"ate-env {self._env_id} shell --api {self._api_url} --atespace {self._atespace} "
-            "'<command>'"
-        )
+        """Open an interactive shell through ``ate-env <id> attach`` (AT-29 to AT-32, AT-42).
+
+        Runs the CLI as a child process inheriting stdin, stdout and stderr,
+        waits for it, and returns for any exit code so Harbor's ``finally``
+        still runs ``stop(delete=True)``. Passes ``--cwd`` with the same
+        default working directory as ``exec()``, and with ``tool_paths`` passes
+        ``-- /bin/sh -c`` with the tool paths prepended to the CLI's default
+        shell script. The shell runs as the guest user without switching to
+        ``default_user``.
+
+        When the provider holds a token, the child receives a copy of
+        ``os.environ`` with ``SUBSTRATE_ENV_AUTH_TOKEN`` set to it and
+        ``SUBSTRATE_ENV_AUTH_TOKEN_FILE`` removed. Without a token, the child
+        receives an unchanged copy of ``os.environ``.
+
+        Ignores ``SIGINT`` and ``SIGHUP`` via ``signal.signal`` while the child
+        runs and restores the previous handlers on return or error (using
+        ``SIG_DFL`` when a previous handler was installed outside Python and
+        returned ``None``). Requires Unix (Linux or macOS) and the main thread.
+        Run only one ``attach()`` at a time per process, because it shares
+        stdio and process-wide signal handlers. On cancellation, sends
+        ``SIGTERM`` to a running child and waits up to 10 seconds. If the child
+        is still running after 10 seconds or a second cancellation arrives,
+        sends ``SIGKILL`` and waits before restoring the handlers and
+        re-raising ``asyncio.CancelledError``.
+
+        Raises ``RuntimeError`` before ``start`` or after ``stop``, and
+        ``NotImplementedError`` naming the release download URL when
+        ``ate-env`` is absent from ``PATH``. Propagates ``ValueError`` from
+        ``signal.signal`` when called off the main thread, and ``OSError`` from
+        ``signal.signal``, spawning, or signalling the child.
+        """
+        self._require_started()
+        cli = shutil.which(_CLI_BIN)
+        if cli is None:
+            raise NotImplementedError(
+                f"attach needs the {_CLI_BIN} CLI on PATH. "
+                f"Download a release binary from {_CLI_RELEASES_URL} "
+                "(or build it from a checkout with `make build-cli`)."
+            )
+        argv = [
+            cli,
+            self._env_id,
+            "attach",
+            "--api",
+            self._api_url,
+            "--atespace",
+            self._atespace,
+        ]
+        workdir = self._effective_workdir()
+        if workdir:
+            argv.extend(["--cwd", workdir])
+        if self._tool_paths:
+            argv.extend(["--", "/bin/sh", "-c", self._tooled(_DEFAULT_ATTACH_SHELL_SCRIPT)])
+
+        child_env = os.environ.copy()
+        if self._api_token:
+            child_env[TOKEN_ENV] = self._api_token
+            child_env.pop(_TOKEN_FILE_ENV, None)
+
+        # Install SIG_IGN before spawning so a signal cannot kill Harbor before
+        # wait() and a failed install spawns no child. The Go CLI's
+        # signal.Notify overrides the inherited SIG_IGN once it starts; a
+        # signal arriving before signal.Notify is ignored, and wrapper scripts
+        # inherit SIG_IGN.
+        with contextlib.ExitStack() as stack:
+            for sig in (signal.SIGINT, signal.SIGHUP):
+                prev = signal.signal(sig, signal.SIG_IGN)
+                stack.callback(signal.signal, sig, signal.SIG_DFL if prev is None else prev)
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=None,
+                stdout=None,
+                stderr=None,
+                env=child_env,
+            )
+            try:
+                await proc.wait()
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), _ATTACH_TERMINATE_TIMEOUT)
+                    except TimeoutError:
+                        pass
+                    finally:
+                        if proc.returncode is None:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            await proc.wait()
+                raise
 
     # --- network changes after start ---
 
@@ -1083,6 +1251,12 @@ class AteEnvEnvironment(BaseEnvironment):
             raise RuntimeError(f"environment {self._env_id} is not started (or already stopped)")
         return self._env
 
+    def _effective_workdir(self, cwd: str | None = None) -> str | None:
+        return (
+            effective_exec_cwd(cwd, self.task_env_config.workdir, self._dockerfile_workdir)
+            or self._workdir_kwarg
+        )
+
     async def exec(
         self,
         command: str,
@@ -1095,10 +1269,7 @@ class AteEnvEnvironment(BaseEnvironment):
         self._require_network()
         resolved_user = self._resolve_user(user)
         merged = self._merge_env(env)
-        workdir = (
-            effective_exec_cwd(cwd, self.task_env_config.workdir, self._dockerfile_workdir)
-            or self._workdir_kwarg
-        )
+        workdir = self._effective_workdir(cwd)
         # The tool paths go inside the command, thus inside the `<shell> -c`
         # wrapper, where sudo's reset of the environment cannot drop them.
         command = self._as_user_command(

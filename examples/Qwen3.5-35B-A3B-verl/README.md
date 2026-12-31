@@ -14,8 +14,8 @@ the recipe to that pair is a separate change. Provider, task, dataset and image 
 [`integrations/uni-agent`](../../integrations/uni-agent).
 This recipe runs one loop on its own. [`examples/Qwen3.5-397B-A17B-verl`](../Qwen3.5-397B-A17B-verl/README.md)
 carries 35B profiles of the same shape meant to run eight at a time, many RL loops that put one 397B run's
-load on the same hardware; the two share most of their code, and extracting it while keeping both purposes is
-a follow-up.
+load on the same hardware; both recipes share deploy, runtime, and template logic in
+[`examples/Qwen-common`](../Qwen-common/README.md).
 
 ## Prerequisites
 
@@ -34,9 +34,19 @@ a follow-up.
   `kubectl -n ate-env get pods` restarts; 10 per node still did that in validation).
   With other worker sizes, capacity = replicas x floor(worker CPU / 2); 10 workers of
   27 CPU (13 environments each) carried 128 sessions.
-- Per-instance task images reachable by the nodes as digest-pinned references: an
-  Artifact Registry remote repository proxying Docker Hub (no copying) or a mirror that
-  the node service account can read. Resolving a digest from the prep machine proves
+- Per-instance task images reachable by the cluster as digest-pinned references:
+  an Artifact Registry remote repository proxying Docker Hub (no copying) or a
+  mirror with `roles/artifactregistry.reader` granted to both GKE pull
+  identities (or to the `atelet` principal alone on Workload Identity clusters
+  without host-network streaming plugins). Plain pulls on Workload Identity
+  clusters use
+  `principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/<project>.svc.id.goog/subject/ns/ate-system/sa/atelet`
+  (`ns/ate-system/sa/atelet`), while host-network streaming plugins (such as the
+  GKE Image Streaming plugin) and non-Workload-Identity nodes use the node
+  service account. Without the `atelet` grant on a Workload Identity cluster,
+  pulls fail with a denied error for
+  `artifactregistry.repositories.downloadArtifacts`. Resolving a digest from the
+  prep machine proves
   nothing about the nodes: an image they cannot pull fails only at actor start, as
   `ACTOR_STATE_CRASHED` with `imageCache.EnsureImage ... token` in the actor's crash message
   and `UNAVAILABLE ... AssignWorker prerequisite not met` in the agent log; the provider
@@ -72,13 +82,17 @@ python3 -m uni_agent_substrate.datasets --source swe_bench --max-instances 20 \
 `images.json` holds your registry paths; it is read from `IMAGES_JSON` (default
 `./images.json`, git-ignored) and shipped to the pods in the ConfigMap.
 
-Knobs (Job env in `job-fully-async.yaml`): `TRAIN_SOURCE` / `TRAIN_SPLIT` /
+Knobs (edit `head_extra` in `deploy.sh`, or `ATE_ENV_ENDPOINT` in
+`../Qwen-common/job-fully-async.yaml.tmpl`; shell env vars like `TOTAL_STEPS=2` are not read by
+`deploy.sh`): `TRAIN_SOURCE` / `TRAIN_SPLIT` /
 `TRAIN_INSTANCES` (192, >= `TOTAL_STEPS x TRAIN_BATCH`) / `TRAIN_DATASET`, `VAL_TASKS`, `TRAIN_BATCH`
 (16) = `SYNC_STEP` (2) x `MINI_BATCH` (8), `ROLLOUT_N` (8), `SESSIONS` (128), `GATEWAYS`,
 `AGENT_WORKERS`, `TOTAL_STEPS` (12), `PROMPT_LENGTH` (8192), `RESPONSE_LENGTH` (32768),
 `TRAIN_CP` (1; 2 if the 40k-token step runs out of memory), `ROLLOUT_TP` (2), `RAY_CPUS` (96 Ray
 CPU slots per node; sessions are Ray tasks, so 2 x (RAY_CPUS - 24) must cover `SESSIONS`),
-`ATE_TEMPLATE`, `ATE_ENV_ENDPOINT`. Sizing: `SESSIONS` defaults to `TRAIN_BATCH x ROLLOUT_N`
+`ATE_TEMPLATE`, `ATE_ENV_ENDPOINT`. Optional `GPU_POD_ENV=K=V,K2=V2` appends extra pod env entries
+(note: passing a key already listed in `head_extra` appends a second `env` entry rather than
+replacing it). Sizing: `SESSIONS` defaults to `TRAIN_BATCH x ROLLOUT_N`
 so every trajectory of a step starts at once instead of queueing on the session cap, and
 `SANDBOX_STARTUP_CONCURRENCY` follows it. Keep `SESSIONS x 2 CPU / 6 GiB` within the worker
 pool, counting validation sessions too (WorkerPool replicas = `ceil((SESSIONS + VAL_TASKS) * 1.15 / 6)`).
@@ -100,10 +114,9 @@ after the last step whatever the length.
 
 | File | Purpose |
 |---|---|
-| `deploy.sh` | `up` / `logs` / `down`; renders the manifest, packs the ConfigMap, deletes leftover environments |
-| `job-fully-async.yaml` | Ray head Job + worker Job + headless Service, required pod anti-affinity, 8 GPUs each |
-| `run_fully_async.sh` | both pods: install pinned verl/uni-agent/provider, download the model, build the datasets; head: probe, Ray, verl `separate_async` |
-| `task_config.yaml` | uni-agent task config: `r2e_gym` (train) and `swe_bench` (validation) on the `ate_env` provider, ReAct tools and SWE prompt |
+| `deploy.sh` | `up` / `render` / `logs` / `down`; sources [`../Qwen-common/lib.sh`](../Qwen-common/lib.sh) to render the manifest, pack the ConfigMap (including `lib.sh` and `task_config.yaml`), and delete leftover environments |
+| `run_fully_async.sh` | both pods: sources `lib.sh` to install pinned verl/uni-agent/provider, download the model, build the datasets; head: probe, Ray, verl `separate_async` |
+| [`../Qwen-common/`](../Qwen-common/README.md) | shared `lib.sh`, `job-fully-async.yaml.tmpl` (Ray head Job + worker Job + headless Service, required pod anti-affinity, 8 GPUs each), and `task_config.yaml.tmpl` (`r2e_gym` and `swe_bench` on `ate_env`, ReAct tools and SWE prompt) |
 
 ## What it covers
 
@@ -115,8 +128,8 @@ after the last step whatever the length.
 | Disaggregated | two Jobs with required anti-affinity; `trainer.nnodes=1`, `rollout.nnodes=1`, 8 GPUs each: Megatron on one machine, 4x TP2 vLLM on the other, weights pushed over NCCL |
 | Substrate via ate-env-api | provider `ate_env` creates one environment per episode from the instance's digest-pinned image on the `swe-2c6g` template |
 | In-rollout tool execution | the agent's shell and editor calls run in that environment (`Env.start_process`, native file RPCs, no egress) |
-| Post-hoc reward executor | `r2e_gym`: hidden tests archived out before the agent, restored after, `run_tests.sh` graded against `expected_output_json`; `swe_bench`: uni-agent's harness eval script; both in the same environment, reward via `score_from_runner_result`. To check the grading path, set `run_oracle_solution: true` on a task in `task_config.yaml`: the gold patch must score 1.0 |
-| Swappable dataset | `uni_agent_substrate.datasets --source {r2e_gym_easy,r2e_gym,swe_rebench,swe_bench}` emits one row shape; `TRAIN_SOURCE`/`TRAIN_DATASET` select it; each task name has a `task_config.yaml` entry |
+| Post-hoc reward executor | `r2e_gym`: hidden tests archived out before the agent, restored after, `run_tests.sh` graded against `expected_output_json`; `swe_bench`: uni-agent's harness eval script; both in the same environment, reward via `score_from_runner_result`. To check the grading path, set `run_oracle_solution: true` on a task in `../Qwen-common/task_config.yaml.tmpl`: the gold patch must score 1.0 |
+| Swappable dataset | `uni_agent_substrate.datasets --source {r2e_gym_easy,r2e_gym,swe_rebench,swe_bench}` emits one row shape; `TRAIN_SOURCE`/`TRAIN_DATASET` select it; each task name has a `../Qwen-common/task_config.yaml.tmpl` entry |
 
 ## Scope notes
 
@@ -132,8 +145,8 @@ after the last step whatever the length.
 - Only the WorkerPool is configured (node selector, capacity, replicas); the pool's
   `ate.dev/sandboxClass` taint is the one Substrate handles itself. Re-apply the patch
   after a Substrate reinstall.
-- Environments created by this recipe are named `verl-qwen3p5-35b-*` (`actor_prefix` in
-  `task_config.yaml`); `deploy.sh up`/`down` delete only those when `KUBECTL_ATE` is set.
+- Environments created by this recipe are named `verl-qwen3p5-35b-*` (`actor_prefix` rendered into
+  `task_config.yaml` from `../Qwen-common/task_config.yaml.tmpl`); `deploy.sh up`/`down` delete only those when `KUBECTL_ATE` is set.
 - Derived templates are named `<ATE_TEMPLATE>-<digest:12>` and keep the image reference
   they were created with. A later `images.json` that pins the same digest under another
   registry path fails at create with `FAILED_PRECONDITION: actor template ... exists but

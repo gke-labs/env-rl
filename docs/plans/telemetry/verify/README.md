@@ -101,9 +101,8 @@ a claim that fails, a claim that finds the actor gone, and a `warm_pool` call wh
 with and without a teardown. `RecycleCancelledNoTeardownWitness` shows that a recycle cancelled with
 no teardown gives the actor back to its caller with its entry.
 `RecycleCancelledAfterTeardownWitness` shows the removal after a recycle that is cancelled once a
-teardown ran. `RecycleCancelledOtherRunReapWitness` shows a cancelled recycle whose entry leaves
-renewal when the reap of another run starts before the handler reads `_may_pool` again. Each of the
-25 actions is in one witness or more.
+teardown ran. `ExpireHeldWitness` shows a held actor whose renewal entry leaves when the environment
+expires on the server. Each of the 25 actions is in one witness or more.
 
 In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
@@ -243,19 +242,27 @@ entry too.
     starts no release or delete of the actor while a call for it is on its way (`!HasOp`). On two
     loops the code can.
   - Calls on their way land in any order. The first-in-first-out order of the queue is not modelled.
-- The cancel handler of a recycle in `warm_pool_ttl.dfy`. `RecycleCancelled` is the lock hold of
-  `_return_popped`. The handler then reads `_may_pool` again in a second lock hold, and calls
-  `remove_nowait` when that read sees a teardown. A reap of another run that starts on another
-  thread between the two lock holds does not take the actor, and `remove_nowait` drops the entry of
-  an actor that stays owned under its run. The model has that removal as the step `Expire`
-  (`RecycleCancelledOtherRunReapWitness`). The three properties hold, and the actor is no longer
-  renewed.
+- The cancel handler of a recycle in `warm_pool_ttl.dfy`. `RecycleCancelled` models the single lock
+  hold of `_return_popped`: the handler uses the boolean returned by `_return_popped` directly (as
+  of #296) and calls `remove_nowait` only when `_return_popped` re-tagged the actor under
+  `WARM_POOL_RUN_ID`. A concurrent reap of another run after `_return_popped` releases the lock no
+  longer drops the renewal entry of an actor that stays owned under its run.
 - Cancellation in `warm_pool_ttl.dfy`. A removal that is on its way always lands. Outside the model:
   a background delete that never runs (no running loop, or cancelled before its first step); and a
   cancel of `_delete_abandoned`, `_delete_unpooled_after_teardown` or `_delete_unpooled` while it
-  awaits its removal outside `close()`, after which no `remove_nowait` and no background delete
-  follows. In both cases the code keeps the actor in renewal until the next reap or `close()`. A
-  reap ends only after its removal landed: a reap cancelled before that is outside the model. A
+  awaits its removal outside `close()` without a teardown, after which no `remove_nowait` and no
+  background delete follows (after a teardown with `torn_down=True`, `_delete_abandoned` and
+  `_delete_unpooled_after_teardown` drop TTL immediately via `remove_nowait` and #297 starts a
+  deduplicated background delete). In both un-deleted cases the code keeps the actor owned under
+  `WARM_POOL_RUN_ID` until the next reap or `close()`. A cancel of `release` or `_delete_unpooled`
+  after its removal ran on the controller but before the caller received the entry is outside it too
+  (#277): `remove_for_delete_async` puts the entry back itself with the `_ttl_reap_seq` the driver
+  read when the driver saw no closing and no active or prior teardown before the removal
+  (`_may_pool(teardowns)` in `_release_internal`; `not _reaping` and the actor still owned in
+  `_delete_unpooled`), and refuses the restore on the controller while closing or after a newer
+  teardown generation. A reap ends only after its removal landed: a reap cancelled before that is
+  outside the model. So is the `is_tracked_async` check of a recycle, which deletes an actor whose
+  entry such a reap removed (#287): `RecycleDone` pools an actor with or without an entry. A
   `track_async` that raises or is cancelled (`CancelledError`, which the handler takes as a
   `BaseException`) is outside it too: `WarmCommit` and `WarmAbandoned` need the track to have
   landed, and the handler's `remove_nowait` is not modelled.
@@ -263,20 +270,26 @@ entry too.
   Which failure is resumable is an input of the model: `unresumable` and `_unresumable` are not
   modelled, and `ProcessLostError`, a closed channel and the caller's cancel are one `Stopped`
   state. The window end is an input too. Thus the rule that a stream never ends before its response
-  headers is not covered, and neither is the order in which the Go client reads a window end and a
-  failure that arrive together. Offsets and the received count are unbounded: the clamp at
-  `2**63 - 1` (offsets in both clients, the received count in Go only) is not modelled. Waits have
-  no jitter.
+  headers is not covered, and neither is the order in which a client reads a window end and a
+  failure that arrive together. Both clients take that failure as the attempt's end, not as a window
+  end (`RS-14`); in Go a `Canceled` status from the server at that instant still reads as the window
+  end. Offsets and the received count are unbounded: the clamp at `2**63 - 1` (offsets in both
+  clients, the received count in Go only) is not modelled. Waits have no jitter. In Go, a writer
+  error stops the follow without a reopen (outside the model, like `Stopped`), and the disconnect
+  and reconnect hooks observe resumable failures that pass the budget check and reopened headers
+  without changing the loop state.
 - In `output_resume.dfy` the spools only grow. The guest's pruner (`Tracker.pruneExpired`) removes
   the spools of an exited process after the retention period or past the retained count, and
-  `ReadSpool` reads a removed spool as an end with no bytes. A follow that still reads then gets the
-  exit message with output missing. The model does not cover this.
+  `ReadSpool` reads a removed spool as an end with no bytes. A follow that has not read each spool
+  to the size it had at the prune then fails with `NotFound` before its exit message (`RS-48`). The
+  model does not cover this.
 - In `output_resume.dfy` the guest sends no message with no bytes (`outputCursor.send`), so `Send`
   needs at least one byte. The clients count any message as progress, also one with no bytes or with
   an unknown field. `RecvSafe` covers a wire that holds an empty message, and PROGRESS holds for it,
   but no action puts one there. `ate-env-api` between the client and the guest only forwards
-  messages. Its one retry of the guest open comes before the first forwarded message and is not
-  modelled.
+  messages by default. Its `WF-11` retry before the first forwarded message and its opt-in
+  `-stream-output-resume` server-side mid-stream reopen (`RS-33` to `RS-36`, `RS-43`, `RS-44`) are
+  not modelled in `output_resume.dfy`.
 - `telemetry.dfy` models the rename of the bare reserved names only. `main` escapes `other` or
   `unknown` followed by any number of `_repo` (`other_repo` becomes `other_repo_repo`), which keeps
   the mapping one-to-one; the model does not cover that step. It models parseable inputs only:
@@ -284,7 +297,31 @@ entry too.
 - `telemetry.dfy` is sequential. `_bounded_family`'s double-checked locking is not covered. Dafny
   `real` is exact; Python `float` is not.
 - The warm-pool models cover one pool key and one event loop, interleaving only at `await`s. Calls
-  from two threads or two loops are outside them.
+  from two threads or two loops are outside them. After planning a reservation (`WarmPlan`/`Plan`),
+  the models cover only a `create()` that returned (or a cancelled `warm_pool` in `WarmPoolRunIds`),
+  so failed `create()`s, retries, error mapping, and the `refused` shortcut in `_warm_pool_internal`
+  are outside them. Refused creates (`FL-29`, `FL-37`, `FL-60`, `FL-111`, `FL-113`) raise before
+  ownership and `track_async`. Before raising, `_warm_pool_internal` releases reservations for
+  uncreated replicas and owns created siblings for `wait=True` (or on teardown or drain). For
+  `wait=False` without teardown or drain, it hands created siblings to background
+  `_suspend_and_pool` tasks that keep their reservations until `suspend()` settles.
+- Snapshot-keyed warm pools (`FL-81`, `FL-86`) use a sentinel-tagged key
+  `(_SNAPSHOT_POOL_TAG, source_snapshot, policy_key)` in `_acquire_internal`, `_warm_pool_internal`,
+  `resize_pool_async`, `unwarm_pool_async`, and `_release_internal`. That key stays disjoint from
+  every string template key, so each snapshot pool follows the same single-key transitions and
+  `_reap_actors` drains it with every other pool. Refused `source_snapshot` creates follow the same
+  pre-ownership `refused` path as `FL-29`. Cold snapshot-seeded and forked instances carry
+  `metadata["recyclable"] = False`, so `_release_internal` skips `suspend()` and takes the existing
+  `recycle=False` delete path. `fork_async` (`FL-82`) is outside `modelled-code.json`: it reads
+  `_teardowns` and the monotonic `_closes` counter (bumped under `_lock` on entry and exit of
+  `close()` and `close_async()`, alongside `_active_closes` counting close calls in progress) before
+  `ForkEnvironment`, owns returned copies under `WARM_POOL_RUN_ID` when `_closing`,
+  `_active_closes > 0`, `_closes != entry_closes`, or `_run_reaped_since` holds (matching
+  `AcquireCommitSafe`, including a close in `_ttl` shutdown, overlapping closes, and a close that
+  finishes mid-RPC), and never adds copies to `_TtlRenewalController` because `ForkEnvironment` sets
+  no environment deadline. A `fork_async` cancelled mid-RPC cannot record or delete copy IDs because
+  the server chooses random IDs by default and caller-supplied `ids` may belong to pre-existing
+  environments.
 - `warm_pool.dfy` makes a teardown permanent (`closed`). Its invariant `closed ==> pending == 0` and
   `Reap`'s `pending := 0` say a reap drops reservations, so modelling #221's first version (reap
   keeps them) against it fails at that clause. It cannot express bug A's symptom (a `warm_pool`

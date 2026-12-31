@@ -26,11 +26,12 @@ What maps, and what does not:
 - A ``ClusterConfig`` is one ate-env-api endpoint. Its ``namespace`` is the
   atespace; the field default (``"default"``) means "the ambient atespace":
   ``SUBSTRATE_ENV_ATESPACE`` when set, else ate-env's default atespace. The
-  endpoint and the caller token come from ``SUBSTRATE_ENV_API`` and
-  ``SUBSTRATE_ENV_AUTH_TOKEN`` (the variables the ``ate-env`` CLI reads), or
-  from the ate-env-only fields ``endpoint`` and ``auth_token``. One fleet
-  talks to one endpoint, thus more than one cluster is an error. The token
-  is a ``SecretStr``: ``repr``, ``model_dump()``, ``model_dump_json()`` and
+  endpoint and the caller token come from ``SUBSTRATE_ENV_API``,
+  ``SUBSTRATE_ENV_AUTH_TOKEN``, or ``SUBSTRATE_ENV_AUTH_TOKEN_FILE`` (the
+  variables the ``ate-env`` CLI reads), or from the ate-env-only fields
+  ``endpoint``, ``auth_token``, and ``auth_token_file``. One fleet talks to
+  one endpoint, thus more than one cluster is an error. ``auth_token`` is a
+  ``SecretStr``: ``repr``, ``model_dump()``, ``model_dump_json()`` and
   validation errors do not show it.
 - A ``TemplateSpec`` describes a pod. On ate-env the base ActorTemplate fixes
   the command, the resources and the placement when it is registered, thus
@@ -63,9 +64,10 @@ import logging
 import os
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from ate_env_rl import DEFAULT_ATESPACE
+from ate_env_rl import DEFAULT_ATESPACE, resolve_auth_token_source
 from ate_env_rl import FleetConfig as AteFleetConfig
 from ate_env_rl import ObservabilityConfig as AteObservabilityConfig
 from ate_env_rl.config import SecretStr as AteSecretStr
@@ -82,6 +84,7 @@ logger = logging.getLogger("ate_env_openhands.agent_sandbox_rl")
 
 ENV_API = "SUBSTRATE_ENV_API"
 ENV_AUTH_TOKEN = "SUBSTRATE_ENV_AUTH_TOKEN"
+ENV_AUTH_TOKEN_FILE = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
 ENV_TEMPLATE = "SUBSTRATE_ENV_TEMPLATE"
 ENV_ATESPACE = "SUBSTRATE_ENV_ATESPACE"
 DEFAULT_ENDPOINT = "127.0.0.1:7777"
@@ -158,9 +161,41 @@ class ClusterConfig(BaseModel):
     image_pull_secret: str | None = None
     weight: float = 1.0
     max_replicas: int | None = None
-    # ate-env only. None: SUBSTRATE_ENV_API / SUBSTRATE_ENV_AUTH_TOKEN.
+    # ate-env only. None: SUBSTRATE_ENV_API / SUBSTRATE_ENV_AUTH_TOKEN[_FILE].
     endpoint: str | None = None
     auth_token: SecretStr | None = None
+    auth_token_file: str | Path | None = None
+
+    @field_validator("auth_token_file", mode="before")
+    @classmethod
+    def _validate_auth_token_file(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, (str, os.PathLike)):
+            raise ValueError(
+                f"auth_token_file must be a str or os.PathLike[str], not {type(v).__name__}"
+            )
+        try:
+            path = os.fspath(v)
+        except TypeError as exc:
+            raise ValueError(
+                f"auth_token_file must be a str or os.PathLike[str], not {type(v).__name__}"
+            ) from exc
+        if not isinstance(path, str):
+            raise ValueError(
+                f"auth_token_file must be a str or os.PathLike[str], not {type(v).__name__}"
+            )
+        if type(path) is not str:
+            path = str.__str__(path)
+        if not path:
+            raise ValueError("auth_token_file must not be empty")
+        return path
+
+    @model_validator(mode="after")
+    def _auth_token_xor_file(self) -> ClusterConfig:
+        if self.auth_token is not None and self.auth_token_file is not None:
+            raise ValueError("pass either auth_token or auth_token_file, not both")
+        return self
 
     @field_validator("weight")
     @classmethod
@@ -185,9 +220,12 @@ class ClusterConfig(BaseModel):
         return os.environ.get(ENV_ATESPACE) or DEFAULT_ATESPACE
 
     def ate_auth_token(self) -> str | None:
-        if self.auth_token is not None and self.auth_token.get_secret_value():
-            return self.auth_token.get_secret_value()
-        return os.environ.get(ENV_AUTH_TOKEN, "").strip() or None
+        raw_token = self.auth_token.get_secret_value() if self.auth_token is not None else None
+        source = resolve_auth_token_source(
+            auth_token=raw_token,
+            auth_token_file=self.auth_token_file,
+        )
+        return source() if source is not None else None
 
 
 # Fleet fields that drive Kubernetes objects only: accepted, ignored on ate-env.
@@ -378,7 +416,23 @@ class FleetConfig(BaseModel):
     def to_ate_env(self) -> AteFleetConfig:
         """The ``ate_env_rl.FleetConfig`` this configuration means on ate-env."""
         cluster = self.cluster()
-        token = cluster.ate_auth_token()
+        auth_token: AteSecretStr | None = None
+        auth_token_file: str | None = None
+        if cluster.auth_token is not None and cluster.auth_token_file is not None:
+            raise ValueError(
+                "ate_env_openhands: pass either auth_token or auth_token_file, not both"
+            )
+        if cluster.auth_token_file is not None:
+            auth_token_file = cluster.auth_token_file
+        elif cluster.auth_token is not None:
+            auth_token = AteSecretStr(cluster.auth_token.get_secret_value())
+        else:
+            source = resolve_auth_token_source()
+            if source is not None:
+                if source.path is not None:
+                    auth_token_file = source.path
+                else:
+                    auth_token = AteSecretStr(source())
         observability: dict[str, Any] = {
             # agent-sandbox-rl turns metrics on only when prometheus_client is
             # installed; ate-env's None means the same (one INFO log when not).
@@ -402,6 +456,7 @@ class FleetConfig(BaseModel):
             ready_timeout_s=float(self.ready_timeout),
             run_id=self.run_id,
             preflight=self.preflight,
-            auth_token=AteSecretStr(token) if token else None,
+            auth_token=auth_token,
+            auth_token_file=auth_token_file,
             observability=AteObservabilityConfig(**observability),
         )

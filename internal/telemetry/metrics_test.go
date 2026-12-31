@@ -154,7 +154,7 @@ func TestMetricsLabelsMatchDefinitions(t *testing.T) {
 			t.Errorf("%s labels = %v, want %v", d.Name, labels, want)
 		}
 		for _, l := range labels {
-			if slices.Contains([]string{"env_id", "id", "actor", "instance", "image", "run_id", "path"}, l) {
+			if slices.Contains([]string{"env_id", "id", "actor", "instance", "image", "run_id", "path", "template"}, l) {
 				t.Errorf("%s has unbounded label %q", d.Name, l)
 			}
 		}
@@ -248,8 +248,12 @@ func TestRequestInterceptor(t *testing.T) {
 
 func TestObserveHelpers(t *testing.T) {
 	m := NewMetrics()
+	if got := counterValue(t, m, MetricTemplateLastUseWriteFailed, nil); got != 0 {
+		t.Errorf("template_last_use_write_failed_total before any call = %v, want 0", got)
+	}
 	m.ObserveWakeWait(WakeOutcomeWoke, 2*time.Second)
 	m.ObserveCreateToReady("ate-env", ReadyStatusOK, time.Second)
+	m.CountTemplateLastUseWriteFailed()
 	if got := counterValue(t, m, MetricWakeWaitSeconds, map[string]string{"outcome": "woke"}); got != 1 {
 		t.Errorf("wake_wait{woke} count = %v, want 1", got)
 	}
@@ -258,6 +262,55 @@ func TestObserveHelpers(t *testing.T) {
 	}
 	if got := counterValue(t, m, MetricCreateToReadySeconds, map[string]string{"atespace": "ate-env", "status": "ok"}); got != 1 {
 		t.Errorf("create_to_ready{ok} count = %v, want 1", got)
+	}
+	m.InitAtespace("ate-env")
+	if got := counterValue(t, m, MetricSnapshotDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 0 {
+		t.Errorf("snapshot_delete_failed{ate-env} before count = %v, want a pre-initialized 0", got)
+	}
+	m.CountSnapshotDeleteFailed("ate-env")
+	if got := counterValue(t, m, MetricSnapshotDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 1 {
+		t.Errorf("snapshot_delete_failed{ate-env} count = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateQuotaRefused, map[string]string{"atespace": "ate-env"}); got != 0 {
+		t.Errorf("template_quota_refused{ate-env} before count = %v, want a pre-initialized 0", got)
+	}
+	m.CountTemplateQuotaRefused("ate-env")
+	if got := counterValue(t, m, MetricTemplateQuotaRefused, map[string]string{"atespace": "ate-env"}); got != 1 {
+		t.Errorf("template_quota_refused{ate-env} count = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateLastUseWriteFailed, nil); got != 1 {
+		t.Errorf("template_last_use_write_failed_total = %v, want 1", got)
+	}
+	for _, step := range []string{TemplateGCStepList, TemplateGCStepPermission, TemplateGCStepStore, TemplateGCStepDelete} {
+		if got := counterValue(t, m, MetricTemplateGCSweepFailed, map[string]string{"step": step}); got != 0 {
+			t.Errorf("template_gc_sweep_failed{%s} before count = %v, want 0", step, got)
+		}
+	}
+	for _, reason := range []string{TemplateGCReasonIdle, TemplateGCReasonFailed, TemplateGCReasonStuck} {
+		for _, dryRun := range []string{"false", "true"} {
+			if got := counterValue(t, m, MetricTemplateGCDeleted, map[string]string{"atespace": "ate-env", "reason": reason, "dry_run": dryRun}); got != 0 {
+				t.Errorf("template_gc_deleted{%s,%s} before count = %v, want 0", reason, dryRun, got)
+			}
+		}
+	}
+	if got := counterValue(t, m, MetricTemplateGCDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 0 {
+		t.Errorf("template_gc_delete_failed{ate-env} before count = %v, want 0", got)
+	}
+	m.CountTemplateGCDeleted("ate-env", TemplateGCReasonIdle, false)
+	m.CountTemplateGCDeleted("ate-env", TemplateGCReasonStuck, true)
+	m.CountTemplateGCDeleteFailed("ate-env")
+	m.CountTemplateGCSweepFailed(TemplateGCStepPermission)
+	if got := counterValue(t, m, MetricTemplateGCDeleted, map[string]string{"atespace": "ate-env", "reason": "idle", "dry_run": "false"}); got != 1 {
+		t.Errorf("template_gc_deleted{idle,false} = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateGCDeleted, map[string]string{"atespace": "ate-env", "reason": "stuck", "dry_run": "true"}); got != 1 {
+		t.Errorf("template_gc_deleted{stuck,true} = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateGCDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 1 {
+		t.Errorf("template_gc_delete_failed{ate-env} = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateGCSweepFailed, map[string]string{"step": "permission"}); got != 1 {
+		t.Errorf("template_gc_sweep_failed{permission} = %v, want 1", got)
 	}
 }
 
@@ -268,6 +321,12 @@ func TestNilMetrics(t *testing.T) {
 	m.InitAtespace("a")
 	m.ObserveWakeWait(WakeOutcomeError, time.Second)
 	m.ObserveCreateToReady("a", ReadyStatusOK, time.Second)
+	m.CountSnapshotDeleteFailed("a")
+	m.CountTemplateQuotaRefused("a")
+	m.CountTemplateGCDeleted("a", TemplateGCReasonFailed, false)
+	m.CountTemplateGCDeleteFailed("a")
+	m.CountTemplateGCSweepFailed(TemplateGCStepList)
+	m.CountTemplateLastUseWriteFailed()
 	m.SetEnvironmentSource(nil)
 	m.observeRequest("/x", nil, time.Second)
 }
@@ -441,17 +500,23 @@ func TestEnvironmentsCacheTTL(t *testing.T) {
 	}
 }
 
-// The guest registry serves its one family with every exit class, and
-// records an exit in its class.
+// The guest registry serves its two families with every exit class and
+// every reason, records an exit in its class, and counts an output stream
+// that the guest left before its end of file under its reason (WF-26).
 func TestGuestMetrics(t *testing.T) {
 	m := NewGuestMetrics()
 	m.ObserveProcess(1500*time.Millisecond, "nonzero")
+	m.CountOutputDetached("grace")
+	m.CountOutputDetached("grace")
+	m.CountOutputDetached("timeout")
+	m.CountOutputDetached("drain_limit")
 	mfs, err := m.Registry().Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mfs) != 1 || mfs[0].GetName() != MetricGuestProcessDurationSeconds {
-		t.Fatalf("guest families = %v, want only %s", mfs, MetricGuestProcessDurationSeconds)
+	// Gather sorts the families by name.
+	if len(mfs) != 2 || mfs[0].GetName() != MetricGuestProcessDurationSeconds || mfs[1].GetName() != MetricGuestProcessOutputDetachedTotal {
+		t.Fatalf("guest families = %v, want only %s and %s", mfs, MetricGuestProcessDurationSeconds, MetricGuestProcessOutputDetachedTotal)
 	}
 	classes := map[string]uint64{}
 	for _, metric := range mfs[0].GetMetric() {
@@ -461,8 +526,22 @@ func TestGuestMetrics(t *testing.T) {
 	if !reflect.DeepEqual(classes, want) {
 		t.Errorf("exit_class counts = %v, want %v", classes, want)
 	}
+	reasons := map[string]float64{}
+	for _, metric := range mfs[1].GetMetric() {
+		if name := metric.GetLabel()[0].GetName(); name != "reason" {
+			t.Errorf("%s has the label %q, want reason", MetricGuestProcessOutputDetachedTotal, name)
+		}
+		reasons[metric.GetLabel()[0].GetValue()] = metric.GetCounter().GetValue()
+	}
+	if wantReasons := map[string]float64{"grace": 2, "timeout": 1, "drain_limit": 1}; !reflect.DeepEqual(reasons, wantReasons) {
+		t.Errorf("reason counts = %v, want %v", reasons, wantReasons)
+	}
+	if fresh, err := NewGuestMetrics().Registry().Gather(); err != nil || len(fresh) != 2 || len(fresh[1].GetMetric()) != 3 {
+		t.Errorf("a new guest registry serves %v (%v), want all three reasons of %s before the first count", fresh, err, MetricGuestProcessOutputDetachedTotal)
+	}
 	var nilM *GuestMetrics
 	nilM.ObserveProcess(time.Second, "zero")
+	nilM.CountOutputDetached("grace")
 }
 
 // FS-15: the reporter registry serves its one family with both statuses, and

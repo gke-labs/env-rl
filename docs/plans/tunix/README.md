@@ -1,8 +1,9 @@
 # Plan: Tunix integration
 
-Status: draft, checked against `env-rl` `main` at `3d004b3`, and against `google/tunix` `main` at
-`60bf6fc` on 2026-12-08. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md);
-issue #146.
+Status: draft, checked against `env-rl` `main` at `3d004b3` plus the crash-reason (#138: #160, #161,
+checked 2026-12-18) and lost-sandbox (#139: #194 to #198, #228, checked 2026-12-17) work, and
+against `google/tunix` `main` at `60bf6fc` on 2026-12-08. The criteria are in
+[acceptance-criteria.md](./acceptance-criteria.md); issue #146.
 
 ## 1. Goal
 
@@ -86,19 +87,19 @@ of [`integrations/harbor`](../../../integrations/harbor/README.md). The
 [Harbor plan](../harbor/README.md) owns the provider. This section lists only what a training run
 needs from it.
 
-| What a training run needs                          | What the provider does today                                                                                    |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Tools on `PATH` in any task image                  | The `tool_paths` setting with a runtime layer (HB-18)                                                           |
-| Tasks that forbid network access                   | Maps the task's network mode to an egress policy (HB-31 to HB-40)                                               |
-| A lost sandbox reported as an infrastructure fault | Passes the client's transport error through unchanged. #139 tracks it, and its `HB-` rows are in review (#150). |
-| A timed-out command told apart from a killed one   | Returns exit code 137 at the deadline (HB-15)                                                                   |
-| A bound on the output of one command               | Returns the whole output of a command, without a cap                                                            |
-| Task images without a registry lookup per trial    | Uses a digest reference as is. Resolves a tag once per process, and needs `docker` for it (HB-9).               |
-| No environment left after a cancelled start        | Deletes the environment when a start fails or is cancelled (HB-2)                                               |
+| What a training run needs                          | What the provider does today                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Tools on `PATH` in any task image                  | The `tool_paths` setting with a runtime layer (HB-18)                                             |
+| Tasks that forbid network access                   | Maps the task's network mode to an egress policy (HB-31 to HB-40)                                 |
+| A lost sandbox reported as an infrastructure fault | Raises the SDK's typed infrastructure errors on a lost sandbox (HB-48 to HB-54, #196, #228)       |
+| A timed-out command told apart from a killed one   | Returns exit code 137 at the deadline (HB-15)                                                     |
+| A bound on the output of one command               | Returns the whole output of a command, without a cap                                              |
+| Task images without a registry lookup per trial    | Uses a digest reference as is. Resolves a tag once per process, and needs `docker` for it (HB-9). |
+| No environment left after a cancelled start        | Deletes the environment when a start fails or is cancelled (HB-2)                                 |
 
-The first two rows and the last one are met, and the third has its issue. Each of the other three is
-a candidate for an issue and an `HB-` row. The rows on the exit code and on the output come from
-reading the provider, not from a run.
+The first three rows and the last one are met. Each of the other three is a candidate for an issue
+and an `HB-` row. The rows on the exit code and on the output come from reading the provider, not
+from a run.
 
 ### 2.5 Configuration and recipe
 
@@ -136,31 +137,31 @@ the agent-server layer and registers its base template.
 
 ## 3. What the integration depends on
 
-Tunix needs the items below from this repository. Each one belongs to another plan, and this plan
-only points at it.
+Tunix needs the items below from this repository. Most belong to another plan, and this plan only
+points at those.
 
-| Tunix need                                       | Why                                                                                | Owner                                                                     |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| A default egress policy                          | R2E-Gym installs a package in every sandbox, and its tasks declare no network mode | Egress plan, on `main` (EG-20 to EG-28)                                   |
-| A time to live that the fleet renews             | A hard-killed rollout worker leaves its environments behind                        | #132, fleet plan                                                          |
-| Labels on an environment                         | A reap has to tell one run, and one worker, from another                           | API plan, on `main` (EM-4, EM-5). The fleet does not set them yet (#137). |
-| Reap and verify by label, from any process       | The launcher cleans up after a dead worker while the run continues                 | #137, fleet plan                                                          |
-| The crash reason on an environment               | A lost rollout is classified by the reason                                         | #138, API plan                                                            |
-| A lost sandbox raised as an infrastructure error | The R2E-Gym adapter and the OpenHands workspace return it as a failed result today | #139                                                                      |
-| A liveness check                                 | An episode must not continue on a dead or replaced sandbox                         | #140, API and fleet plans                                                 |
-| Fault tiers in the run report                    | A run reports its infra fault rate apart from the agent's failures                 | #141, telemetry plan                                                      |
+| Tunix need                                       | Why                                                                                | Owner                                                                                                                                            |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A default egress policy                          | R2E-Gym installs a package in every sandbox, and its tasks declare no network mode | Egress plan, on `main` (EG-20 to EG-28)                                                                                                          |
+| A time to live that the fleet renews             | A hard-killed rollout worker leaves its environments behind                        | #132, fleet plan                                                                                                                                 |
+| Labels on an environment                         | A reap has to tell one run, and one worker, from another                           | API plan, on `main` (EM-4, EM-5). The fleet does not set them yet (#137).                                                                        |
+| Reap and verify by label, from any process       | The launcher cleans up after a dead worker while the run continues                 | #137, fleet plan                                                                                                                                 |
+| The crash reason on an environment               | A lost rollout is classified by the reason                                         | API plan, on `main` (#138: `AE-20` to `AE-22`, `WF-15` to `WF-17`)                                                                               |
+| A lost sandbox raised as an infrastructure error | A lost sandbox must not enter a policy update as a failed command with reward 0    | On `main` (#139): R2E-Gym (`TX-11` to `TX-13`, `TX-32` to `TX-34`), fleet (`FL-58`), Harbor (`HB-48` to `HB-54`), OpenHands (`OH-15` to `OH-21`) |
+| A liveness check                                 | An episode must not continue on a dead or replaced sandbox                         | #140, API and fleet plans                                                                                                                        |
+| Fault tiers in the run report                    | A run reports its infra fault rate apart from the agent's failures                 | #141, telemetry plan                                                                                                                             |
 
 ## 4. What it does not cover, and why
 
-| Item                                                | Decision                                                                                                                 |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| An `integrations/tunix` package                     | Not planned. Tunix has no provider entry point, and the R2E-Gym adapter is already in the Python client.                 |
-| What Tunix does with a lost rollout                 | Left to Tunix. The SDK will raise the error (#139), and the recipe will retry the rollout or leave it out of the update. |
-| The process that runs the reap after a worker dies  | Left to Tunix. The SDK will give the call and a command-line entry point (#137).                                         |
-| The provider behavior that Harbor tasks need        | Owned by the Harbor plan. This plan lists the asks in section 2.4.                                                       |
-| The OpenHands workspace, its layer and its template | Owned by the OpenHands plan. This plan lists what Tunix needs in section 2.3.                                            |
-| Task setup repeated in every rollout                | Not planned here. It needs a snapshot after task setup, which is on the roadmap.                                         |
-| Sandboxes on the TPU hosts                          | Not planned. The recipe runs its sandboxes on a CPU node pool.                                                           |
+| Item                                                | Decision                                                                                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| An `integrations/tunix` package                     | Not planned. Tunix has no provider entry point, and the R2E-Gym adapter is already in the Python client.                        |
+| What Tunix does with a lost rollout                 | Left to Tunix. The SDK raises the error (#139, on `main`), and the recipe will retry the rollout or leave it out of the update. |
+| The process that runs the reap after a worker dies  | Left to Tunix. The SDK will give the call and a command-line entry point (#137).                                                |
+| The provider behavior that Harbor tasks need        | Owned by the Harbor plan. This plan lists the asks in section 2.4.                                                              |
+| The OpenHands workspace, its layer and its template | Owned by the OpenHands plan. This plan lists what Tunix needs in section 2.3.                                                   |
+| Task setup repeated in every rollout                | Not planned here. It needs a snapshot after task setup, which is on the roadmap.                                                |
+| Sandboxes on the TPU hosts                          | Not planned. The recipe runs its sandboxes on a CPU node pool.                                                                  |
 
 ## 5. Drift check for a new Tunix commit
 
@@ -190,15 +191,15 @@ before Tunix moves a pin.
 2. The tests of TX-28 to TX-31, for the keyword arguments that Tunix passes (#146).
 3. The time to live on the fleet (#132), then the reap by label (#137). The labels that the reap
    needs are on `main`.
-4. The infrastructure error in the R2E-Gym adapter (#139), then the crash reason (#138) and the
-   liveness check (#140).
+4. The liveness check (#140).
 5. The fault tiers in the run report (#141).
 6. The Substrate backend merged in Tunix, and the recipe published there. Tunix also warms the
    deny-all pool of the grading environment, with a second `LookaheadWarmer` or with `warm_image`.
    The deny-all acquire needs a server that lists the feature `egress_policy`. With a second
    `LookaheadWarmer`, the grades stay out of the demand of the first warmer.
 7. The cluster runs of TX-14 to TX-18 (#146).
-8. The asks of section 2.4 moved into the Harbor provider, one issue for each.
+8. The open asks of section 2.4 moved into the Harbor provider, one issue for each.
 
-The default egress policy is on `main`. What is left is the operator's policy file on the cluster,
-and the run of TX-17.
+The default egress policy, the crash reason (#138), and the lost-sandbox infrastructure error work
+(#139) are on `main`. What is left for egress is the operator's policy file on the cluster, and the
+run of TX-17.

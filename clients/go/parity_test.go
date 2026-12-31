@@ -29,15 +29,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
-	"github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -585,22 +586,25 @@ func TestSpansParity(t *testing.T) {
 	}
 
 	f := newTracingFixture(t)
-	storeOn(t, f.service) // set_environment_time_to_live needs the store
+	storeOn(t, f.service)         // set_environment_time_to_live needs the store
+	snapshotStoreOn(t, f.service) // set_snapshot_time_to_live needs the snapshot store
 	breaker := &outputBreaker{Handler: f.serveGuest(t, "traced")}
 	f.router.Register("traced", breaker)
 	labels := map[string]string{"workload": "default-env", "ate-env/domain": "d0"}
 	f.control.AddWorker(fakecontrol.Worker("ate-system", "pool-d0", "node-1", labels, 8))
 	for _, space := range []string{"t-space", "x-space"} {
 		f.control.AddTemplate(&ateapipb.ActorTemplate{
-			Metadata:       &ateapipb.ResourceMetadata{Name: "layered", Atespace: space},
+			Metadata:       &ateapipb.ResourceMetadata{Name: "layered", Atespace: space, Uid: "uid-layered-" + space},
 			WorkerSelector: &ateapipb.Selector{MatchLabels: map[string]string{"workload": "default-env"}},
 			Containers:     []*ateapipb.Container{{Name: "guest", Image: "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
 		})
 	}
-	f.control.AddTemplate(&ateapipb.ActorTemplate{
-		Metadata:   &ateapipb.ResourceMetadata{Name: "default-template", Atespace: "ate-env"},
-		Containers: []*ateapipb.Container{{Name: "guest", Image: "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
-	})
+	for _, space := range []string{"ate-env", "t-space"} {
+		f.control.AddTemplate(&ateapipb.ActorTemplate{
+			Metadata:   &ateapipb.ResourceMetadata{Name: "default-template", Atespace: space, Uid: "uid-default-" + space},
+			Containers: []*ateapipb.Container{{Name: "guest", Image: "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
+		})
+	}
 	rec := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
 	c, err := env.NewClient(env.ClientOptions{
@@ -623,6 +627,7 @@ func TestSpansParity(t *testing.T) {
 			str := func(k string) string { s, _ := v.Inputs[k].(string); return s }
 			id, atespace, template, templateAtespace := str("id"), str("atespace"), str("template"), str("template_atespace")
 			rootfsImage, path, content := str("rootfs_image"), str("path"), str("content")
+			sourceEnvID, sourceSnapshot := str("source_environment_id"), str("source_snapshot")
 			var timeout time.Duration
 			if ms, ok := v.Inputs["timeout_ms"].(float64); ok && ms > 0 {
 				timeout = time.Duration(ms) * time.Millisecond
@@ -643,19 +648,48 @@ func TestSpansParity(t *testing.T) {
 				tmpl = &ateenvv1alpha.Template{Name: template, Atespace: templateAtespace}
 			}
 
-			if id != "" && v.Operation != "create_environment" {
-				_, err := c.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: id, Atespace: atespace, Template: tmpl})
+			ensureEnv := func(envID string) {
+				_, err := c.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: envID, Atespace: atespace, Template: tmpl})
 				if err != nil && status.Code(err) != codes.AlreadyExists {
 					t.Fatalf("setup create: %v", err)
 				}
-				if v.Operation == "read_file" {
-					if err := c.Env(atespace, id).WriteFile(ctx, "notes.txt", strings.NewReader("hello world"), 0o644); err != nil {
-						t.Fatalf("setup write_file: %v", err)
-					}
+			}
+			ensureSnapshot := func(snapID string) {
+				ensureEnv("traced")
+				_, err := c.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{Id: snapID, Atespace: atespace, SourceEnvironmentId: "traced"})
+				if err != nil && status.Code(err) != codes.AlreadyExists {
+					t.Fatalf("setup create_snapshot: %v", err)
 				}
-				if v.Operation == "get_environment_egress_policy" {
-					if _, err := c.SetEgressPolicy(ctx, atespace, id, &ateenvv1alpha.EgressPolicy{}); err != nil {
-						t.Fatalf("setup set_environment_egress_policy: %v", err)
+			}
+			switch v.Operation {
+			case "create_snapshot":
+				ensureEnv(sourceEnvID)
+				if err := c.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id, Atespace: atespace, Force: true}); err != nil && !errors.Is(err, env.ErrNotFound) {
+					t.Fatalf("setup delete_snapshot: %v", err)
+				}
+			case "get_snapshot", "delete_snapshot":
+				ensureSnapshot(id)
+			case "set_snapshot_time_to_live":
+				// delete_snapshot leaves snap-1 marked DELETING when SnapshotStore is on.
+				if err := c.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id, Atespace: atespace, Force: true}); err != nil && !errors.Is(err, env.ErrNotFound) {
+					t.Fatalf("setup delete_snapshot: %v", err)
+				}
+				ensureSnapshot(id)
+			default:
+				if sourceSnapshot != "" {
+					ensureSnapshot(sourceSnapshot)
+				}
+				if id != "" && v.Operation != "create_environment" {
+					ensureEnv(id)
+					if v.Operation == "read_file" {
+						if err := c.Env(atespace, id).WriteFile(ctx, "notes.txt", strings.NewReader("hello world"), 0o644); err != nil {
+							t.Fatalf("setup write_file: %v", err)
+						}
+					}
+					if v.Operation == "get_environment_egress_policy" {
+						if _, err := c.SetEgressPolicy(ctx, atespace, id, &ateenvv1alpha.EgressPolicy{}); err != nil {
+							t.Fatalf("setup set_environment_egress_policy: %v", err)
+						}
 					}
 				}
 			}
@@ -681,12 +715,24 @@ func TestSpansParity(t *testing.T) {
 			case "check_environment_egress":
 				// No hostnames: the server answers without a guest.
 				_, err = c.CheckEgress(ctx, atespace, id, nil)
+			case "probe_environment":
+				_, err = c.Probe(ctx, atespace, id)
 			case "suspend_environment":
 				err = c.Suspend(ctx, atespace, id)
 			case "delete_environment":
 				err = c.Delete(ctx, atespace, id)
 			case "fork_environment":
-				_, err = c.Fork(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: id, Atespace: atespace, Count: 1})
+				_, err = c.Fork(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: id, SourceSnapshot: sourceSnapshot, Atespace: atespace, Count: 1})
+			case "create_snapshot":
+				_, err = c.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{Id: id, SourceEnvironmentId: sourceEnvID, Atespace: atespace})
+			case "get_snapshot":
+				_, err = c.GetSnapshot(ctx, atespace, id)
+			case "list_snapshots":
+				_, err = c.ListSnapshots(ctx, &ateenvv1alpha.ListSnapshotsRequest{Atespace: atespace})
+			case "delete_snapshot":
+				err = c.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id, Atespace: atespace})
+			case "set_snapshot_time_to_live":
+				_, err = c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: id, Atespace: atespace, TimeToLive: durationpb.New(time.Minute)})
 			case "get_server_info":
 				_, err = c.ServerInfo(ctx)
 			case "get_image_status":
@@ -697,6 +743,16 @@ func TestSpansParity(t *testing.T) {
 				_, err = c.ListPlacementDomains(ctx, &ateenvv1alpha.ListPlacementDomainsRequest{Atespace: atespace, Template: tmpl})
 			case "warm_image":
 				_, err = c.WarmImage(ctx, &ateenvv1alpha.WarmImageRequest{RootfsImage: rootfsImage, Atespace: atespace, Template: tmpl}, nil)
+			case "check_image_pull":
+				_, err = c.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{RootfsImage: rootfsImage, Atespace: atespace, Template: tmpl})
+			case "mint_port_capability":
+				port, _ := v.Inputs["port"].(float64)
+				_, _, err = c.MintPortCapability(ctx, atespace, id, int(port), 0)
+				// The fixture has no -port-capability-key-file. The span
+				// records the request either way.
+				if errors.Is(err, env.ErrFailedPrecondition) && strings.Contains(err.Error(), "-port-capability-key-file") {
+					err = nil
+				}
 			case "start_process":
 				_, err = e.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{Command: command})
 			case "exec":

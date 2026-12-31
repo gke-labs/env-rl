@@ -33,7 +33,7 @@ dependencies = [
 
 [project.optional-dependencies]
 datasets = ["datasets", "pyarrow", "huggingface_hub"]
-test = ["pytest>=8", "pytest-asyncio>=1.5.0", "grpcio>=1.86.0", "protobuf>=7.35", "hypothesis>=6.100"]
+test = ["pytest>=8", "pytest-asyncio>=1.5.0", "grpcio>=1.86.1", "protobuf>=7.37.0", "hypothesis>=6.100"]
 
 [project.scripts]
 uni-agent-substrate-datasets = "uni_agent_substrate.datasets:main"
@@ -49,6 +49,7 @@ select = ["E4", "E7", "E9", "F", "I", "UP"]  # same set as clients/python
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [dependency-groups]

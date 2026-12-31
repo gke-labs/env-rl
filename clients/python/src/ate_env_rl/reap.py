@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cross-process reap and verify of fleet environments by label (FL-66 to FL-73)."""
+"""Cross-process reap and verify of fleet environments and snapshots by label (FL-66 to FL-73, FL-85)."""
 
 from __future__ import annotations
 
 import asyncio
 import math
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -29,17 +30,26 @@ from .client import DEFAULT_ATESPACE, Client
 from .config import (
     FLEET_OWNER_LABEL,
     FLEET_RUN_ID_LABEL,
+    SecretStr,
     ValidationError,
     validate_label_value,
 )
-from .errors import NotFoundError, PreflightError, RpcError
-from .types import EnvironmentInfo, EnvironmentStatus, ReapReport, TeardownReport
+from .errors import NotFoundError, PreflightError, RpcError, SandboxProtocolError
+from .types import (
+    EnvironmentInfo,
+    EnvironmentStatus,
+    ReapReport,
+    SnapshotInfo,
+    TeardownReport,
+)
 
 __all__ = [
     "reap_by_label",
     "reap_by_label_async",
     "reap_orphans",
     "reap_orphans_async",
+    "reap_snapshots_by_label",
+    "reap_snapshots_by_label_async",
     "verify_by_label",
     "verify_by_label_async",
 ]
@@ -53,10 +63,20 @@ _DEFAULT_VERIFY_SETTLE_S = 0.0
 _DEFAULT_VERIFY_POLL_S = 0.5
 
 
-def _validate_endpoint(endpoint: Any, auth_token: str | None = None) -> None:
+def _validate_endpoint(
+    endpoint: Any,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
+) -> None:
     if isinstance(endpoint, Client):
+        if auth_token is not None and auth_token_file is not None:
+            raise ValidationError(
+                "auth_token and auth_token_file cannot be combined with an existing Client"
+            )
         if auth_token is not None:
             raise ValidationError("auth_token cannot be combined with an existing Client")
+        if auth_token_file is not None:
+            raise ValidationError("auth_token_file cannot be combined with an existing Client")
         return
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValidationError(f"endpoint must be a non-empty str or Client, got {endpoint!r}")
@@ -138,12 +158,16 @@ def _validate_alive_collection(
     return frozenset(validator(f"{name} entry", item) for item in items)
 
 
-def _matches_selector(env: EnvironmentInfo, selector: Mapping[str, str]) -> bool:
-    return all(env.labels.get(k) == v for k, v in selector.items())
+def _matches_selector(
+    item: EnvironmentInfo | SnapshotInfo, selector: Mapping[str, str]
+) -> bool:
+    return all(k in item.labels and item.labels[k] == v for k, v in selector.items())
 
 
-async def _require_labels_feature(
+async def _require_server_feature(
     client: Client,
+    feature: str,
+    description: str,
     *,
     deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -154,6 +178,10 @@ async def _require_labels_feature(
         if remaining <= 0:
             raise TimeoutError("Timed out before GetServerInfo")
         call_timeout = remaining
+    msg = (
+        f"Server does not support {description} "
+        "(enable --environment-store=configmaps)"
+    )
     try:
         if call_timeout is not None:
             info = await client.server_info(timeout=call_timeout)
@@ -161,18 +189,27 @@ async def _require_labels_feature(
             info = await client.server_info()
     except RpcError as e:
         if e.code == grpc.StatusCode.UNIMPLEMENTED:
-            raise PreflightError(
-                "Server does not support environment labels "
-                "(enable --environment-store=configmaps)"
-            ) from e
+            raise PreflightError(msg) from e
         if e.code == grpc.StatusCode.DEADLINE_EXCEEDED:
             raise TimeoutError(f"GetServerInfo exceeded deadline: {e}") from e
         raise
-    if "labels" not in info.features:
-        raise PreflightError(
-            "Server does not support environment labels "
-            "(enable --environment-store=configmaps)"
-        )
+    if feature not in info.features:
+        raise PreflightError(msg)
+
+
+async def _require_labels_feature(
+    client: Client,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    await _require_server_feature(
+        client,
+        "labels",
+        "environment labels",
+        deadline=deadline,
+        clock=clock,
+    )
 
 
 async def _list_all_pages(
@@ -211,6 +248,47 @@ async def _list_all_pages(
             return envs
 
 
+async def _list_all_snapshot_pages(
+    client: Client,
+    *,
+    atespace: str,
+    page_size: int,
+    label_selector: Mapping[str, str],
+    deadline: float | None,
+    clock: Callable[[], float],
+) -> list[SnapshotInfo]:
+    snapshots: list[SnapshotInfo] = []
+    seen_tokens: set[str] = set()
+    token = ""
+    while True:
+        call_timeout: float | None = None
+        if deadline is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError("Timed out while listing snapshots")
+            call_timeout = remaining
+        try:
+            page = await client.list_snapshots(
+                atespace=atespace,
+                page_size=page_size,
+                page_token=token,
+                label_selector=label_selector,
+                include_internal=False,
+                timeout=call_timeout,
+            )
+        except RpcError as e:
+            if e.code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError(f"ListSnapshots exceeded deadline: {e}") from e
+            raise
+        snapshots.extend(page.snapshots)
+        token = page.next_page_token
+        if not token:
+            return snapshots
+        if token in seen_tokens:
+            raise SandboxProtocolError(f"ListSnapshots repeated next_page_token {token!r}")
+        seen_tokens.add(token)
+
+
 async def _delete_matched(
     client: Client,
     *,
@@ -221,6 +299,7 @@ async def _delete_matched(
     delete_timeout_s: float,
     deadline: float | None,
     clock: Callable[[], float],
+    delete_fn: Callable[[str, float], Awaitable[None]] | None = None,
 ) -> ReapReport:
     matched = tuple(matched_ids)
     if dry_run:
@@ -241,7 +320,10 @@ async def _delete_matched(
                     return
                 call_timeout = min(delete_timeout_s, remaining)
             try:
-                await client.delete(env_id, atespace=atespace, timeout=call_timeout)
+                if delete_fn is not None:
+                    await delete_fn(env_id, call_timeout)
+                else:
+                    await client.delete(env_id, atespace=atespace, timeout=call_timeout)
             except NotFoundError:
                 outcomes[env_id] = ("already_gone", None)
             except RpcError as e:
@@ -273,16 +355,48 @@ async def _delete_matched(
 
 async def _with_client(
     endpoint: str | Client,
-    auth_token: str | None,
+    auth_token: str | SecretStr | None,
     fn: Callable[[Client], Awaitable[Any]],
+    *,
+    auth_token_file: str | os.PathLike[str] | None = None,
 ) -> Any:
     if isinstance(endpoint, Client):
         return await fn(endpoint)
-    client = Client(endpoint, auth_token=auth_token)
+    client = Client(endpoint, auth_token=auth_token, auth_token_file=auth_token_file)
     try:
         return await fn(client)
     finally:
         await client.close()
+
+
+def _validate_reap_by_label_args(
+    endpoint: Any,
+    run_id: Any,
+    *,
+    atespace: Any,
+    owner: Any,
+    auth_token: str | SecretStr | None,
+    auth_token_file: str | os.PathLike[str] | None,
+    dry_run: Any,
+    concurrency: Any,
+    delete_timeout_s: Any,
+    deadline_s: Any,
+) -> tuple[dict[str, str], float, float | None]:
+    _validate_endpoint(endpoint, auth_token, auth_token_file)
+    _validate_atespace(atespace)
+    _validate_run_id("run_id", run_id)
+    if owner is not None:
+        validate_label_value("owner", owner)
+    _validate_bool("dry_run", dry_run)
+    _validate_positive_int("concurrency", concurrency)
+    checked_delete_timeout = _validate_finite_float("delete_timeout_s", delete_timeout_s)
+    checked_deadline = (
+        _validate_finite_float("deadline_s", deadline_s) if deadline_s is not None else None
+    )
+    selector: dict[str, str] = {FLEET_RUN_ID_LABEL: run_id}
+    if owner is not None:
+        selector[FLEET_OWNER_LABEL] = owner
+    return selector, checked_delete_timeout, checked_deadline
 
 
 async def reap_by_label_async(
@@ -291,7 +405,8 @@ async def reap_by_label_async(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -300,7 +415,7 @@ async def reap_by_label_async(
 ) -> ReapReport:
     """Async counterpart to :func:`reap_by_label` accepting an endpoint or existing ``Client``.
 
-    Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+    Do not pass ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a ``Client``.
 
     The pre-delete label check inspects the labels returned by ``ListEnvironments``.
     ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
@@ -312,22 +427,21 @@ async def reap_by_label_async(
     :func:`verify_by_label_async` with ``settle_s`` (recommended ``5.0`` s), and reap
     again if late environments appear.
     """
-    _validate_endpoint(endpoint, auth_token)
-    _validate_atespace(atespace)
-    _validate_run_id("run_id", run_id)
-    if owner is not None:
-        validate_label_value("owner", owner)
-    _validate_bool("dry_run", dry_run)
-    _validate_positive_int("concurrency", concurrency)
-    delete_timeout_s = _validate_finite_float("delete_timeout_s", delete_timeout_s)
-    if deadline_s is not None:
-        deadline_s = _validate_finite_float("deadline_s", deadline_s)
+    selector, delete_timeout_s, deadline_s = _validate_reap_by_label_args(
+        endpoint,
+        run_id,
+        atespace=atespace,
+        owner=owner,
+        auth_token=auth_token,
+        auth_token_file=auth_token_file,
+        dry_run=dry_run,
+        concurrency=concurrency,
+        delete_timeout_s=delete_timeout_s,
+        deadline_s=deadline_s,
+    )
 
     clock = _clock or time.monotonic
     deadline = clock() + deadline_s if deadline_s is not None else None
-    selector: dict[str, str] = {FLEET_RUN_ID_LABEL: run_id}
-    if owner is not None:
-        selector[FLEET_OWNER_LABEL] = owner
 
     async def _run(client: Client) -> ReapReport:
         await _require_labels_feature(client, deadline=deadline, clock=clock)
@@ -353,7 +467,7 @@ async def reap_by_label_async(
             clock=clock,
         )
 
-    return await _with_client(endpoint, auth_token, _run)
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
 
 
 def reap_by_label(
@@ -362,7 +476,8 @@ def reap_by_label(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -391,6 +506,150 @@ def reap_by_label(
             atespace=atespace,
             owner=owner,
             auth_token=auth_token,
+            auth_token_file=auth_token_file,
+            dry_run=dry_run,
+            concurrency=concurrency,
+            delete_timeout_s=delete_timeout_s,
+            deadline_s=deadline_s,
+        )
+    )
+
+
+async def reap_snapshots_by_label_async(
+    endpoint: str | Client,
+    run_id: str,
+    *,
+    atespace: str = DEFAULT_ATESPACE,
+    owner: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
+    dry_run: bool = False,
+    concurrency: int = _DEFAULT_REAP_CONCURRENCY,
+    delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
+    deadline_s: float | None = None,
+    _clock: Callable[[], float] | None = None,
+) -> ReapReport:
+    """Async counterpart to :func:`reap_snapshots_by_label` (FL-85).
+
+    Accepts an endpoint target string or an existing ``Client``. Do not pass
+    ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a
+    ``Client``. Requires the ``"snapshot_policy"`` feature on ``GetServerInfo``
+    and raises ``PreflightError`` when it is absent or ``GetServerInfo`` is
+    ``UNIMPLEMENTED``.
+
+    Pages ``Client.list_snapshots`` with ``page_size=100`` and
+    ``include_internal=False``, checks that every returned snapshot's labels
+    contain every selector entry, and deletes matched snapshots with
+    ``force=False`` and bounded ``concurrency`` without retrying failures.
+    ``DeleteSnapshot`` has no UID precondition, so a snapshot recreated with
+    the same ID between list and delete would be deleted. Stop the target owner
+    before calling. ``deadline_s`` bounds ``GetServerInfo``, ``ListSnapshots``,
+    and ``DeleteSnapshot`` RPCs.
+    """
+    selector, delete_timeout_s, deadline_s = _validate_reap_by_label_args(
+        endpoint,
+        run_id,
+        atespace=atespace,
+        owner=owner,
+        auth_token=auth_token,
+        auth_token_file=auth_token_file,
+        dry_run=dry_run,
+        concurrency=concurrency,
+        delete_timeout_s=delete_timeout_s,
+        deadline_s=deadline_s,
+    )
+
+    clock = _clock or time.monotonic
+    deadline = clock() + deadline_s if deadline_s is not None else None
+
+    async def _run(client: Client) -> ReapReport:
+        await _require_server_feature(
+            client,
+            "snapshot_policy",
+            "snapshot policy",
+            deadline=deadline,
+            clock=clock,
+        )
+        snapshots = await _list_all_snapshot_pages(
+            client,
+            atespace=atespace,
+            page_size=_SELECTOR_PAGE_SIZE,
+            label_selector=selector,
+            deadline=deadline,
+            clock=clock,
+        )
+        latest_by_id: dict[str, SnapshotInfo] = {}
+        for snap in snapshots:
+            latest_by_id[snap.id] = snap
+        matched_ids = [
+            sid for sid, snap in latest_by_id.items() if _matches_selector(snap, selector)
+        ]
+
+        async def _delete_snapshot(snap_id: str, call_timeout: float) -> None:
+            await client.delete_snapshot(
+                snap_id, atespace=atespace, force=False, timeout=call_timeout
+            )
+
+        return await _delete_matched(
+            client,
+            atespace=atespace,
+            matched_ids=matched_ids,
+            dry_run=dry_run,
+            concurrency=concurrency,
+            delete_timeout_s=delete_timeout_s,
+            deadline=deadline,
+            clock=clock,
+            delete_fn=_delete_snapshot,
+        )
+
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
+
+
+def reap_snapshots_by_label(
+    endpoint: str,
+    run_id: str,
+    *,
+    atespace: str = DEFAULT_ATESPACE,
+    owner: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
+    dry_run: bool = False,
+    concurrency: int = _DEFAULT_REAP_CONCURRENCY,
+    delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
+    deadline_s: float | None = None,
+) -> ReapReport:
+    """Reap all snapshots matching ``run_id`` (and optional ``owner``) by label (FL-85).
+
+    Requires ``"snapshot_policy"`` on ``GetServerInfo``, pages
+    ``Client.list_snapshots`` with ``page_size=100`` and
+    ``include_internal=False``, confirms each snapshot carries every selector
+    label, and deletes matched snapshots with ``force=False`` and bounded
+    ``concurrency``. ``DeleteSnapshot`` has no UID precondition, so a snapshot
+    recreated with the same ID between list and delete would be deleted. Stop
+    the target owner before calling.
+
+    Call :func:`reap_snapshots_by_label_async` instead when inside a running
+    event loop.
+    """
+    _validate_sync_endpoint(endpoint, "reap_snapshots_by_label_async")
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError(
+            "reap_snapshots_by_label cannot be called from a running event loop; "
+            "call reap_snapshots_by_label_async instead"
+        )
+    # Safe: _with_client creates and closes a fresh Client inside this event loop.
+    return asyncio.run(
+        reap_snapshots_by_label_async(
+            endpoint,
+            run_id,
+            atespace=atespace,
+            owner=owner,
+            auth_token=auth_token,
+            auth_token_file=auth_token_file,
             dry_run=dry_run,
             concurrency=concurrency,
             delete_timeout_s=delete_timeout_s,
@@ -407,7 +666,8 @@ async def reap_orphans_async(
     run_id: str | None = None,
     alive_owners: Iterable[str] | None = None,
     min_age_s: float = _DEFAULT_MIN_AGE_S,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -418,7 +678,7 @@ async def reap_orphans_async(
 ) -> ReapReport:
     """Async counterpart to :func:`reap_orphans` accepting an endpoint or existing ``Client``.
 
-    Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+    Do not pass ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a ``Client``.
 
     The pre-delete label check inspects the labels returned by ``ListEnvironments``.
     ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
@@ -431,7 +691,7 @@ async def reap_orphans_async(
     recovery after a hard kill, reap, call :func:`verify_by_label_async` with
     ``settle_s`` (recommended ``5.0`` s), and reap again if late environments appear.
     """
-    _validate_endpoint(endpoint, auth_token)
+    _validate_endpoint(endpoint, auth_token, auth_token_file)
     _validate_atespace(atespace)
     run_mode = alive_runs is not None and run_id is None and alive_owners is None
     owner_mode = alive_runs is None and run_id is not None and alive_owners is not None
@@ -520,7 +780,7 @@ async def reap_orphans_async(
             clock=clock,
         )
 
-    return await _with_client(endpoint, auth_token, _run)
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
 
 
 def reap_orphans(
@@ -531,7 +791,8 @@ def reap_orphans(
     run_id: str | None = None,
     alive_owners: Iterable[str] | None = None,
     min_age_s: float = _DEFAULT_MIN_AGE_S,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -563,6 +824,7 @@ def reap_orphans(
             alive_owners=alive_owners,
             min_age_s=min_age_s,
             auth_token=auth_token,
+            auth_token_file=auth_token_file,
             dry_run=dry_run,
             concurrency=concurrency,
             delete_timeout_s=delete_timeout_s,
@@ -577,7 +839,8 @@ async def verify_by_label_async(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     settle_s: float = _DEFAULT_VERIFY_SETTLE_S,
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
     _clock: Callable[[], float] | None = None,
@@ -585,7 +848,7 @@ async def verify_by_label_async(
 ) -> TeardownReport:
     """Async counterpart to :func:`verify_by_label` accepting an endpoint or existing ``Client``.
 
-    Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+    Do not pass ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a ``Client``.
 
     Returned environments are filtered against the selector labels before reporting
     survivors. For recovery after a hard kill, run :func:`reap_by_label_async`, call
@@ -594,7 +857,7 @@ async def verify_by_label_async(
     no built-in RPC timeout. Wrap this coroutine in ``asyncio.wait_for`` to bound an
     unresponsive server.
     """
-    _validate_endpoint(endpoint, auth_token)
+    _validate_endpoint(endpoint, auth_token, auth_token_file)
     _validate_atespace(atespace)
     _validate_run_id("run_id", run_id)
     if owner is not None:
@@ -644,7 +907,7 @@ async def verify_by_label_async(
             if remaining > 0.0:
                 await sleep(min(poll_s, remaining))
 
-    return await _with_client(endpoint, auth_token, _run)
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
 
 
 def verify_by_label(
@@ -653,7 +916,8 @@ def verify_by_label(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     settle_s: float = _DEFAULT_VERIFY_SETTLE_S,
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
 ) -> TeardownReport:
@@ -677,6 +941,7 @@ def verify_by_label(
             atespace=atespace,
             owner=owner,
             auth_token=auth_token,
+            auth_token_file=auth_token_file,
             settle_s=settle_s,
             poll_s=poll_s,
         )

@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
@@ -42,9 +42,12 @@ type Env struct {
 	createdAt time.Time
 	// askedAt is when Create or Fork was called for the environment; zero
 	// for a handle from Client.Env, which records no ttfi.
-	askedAt   time.Time
-	firstMu   sync.Mutex
-	firstSent bool
+	askedAt     time.Time
+	firstMu     sync.Mutex
+	firstSent   bool
+	identityMu  sync.Mutex
+	uid         string
+	guestBootID string
 }
 
 // startCommandSpan opens the span for op (exec or start_process) and marks
@@ -119,8 +122,11 @@ func (e *Env) SetTimeToLive(ctx context.Context, ttl time.Duration) (*ateenvv1al
 // and the environment's worker selector. The call goes on the environment's
 // connection and each copy gets its own; see Client.Fork.
 func (e *Env) Fork(ctx context.Context, count int32) ([]*Env, error) {
-	return e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
-
+	res, err := e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
+	if err != nil {
+		return nil, err
+	}
+	return res.Environments, nil
 }
 
 // SetEgressPolicy replaces the environment's egress policy; see
@@ -139,6 +145,71 @@ func (e *Env) EgressPolicy(ctx context.Context) (*ateenvv1alpha.EgressPolicy, er
 // Client.CheckEgress.
 func (e *Env) CheckEgress(ctx context.Context, hostnames []string) ([]*ateenvv1alpha.EgressHostCheck, error) {
 	return e.client.checkEgress(ctx, e.conn, e.atespace, e.id, hostnames)
+}
+
+// Probe checks the environment's status, guest reachability, and identity
+// without waking a suspended environment; see Client.Probe. The first
+// non-empty UID and guest boot ID returned are kept on e for IsAlive,
+// recording a guest boot ID only when no UID is kept yet or the response UID
+// matches the kept one.
+func (e *Env) Probe(ctx context.Context) (*ateenvv1alpha.ProbeEnvironmentResponse, error) {
+	resp, err := e.client.probe(ctx, e.conn, e.atespace, e.id)
+	if err != nil {
+		return nil, err
+	}
+	e.recordAndCompareIdentity(resp.GetUid(), resp.GetGuestBootId())
+	return resp, nil
+}
+
+// IsAlive probes the environment once without waking it and reports whether
+// this sandbox is still usable and still the same instance. It returns false
+// when the status is CRASHED or DELETING, the environment is ErrNotFound, the
+// guest is GUEST_PROBE_UNREACHABLE, or the UID or guest boot ID differs from
+// the first non-empty one e observed. It returns true otherwise, including
+// RESUMING, SUSPENDING, SUSPENDED, PAUSED, UNSPECIFIED, and
+// GUEST_PROBE_UNSPECIFIED. Any other probe error is returned and never
+// answered as false.
+func (e *Env) IsAlive(ctx context.Context) (bool, error) {
+	resp, err := e.client.probe(ctx, e.conn, e.atespace, e.id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	uidMismatch, bootIDMismatch := e.recordAndCompareIdentity(resp.GetUid(), resp.GetGuestBootId())
+	if uidMismatch || bootIDMismatch {
+		return false, nil
+	}
+	switch resp.GetStatus() {
+	case ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+		ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_DELETING:
+		return false, nil
+	}
+	if resp.GetGuest() == ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (e *Env) recordAndCompareIdentity(uid, bootID string) (uidMismatch, bootIDMismatch bool) {
+	e.identityMu.Lock()
+	defer e.identityMu.Unlock()
+	if e.uid == "" {
+		if uid != "" {
+			e.uid = uid
+		}
+	} else if uid != "" && uid != e.uid {
+		uidMismatch = true
+	}
+	if e.guestBootID == "" {
+		if bootID != "" && (e.uid == "" || uid == e.uid) {
+			e.guestBootID = bootID
+		}
+	} else if bootID != "" && bootID != e.guestBootID {
+		bootIDMismatch = true
+	}
+	return uidMismatch, bootIDMismatch
 }
 
 // Shell runs a shell command line inside the environment and captures its
@@ -172,10 +243,11 @@ func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, e
 		endSpan(span, err)
 	}()
 	start := &ateenvv1alpha.StartProcessRequest{
-		Command: []string{"sh", "-c", req.Command},
-		Cwd:     req.Cwd,
-		Env:     req.Env,
-		Stdin:   req.Stdin != nil,
+		Command:          []string{"sh", "-c", req.Command},
+		Cwd:              req.Cwd,
+		Env:              req.Env,
+		Stdin:            req.Stdin != nil,
+		WaitForOutputEof: req.WaitForOutputEOF,
 	}
 	if req.Timeout > 0 {
 		start.Timeout = durationpb.New(req.Timeout)
@@ -249,15 +321,16 @@ func runStreamed(ctx context.Context, proc *Process, stdin []byte, began time.Ti
 	if err := writeStdin(ctx, proc, stdin); err != nil {
 		return nil, nil, err
 	}
-	var out followedOutput
+	var stdout, stderr bytes.Buffer
+	out := followedOutput{stdout: &stdout, stderr: &stderr}
 	err := proc.followOutput(ctx, true, 0, &out)
 	*resumes = out.resumes
 	if err != nil {
 		return nil, nil, err
 	}
 	return &ShellResponse{
-		Stdout:   out.stdout.String(),
-		Stderr:   out.stderr.String(),
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
 		ExitCode: int(out.exit.GetExitCode()),
 		Duration: out.exited.Sub(began),
 	}, out.exit.TimedOut, nil
@@ -350,7 +423,8 @@ func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began 
 // message's when it carries one), nil when the guest does not report it,
 // and counts the reopens after a failure in resumes.
 func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *bool, resumes *int) (*ShellResponse, *bool, error) {
-	var out followedOutput
+	var stdout, stderr bytes.Buffer
+	out := followedOutput{stdout: &stdout, stderr: &stderr}
 	err := proc.followOutput(ctx, false, 0, &out)
 	*resumes = out.resumes
 	if err != nil {
@@ -362,7 +436,7 @@ func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *b
 			timedOut = out.exit.TimedOut
 		}
 	}
-	return &ShellResponse{Stdout: out.stdout.String(), Stderr: out.stderr.String(), ExitCode: exitCode}, timedOut, nil
+	return &ShellResponse{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, timedOut, nil
 }
 
 // ReadFile streams the contents of the file at path inside the environment using FileSystemService.

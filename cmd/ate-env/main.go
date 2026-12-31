@@ -21,6 +21,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,12 +32,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/routertls"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/routertls"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func envOr(key, fallback string) string {
@@ -148,7 +150,7 @@ func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client,
 	return c, err
 }
 
-func newGuestCommand(id string) *cobra.Command {
+func newGuestCommand(id string, sigs <-chan os.Signal) *cobra.Command {
 	var (
 		endpoint string
 		atespace string
@@ -235,6 +237,11 @@ func newGuestCommand(id string) *cobra.Command {
 	shellCmd.Flags().BoolVarP(&shellStdin, "stdin", "i", false, "feed this process's stdin to the command")
 	shellCmd.Flags().DurationVar(&shellTimeout, "timeout", 0, "kill the command after this duration (default: server default)")
 	guestCmd.AddCommand(shellCmd)
+	guestCmd.AddCommand(newAttachCommand(id, &atespace, func() *env.Client {
+		c := client
+		client = nil
+		return c
+	}, sigs))
 
 	return guestCmd
 }
@@ -247,6 +254,7 @@ func newCreateCommand() *cobra.Command {
 		createTemplate         string
 		createTemplateAtespace string
 		rootfsImage            string
+		fromSnapshot           string
 		workerSelector         []string
 	)
 	cmd := &cobra.Command{
@@ -257,20 +265,31 @@ func newCreateCommand() *cobra.Command {
 			if err := checkNotSubcommand(cmd, args[0]); err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("from-snapshot") {
+				for _, conflict := range []string{"template", "template-atespace", "rootfs-image"} {
+					if cmd.Flags().Changed(conflict) {
+						return fmt.Errorf("--from-snapshot and --%s cannot be used together", conflict)
+					}
+				}
+				if fromSnapshot == "" {
+					return errors.New("--from-snapshot must not be empty")
+				}
+			}
+			selector, err := parseWorkerSelector(workerSelector)
+			if err != nil {
+				return err
+			}
 			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
 			defer client.Close()
 
-			selector, err := parseWorkerSelector(workerSelector)
-			if err != nil {
-				return err
-			}
 			req := &ateenvv1alpha.CreateEnvironmentRequest{
 				Id:             args[0],
 				Atespace:       atespace,
 				RootfsImage:    rootfsImage,
+				SourceSnapshot: fromSnapshot,
 				WorkerSelector: selector,
 			}
 			if createTemplate != "" || createTemplateAtespace != "" {
@@ -293,6 +312,7 @@ func newCreateCommand() *cobra.Command {
 	cmd.Flags().StringVar(&createTemplate, "template", "", "ActorTemplate name (defaults to server default)")
 	cmd.Flags().StringVar(&createTemplateAtespace, "template-atespace", "", "Substrate atespace of the ActorTemplate (defaults to environment atespace)")
 	cmd.Flags().StringVar(&rootfsImage, "rootfs-image", "", "digest-pinned rootfs image to run unmodified (repo@sha256:...); the template becomes the base the guest is taken from")
+	cmd.Flags().StringVar(&fromSnapshot, "from-snapshot", "", "snapshot ID in the same atespace to seed the environment from (cannot be used with --template, --template-atespace, or --rootfs-image)")
 	cmd.Flags().StringSliceVar(&workerSelector, "worker-selector", nil, "label a worker pool must carry, key=value; repeat the flag or separate with commas. ANDed with the template's own selector, thus it narrows the pools the environment can run on")
 	return cmd
 }
@@ -446,12 +466,13 @@ func newImageStatusCommand() *cobra.Command {
 }
 
 // checkNotSubcommand rejects an environment id that equals an ate-env
-// subcommand name (create, delete, help, ...): `ate-env <id> read|write|shell`
-// cannot reach such an environment, because the subcommand takes the name.
+// subcommand name (create, delete, help, ...):
+// `ate-env <id> read|write|shell|attach` cannot reach such an environment,
+// because the subcommand takes the name.
 func checkNotSubcommand(cmd *cobra.Command, id string) error {
 	for _, c := range cmd.Root().Commands() {
 		if c.Name() == id || c.HasAlias(id) {
-			return fmt.Errorf("environment id %q is reserved: it is an ate-env subcommand, thus `ate-env %s read|write|shell` cannot reach the environment", id, id)
+			return fmt.Errorf("environment id %q is reserved: it is an ate-env subcommand, thus `ate-env %s read|write|shell|attach` cannot reach the environment", id, id)
 		}
 	}
 	return nil
@@ -493,31 +514,106 @@ func newSuspendCommand() *cobra.Command {
 
 func newForkCommand() *cobra.Command {
 	var (
-		endpoint string
-		atespace string
-		count    int32
-		prefix   string
-		auth     authFlags
+		endpoint     string
+		atespace     string
+		count        int32
+		prefix       string
+		fromSnapshot string
+		snapshotID   string
+		snapshotTTL  time.Duration
+		asJSON       bool
+		auth         authFlags
 	)
 	cmd := &cobra.Command{
-		Use:   "fork <id>",
-		Short: "Copy an environment, printing one copy id per line",
-		Args:  cobra.ExactArgs(1),
+		Use:   "fork [<id>]",
+		Short: "Copy an environment or snapshot, printing one copy id per line",
+		Long: "Copy an environment (<id>) or a saved snapshot (--from-snapshot) in the same atespace.\n" +
+			"With <id>, the server suspends the source locally, tags it (under --snapshot-id when\n" +
+			"set, or an internal fork-* name), and copies the source's egress policy rules. A cut-off\n" +
+			"--snapshot-id create returns an error and leaves any stored tag in place. With\n" +
+			"--from-snapshot, the server creates copies directly from the ready snapshot without\n" +
+			"suspending or tagging any environment, and applies the server default egress policy or\n" +
+			"denies all egress. Prints one copy id per line, or one JSON object with ids and\n" +
+			"source_tag under --json.",
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			fromSnapshotSet := cmd.Flags().Changed("from-snapshot")
+			snapshotIDSet := cmd.Flags().Changed("snapshot-id")
+			snapshotTTLSet := cmd.Flags().Changed("snapshot-ttl")
+			var sourceID string
+			if fromSnapshotSet {
+				if len(args) > 0 {
+					return errors.New("--from-snapshot and <id> cannot be used together")
+				}
+				if snapshotIDSet {
+					return errors.New("--from-snapshot and --snapshot-id cannot be used together")
+				}
+				if snapshotTTLSet {
+					return errors.New("--from-snapshot and --snapshot-ttl cannot be used together")
+				}
+				if fromSnapshot == "" {
+					return errors.New("--from-snapshot must not be empty")
+				}
+			} else if len(args) == 0 {
+				return errors.New("provide either <id> or --from-snapshot")
+			} else if args[0] == "" {
+				return errors.New("environment id must not be empty")
+			} else {
+				sourceID = args[0]
+			}
+			if snapshotIDSet && snapshotID == "" {
+				return errors.New("--snapshot-id must not be empty")
+			}
+			if snapshotTTLSet {
+				if !snapshotIDSet {
+					return errors.New("--snapshot-ttl requires --snapshot-id")
+				}
+				if snapshotTTL < 0 {
+					return fmt.Errorf("--snapshot-ttl must not be negative, got %s", snapshotTTL)
+				}
+			}
+
 			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
 			defer client.Close()
 
-			copies, err := client.Fork(cmd.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
-				Id: args[0], Atespace: atespace, Count: count, IdPrefix: prefix,
-			})
+			req := &ateenvv1alpha.ForkEnvironmentRequest{
+				Id:             sourceID,
+				Atespace:       atespace,
+				Count:          count,
+				IdPrefix:       prefix,
+				SourceSnapshot: fromSnapshot,
+				SnapshotId:     snapshotID,
+			}
+			if snapshotTTL > 0 {
+				req.SnapshotTimeToLive = durationpb.New(snapshotTTL)
+			}
+			res, err := client.ForkWithSnapshot(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
-			for _, c := range copies {
-				fmt.Fprintln(cmd.OutOrStdout(), c.ID())
+			out := cmd.OutOrStdout()
+			if asJSON {
+				ids := make([]string, 0, len(res.Environments))
+				for _, c := range res.Environments {
+					ids = append(ids, c.ID())
+				}
+				b, err := json.Marshal(struct {
+					IDs       []string `json:"ids"`
+					SourceTag string   `json:"source_tag"`
+				}{IDs: ids, SourceTag: res.SourceTag})
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(out, "%s\n", b)
+				return err
+			}
+			for _, c := range res.Environments {
+				if _, err := fmt.Fprintln(out, c.ID()); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
@@ -525,7 +621,11 @@ func newForkCommand() *cobra.Command {
 	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	cmd.Flags().Int32Var(&count, "count", 1, "number of copies, 1 to 64")
-	cmd.Flags().StringVar(&prefix, "prefix", "", "name the copies <prefix>-<i> (defaults to <id>-<6 random hex digits>)")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "name the copies <prefix>-<i> (defaults to <id>-<6 random hex digits>, or <source-snapshot>-<6 random hex digits> with --from-snapshot; the server cuts the base to 50 characters and trims trailing -)")
+	cmd.Flags().StringVar(&fromSnapshot, "from-snapshot", "", "snapshot ID in the same atespace to fork from (cannot be used with <id> or --snapshot-id)")
+	cmd.Flags().StringVar(&snapshotID, "snapshot-id", "", "save the tag created from <id> as a named snapshot (cannot be used with --from-snapshot)")
+	cmd.Flags().DurationVar(&snapshotTTL, "snapshot-ttl", 0, "lifetime for the snapshot saved by --snapshot-id as a Go duration (requires --snapshot-id; cannot be used with --from-snapshot; 0 sets no deadline; positive values require snapshot_policy)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print one JSON object with the fields ids and source_tag")
 	auth.register(cmd, false)
 	return cmd
 }
@@ -599,7 +699,7 @@ func newServerInfoCommand() *cobra.Command {
 	return cmd
 }
 
-func newRootCommand(args []string) *cobra.Command {
+func newRootCommand(args []string, sigs <-chan os.Signal) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "ate-env",
 		Short: "Manage environments on Agent Substrate",
@@ -608,7 +708,8 @@ func newRootCommand(args []string) *cobra.Command {
 Common environment commands:
   ate-env <id> read <path>       Print an environment file to stdout
   ate-env <id> write <path>      Write stdin to an environment file
-  ate-env <id> shell <cmdline>   Run a shell command line in the environment`,
+  ate-env <id> shell <cmdline>   Run a shell command line in the environment
+  ate-env <id> attach            Open an interactive terminal in the environment`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       version,
@@ -622,23 +723,35 @@ Common environment commands:
 	root.AddCommand(newWarmImageCommand())
 	root.AddCommand(newSuspendCommand())
 	root.AddCommand(newForkCommand())
+	root.AddCommand(newSnapshotCommand())
 	root.AddCommand(newDeleteCommand())
 	root.AddCommand(newServerInfoCommand())
 
 	if len(args) > 0 {
 		cmdName := args[0]
 		if _, _, err := root.Find([]string{cmdName}); err != nil {
-			root.AddCommand(newGuestCommand(cmdName))
+			root.AddCommand(newGuestCommand(cmdName, sigs))
 		}
 	}
 
 	return root
 }
 
-func main() {
-	root := newRootCommand(os.Args[1:])
-	if err := root.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "ate-env:", err)
-		os.Exit(1)
+func run(args []string, stderr io.Writer) int {
+	if args == nil {
+		args = []string{}
 	}
+	sigs := make(chan os.Signal, 1)
+	root := newRootCommand(args, sigs)
+	root.SetArgs(args)
+	root.SetErr(stderr)
+	if isAttachCommand(root, args) {
+		stop := notifyAttachSignals(sigs)
+		defer stop()
+	}
+	return exitCode(root.Execute(), stderr)
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stderr))
 }
