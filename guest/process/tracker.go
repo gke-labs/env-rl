@@ -368,6 +368,7 @@ type Tracker struct {
 	processes       map[string]*ProcessState
 	activeProcesses int
 	stopPruner      chan struct{}
+	closeOnce       sync.Once
 
 	// outputGrace is how long reap waits for the output pipes of an exited
 	// process to reach end of file before it records the exit:
@@ -403,9 +404,10 @@ func NewTracker(cfg TrackerConfig) (*Tracker, error) {
 	return t, nil
 }
 
-// Close stops the background pruner.
+// Close stops the background pruner. Later calls do nothing. Close does not
+// signal running processes, and Start and Get keep working after it.
 func (t *Tracker) Close() {
-	close(t.stopPruner)
+	t.closeOnce.Do(func() { close(t.stopPruner) })
 }
 
 // generateUniqueID generates a cryptographically random, collision-free process ID.
