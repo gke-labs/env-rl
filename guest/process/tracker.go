@@ -194,7 +194,8 @@ type ProcessState struct {
 	FinishedAt time.Time
 	// recordedAt is when reap recorded PROCESS_STATE_EXITED, after any output
 	// grace or EOF wait. pruneExpired uses it for RetentionPeriod and
-	// MaxRetainedProcesses eviction order, while FinishedAt keeps leader exit.
+	// trimRetained for MaxRetainedProcesses eviction order, while FinishedAt
+	// keeps leader exit.
 	recordedAt time.Time
 	// forget sets pruned and the spool sizes it saw before it removes the
 	// spool. A stream short of them lost output (RS-48).
@@ -204,8 +205,11 @@ type ProcessState struct {
 	StdoutPath string
 	StderrPath string
 
-	stdinMu     sync.Mutex
-	stdin       io.WriteCloser // nil when started without stdin or TTY
+	// stdinLock holds one token, which WriteInput, CloseInput and reap take
+	// to use stdin and stdinClosed. It is a channel, so that a WriteInput
+	// whose caller cancels stops waiting for it (WF-30).
+	stdinLock   chan struct{}
+	stdin       *os.File // write end of the stdin pipe, or ptmx; nil when started without stdin or TTY
 	stdinClosed bool
 
 	ptmx    *os.File      // non-nil when started with a PTY
@@ -238,6 +242,37 @@ func (p *ProcessState) Exited() bool {
 // Done returns a channel closed once the process has exited, its exit is
 // recorded and its log spool is final.
 func (p *ProcessState) Done() <-chan struct{} { return p.done }
+
+// lockStdin takes the stdin token, or returns ctx.Err() if ctx ends first.
+func (p *ProcessState) lockStdin(ctx context.Context) error {
+	select {
+	case p.stdinLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *ProcessState) unlockStdin() { <-p.stdinLock }
+
+// writeStdin writes data to stdin until all of it is written, the write
+// fails, or ctx ends. When ctx ends, an expired write deadline stops the
+// write, which returns os.ErrDeadlineExceeded and the bytes written so far.
+// Nothing is written after writeStdin returns (WF-30). The caller holds the
+// stdin token, so no other write sees the deadline.
+func (p *ProcessState) writeStdin(ctx context.Context, data []byte) (int, error) {
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = p.stdin.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	n, err := p.stdin.Write(data)
+	if !stop() {
+		<-interrupted
+		_ = p.stdin.SetWriteDeadline(time.Time{})
+	}
+	return n, err
+}
 
 // reapWaitTimeout bounds how long Signal, WriteInput and Resize wait for reap
 // once a system call error shows that the process is gone (#25, #37).
@@ -479,6 +514,7 @@ func (t *Tracker) Start(opts StartOptions) (_ *ProcessState, err error) {
 		StderrPath: stderrPath,
 		output:     newNotifier(),
 		done:       make(chan struct{}),
+		stdinLock:  make(chan struct{}, 1),
 	}
 
 	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
@@ -496,8 +532,9 @@ func (t *Tracker) Start(opts StartOptions) (_ *ProcessState, err error) {
 	var ttySlave *os.File
 	// Without a PTY, the process writes to two pipes that the tracker owns,
 	// and copiers move them into the spool. outW and errW are the write ends,
-	// closed here once the process holds its own copies.
-	var outW, errW *os.File
+	// and stdinR the read end of the stdin pipe, closed here once the process
+	// holds its own copies.
+	var outW, errW, stdinR *os.File
 	var copiers []*outputCopier
 	closeAll := func(files ...*os.File) {
 		for _, f := range files {
@@ -553,13 +590,18 @@ func (t *Tracker) Start(opts StartOptions) (_ *ProcessState, err error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 		if opts.Stdin {
-			stdin, err := cmd.StdinPipe()
+			// cmd.StdinPipe hides its *os.File behind an io.WriteCloser.
+			// WriteInput needs the file for the write deadline that
+			// ends a write whose caller cancels (WF-30).
+			r, w, err := os.Pipe()
 			if err != nil {
 				closeAll(outR, outW, errR, errW, stdoutFile, stderrFile)
 				t.decrementActive()
 				return nil, fmt.Errorf("opening stdin pipe: %w", err)
 			}
-			state.stdin = stdin
+			stdinR = r
+			cmd.Stdin = r
+			state.stdin = w
 		}
 	}
 
@@ -571,7 +613,10 @@ func (t *Tracker) Start(opts StartOptions) (_ *ProcessState, err error) {
 		if state.ptmx != nil {
 			_ = state.ptmx.Close()
 		}
-		closeAll(outW, errW)
+		closeAll(outW, errW, stdinR)
+		if state.ptmx == nil && state.stdin != nil {
+			_ = state.stdin.Close()
+		}
 		for _, c := range copiers {
 			_ = c.r.Close()
 		}
@@ -581,8 +626,10 @@ func (t *Tracker) Start(opts StartOptions) (_ *ProcessState, err error) {
 		return nil, fmt.Errorf("starting process: %w", err)
 	}
 	// The process holds its own copies of the write ends. Close these, so
-	// the copiers reach EOF when the last holder closes its copy.
-	closeAll(outW, errW)
+	// the copiers reach EOF when the last holder closes its copy, and close
+	// the read end of stdin, so writes fail with EPIPE once no process holds
+	// it.
+	closeAll(outW, errW, stdinR)
 	for _, c := range copiers {
 		go c.run()
 	}
@@ -647,9 +694,15 @@ func copyPTY(ptmx *os.File, dst io.Writer, done chan<- struct{}) {
 func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFile *os.File, copiers []*outputCopier, waitForOutputEOF bool, outputDeadline time.Time) {
 	// Wait returns once the process is reaped: the output goes through the
 	// tracker's own pipes or a PTY, so os/exec has no copier to wait for.
-	// Wait also closes the stdin pipe, if any.
 	_ = cmd.Wait()
 	finishedAt := time.Now()
+	if state.ptmx == nil && state.stdin != nil {
+		// Close the write end of the stdin pipe, as Wait does for
+		// cmd.StdinPipe. Close interrupts a WriteInput blocked on a pipe that
+		// a descendant holds and does not read, which holds the stdin token.
+		// WriteInput maps the closed file to ErrExited.
+		_ = state.stdin.Close()
+	}
 	// Stop the timeout as soon as the process is reaped. A timer that fires
 	// during the waits below would SIGKILL the process group after the
 	// process ended, and set timedOut, which turns a process that another
@@ -670,13 +723,13 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 			// A descendant still holds the slave open. Closing the master
 			// ends copyPTY's read; output the descendant writes later is lost.
 		}
-		// ptmx is also stdin. Close it before taking stdinMu: Close interrupts
-		// a WriteInput blocked on a full terminal input queue, which holds
-		// stdinMu. WriteInput maps the closed file to ErrExited.
+		// ptmx is also stdin. Close it before taking the stdin token: Close
+		// interrupts a WriteInput blocked on a full terminal input queue,
+		// which holds the token. WriteInput maps the closed file to ErrExited.
 		_ = state.ptmx.Close()
-		state.stdinMu.Lock()
+		_ = state.lockStdin(context.Background())
 		state.stdinClosed = true
-		state.stdinMu.Unlock()
+		state.unlockStdin()
 		<-state.ptyDone
 	}
 	if len(copiers) > 0 {
@@ -743,22 +796,26 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	// report ErrExited (#25, #37).
 	t.decrementActive()
 
-	recordedAt := time.Now()
+	// Record the exit and trim the history under t.mu, so that the tracker
+	// never holds more than MaxRetainedProcesses exited processes (WF-31).
+	t.mu.Lock()
 	state.mu.Lock()
 	state.FinishedAt = finishedAt
-	state.recordedAt = recordedAt
+	state.recordedAt = time.Now()
 	state.State = ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED
 	state.ExitCode, state.Signal = exitStatus(cmd.ProcessState)
 	exitClass := exitClassOf(state.ExitCode, state.Signal, state.timedOut.Load())
 	runTime := finishedAt.Sub(state.StartedAt)
 	state.mu.Unlock()
+	t.trimRetained()
+	t.mu.Unlock()
 	if t.config.OnExit != nil {
 		t.config.OnExit(runTime, exitClass)
 	}
 
-	state.stdinMu.Lock()
+	_ = state.lockStdin(context.Background())
 	state.stdinClosed = true
-	state.stdinMu.Unlock()
+	state.unlockStdin()
 
 	close(state.done)
 	state.output.notify()
@@ -912,8 +969,10 @@ func (t *Tracker) Signal(ctx context.Context, processID string, sig syscall.Sign
 	}
 }
 
-// WriteInput writes data to the stdin of a process started with Stdin. ctx
-// bounds the wait for reap when the write finds stdin broken.
+// WriteInput writes data to the stdin of a process started with Stdin. When
+// ctx ends, WriteInput stops waiting for the stdin token or for room in
+// stdin and returns ctx.Err() with the bytes written so far (WF-30). ctx
+// also bounds the wait for reap when the write finds stdin broken.
 func (t *Tracker) WriteInput(ctx context.Context, processID string, data []byte) (int, error) {
 	state, err := t.Get(processID)
 	if err != nil {
@@ -922,24 +981,32 @@ func (t *Tracker) WriteInput(ctx context.Context, processID string, data []byte)
 	if state.stdin == nil {
 		return 0, ErrNoStdin
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 
-	// stdinMu is unlocked explicitly, not with defer: the error path below
-	// waits for reap to close done, and reap takes
-	// stdinMu to mark stdin closed before it closes done. Waiting with
-	// stdinMu held would stall reap until reapWaitTimeout, and for a PTY
-	// before reap has even released the concurrency slot (#25).
-	state.stdinMu.Lock()
+	// The stdin token is released explicitly, not with defer: the error
+	// path below waits for reap to close done, and reap takes the token to
+	// mark stdin closed before it closes done. Waiting with the token held
+	// would stall reap until reapWaitTimeout, and for a PTY before reap has
+	// even released the concurrency slot (#25).
+	if err := state.lockStdin(ctx); err != nil {
+		return 0, err
+	}
 	if state.stdinClosed {
-		state.stdinMu.Unlock()
+		state.unlockStdin()
 		if state.Exited() {
 			return 0, ErrExited
 		}
 		return 0, ErrStdinClosed
 	}
-	n, err := state.stdin.Write(data)
-	state.stdinMu.Unlock()
+	n, err := state.writeStdin(ctx, data)
+	state.unlockStdin()
 	if err == nil {
 		return n, nil
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() != nil {
+		return n, ctx.Err()
 	}
 	if state.Exited() {
 		return n, ErrExited
@@ -958,17 +1025,34 @@ func (t *Tracker) WriteInput(ctx context.Context, processID string, data []byte)
 		// reap has not recorded an exit: the process runs, or reap still
 		// waits for its output. Its stdin takes no input either way, and
 		// later writes fail at once instead of waiting again.
-		state.stdinMu.Lock()
+		_ = state.lockStdin(context.Background())
 		state.stdinClosed = true
-		state.stdinMu.Unlock()
+		state.unlockStdin()
 		return n, ErrStdinClosed
 	default:
 		return n, err
 	}
 }
 
+// eotWaitTimeout bounds how long CloseInput waits for room in the terminal
+// input queue of a PTY to deliver EOT, below reapWaitTimeout (WF-30).
+const eotWaitTimeout = reapWaitTimeout / 2
+
 // CloseInput closes the stdin of a process, delivering EOF. It is idempotent.
+// On a PTY whose terminal input queue stays full for eotWaitTimeout, it
+// returns an error that wraps context.DeadlineExceeded and leaves stdin
+// open, so that a later CloseInput can deliver EOT.
 func (t *Tracker) CloseInput(processID string) error {
+	return t.CloseInputContext(context.Background(), processID)
+}
+
+// CloseInputContext closes the stdin of a process, delivering EOF, while
+// honoring ctx while waiting for the stdin token or for room in a PTY's
+// terminal input queue (WF-30). It is idempotent. On a PTY whose terminal
+// input queue stays full for eotWaitTimeout while ctx remains active, it
+// returns an error that wraps context.DeadlineExceeded and leaves stdin open,
+// so that a later CloseInputContext can deliver EOT.
+func (t *Tracker) CloseInputContext(ctx context.Context, processID string) error {
 	state, err := t.Get(processID)
 	if err != nil {
 		return err
@@ -976,19 +1060,35 @@ func (t *Tracker) CloseInput(processID string) error {
 	if state.stdin == nil {
 		return ErrNoStdin
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	state.stdinMu.Lock()
-	defer state.stdinMu.Unlock()
+	if err := state.lockStdin(ctx); err != nil {
+		return err
+	}
+	defer state.unlockStdin()
 	if state.stdinClosed {
 		return nil
 	}
-	state.stdinClosed = true
 	if state.ptmx != nil {
 		// On a PTY, ptmx is shared with output reading and Resize; deliver
-		// EOT (Ctrl-D) rather than closing the master fd prematurely.
-		_, _ = state.ptmx.Write([]byte{0x04})
+		// EOT (Ctrl-D) rather than closing the master fd prematurely. A
+		// process that reads none of its input can keep the queue full.
+		eotCtx, cancel := context.WithTimeout(ctx, eotWaitTimeout)
+		defer cancel()
+		if _, err := state.writeStdin(eotCtx, []byte{0x04}); errors.Is(err, os.ErrDeadlineExceeded) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("delivering EOT: the terminal input queue stayed full for %v: %w", eotWaitTimeout, context.DeadlineExceeded)
+		}
+		// As before WF-30, another error (reap closed ptmx) marks stdin
+		// closed.
+		state.stdinClosed = true
 		return nil
 	}
+	state.stdinClosed = true
 	if err := state.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 		return fmt.Errorf("closing stdin: %w", err)
 	}
@@ -1057,41 +1157,50 @@ func (t *Tracker) prunerLoop() {
 	}
 }
 
-// pruneExpired cleans up exited processes older than RetentionPeriod and
-// trims history beyond MaxRetainedProcesses, oldest first.
+// pruneExpired cleans up exited processes older than RetentionPeriod.
 func (t *Tracker) pruneExpired() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	type exitedEntry struct {
-		state      *ProcessState
-		recordedAt time.Time
+	if t.config.RetentionPeriod <= 0 {
+		return
 	}
 	now := time.Now()
-	var exited []exitedEntry
 	for _, state := range t.processes {
 		state.mu.RLock()
 		done := state.State == ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED
 		recordedAt := state.recordedAt
-		if recordedAt.IsZero() {
-			recordedAt = state.FinishedAt
-		}
 		state.mu.RUnlock()
-		if !done {
-			continue
-		}
-		if t.config.RetentionPeriod > 0 && now.Sub(recordedAt) > t.config.RetentionPeriod {
+		if done && now.Sub(recordedAt) > t.config.RetentionPeriod {
 			t.forget(state)
-			continue
 		}
-		exited = append(exited, exitedEntry{state: state, recordedAt: recordedAt})
 	}
+}
 
-	if t.config.MaxRetainedProcesses > 0 && len(exited) > t.config.MaxRetainedProcesses {
-		sort.Slice(exited, func(i, j int) bool { return exited[i].recordedAt.Before(exited[j].recordedAt) })
-		for _, entry := range exited[:len(exited)-t.config.MaxRetainedProcesses] {
-			t.forget(entry.state)
+// trimRetained forgets the exited processes beyond MaxRetainedProcesses,
+// oldest recordedAt first. reap calls it as it records each exit (WF-31).
+// Caller holds t.mu.
+func (t *Tracker) trimRetained() {
+	if t.config.MaxRetainedProcesses <= 0 {
+		return
+	}
+	var exited []*ProcessState
+	for _, state := range t.processes {
+		if state.Exited() {
+			exited = append(exited, state)
 		}
+	}
+	if len(exited) <= t.config.MaxRetainedProcesses {
+		return
+	}
+	recordedAt := func(p *ProcessState) time.Time {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		return p.recordedAt
+	}
+	sort.Slice(exited, func(i, j int) bool { return recordedAt(exited[i]).Before(recordedAt(exited[j])) })
+	for _, state := range exited[:len(exited)-t.config.MaxRetainedProcesses] {
+		t.forget(state)
 	}
 }
 

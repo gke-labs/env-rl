@@ -173,6 +173,20 @@ func TestCA7PolicyFileValidation(t *testing.T) {
 		"atespace pattern":         "bindings: [{members: [token:static], atespaces: ['team-*']}]\n",
 		"not YAML":                 "bindings: [\n",
 	}
+	// CA-81: members that name every trust domain, or no principal.
+	ca81Invalid := map[string]string{
+		"mtls star after scheme":   "bindings: [{members: ['mtls:spiffe://*'], atespaces: [a]}]\n",
+		"mtls no path":             "bindings: [{members: ['mtls:spiffe://td'], atespaces: [a]}]\n",
+		"mtls upper trust domain":  "bindings: [{members: ['mtls:spiffe://TD/a'], atespaces: [a]}]\n",
+		"mtls star after colon":    "bindings: [{members: ['mtls:spiffe://td:*'], atespaces: [a]}]\n",
+		"mtls dot-dot segment":     "bindings: [{members: ['mtls:spiffe://td/../*'], atespaces: [a]}]\n",
+		"oidc bad provider name":   "bindings: [{members: ['oidc:a b:x'], atespaces: [a]}]\n",
+		"oidc control byte in sub": "bindings: [{members: [\"oidc:c:a\\tb\"], atespaces: [a]}]\n",
+		"oidc DEL in sub":          "bindings: [{members: [\"oidc:c:a\\x7fb\"], atespaces: [a]}]\n",
+	}
+	for name, v := range ca81Invalid {
+		invalid[name] = v
+	}
 	for name, v := range invalid {
 		if _, err := parseAuthzPolicy([]byte(v)); err == nil {
 			t.Errorf("%s: parseAuthzPolicy(%q) = nil, want an error", name, v)
@@ -195,6 +209,12 @@ func TestCA7PolicyFileValidation(t *testing.T) {
 	writePolicy(t, path, invalid["star alone"])
 	if _, err := NewAuthorizer(path, t.Logf); err == nil {
 		t.Error("NewAuthorizer of an invalid file = nil error")
+	}
+	for name, v := range ca81Invalid {
+		writePolicy(t, path, v)
+		if _, err := NewAuthorizer(path, t.Logf); err == nil {
+			t.Errorf("%s: NewAuthorizer = nil error", name)
+		}
 	}
 }
 
