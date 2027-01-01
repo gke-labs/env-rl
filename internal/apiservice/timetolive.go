@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -302,11 +303,31 @@ func (s *Server) setDeadline(ctx context.Context, actor *ateapipb.Actor, existin
 	}
 }
 
-// deleteEnvironment is the delete of DeleteEnvironment and of the deadline
-// sweep: the actor, then its object. uid, when not empty, is the
-// precondition of the actor's delete: the sweep sends the uid of the object
-// it read, and a caller's delete sends none. record is the object of the
-// environment as the caller read it, when hasRecord is set.
+const (
+	// Bounded exponential backoff for transient DeleteActor Aborted lease
+	// conflicts on explicit caller DeleteEnvironment calls when a stored UID
+	// precondition is available (AE-47). Five attempts give 7.5 s cumulative
+	// backoff sleep (500ms, 1s, 2s, 4s) for short transient conflicts without
+	// acting as a wall-clock deadline.
+	deleteLeaseRetryAttempts = 5
+	deleteLeaseRetryBase     = 500 * time.Millisecond
+	deleteLeaseRetryMax      = 4 * time.Second
+)
+
+// isDeleteLeaseConflict reports whether err is a transient Substrate
+// DeleteActor gRPC Aborted lease-conflict error (never a UID mismatch).
+func isDeleteLeaseConflict(err error) bool {
+	if status.Code(err) != codes.Aborted {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "lease conflict") ||
+		strings.Contains(msg, "another operation is in progress")
+}
+
+// deleteEnvironment performs one DeleteWithUID call and local cleanup.
+// Deadline sweeps use this directly (sweeps already retry Aborted on the next
+// sweep after a fresh Store.Read deadline check, avoiding any TTL-renewal race).
 func (s *Server) deleteEnvironment(ctx context.Context, atespace, id, uid string, record envstore.Record, hasRecord bool) error {
 	if err := s.client.DeleteWithUID(ctx, atespace, id, uid); err != nil {
 		return err
@@ -317,6 +338,48 @@ func (s *Server) deleteEnvironment(ctx context.Context, atespace, id, uid string
 	s.finishCreate(atespace, id, telemetry.ReadyStatusDeleted)
 	if hasRecord {
 		s.deleteObject(ctx, record)
+	}
+	return nil
+}
+
+// deleteEnvironmentWithLeaseRetry handles explicit caller DeleteEnvironment
+// (AE-47): attempt 1 preserves the existing name-only contract (uid == "") so
+// a stale informer record never blocks a first-try delete. Only when attempt 1
+// fails with a transient Aborted lease conflict AND a pre-read stored UID is
+// available (retryUID != "") does it retry with DeleteWithUID pinned to
+// retryUID, protecting any replacement actor created under the same name.
+func (s *Server) deleteEnvironmentWithLeaseRetry(ctx context.Context, atespace, id, retryUID string, record envstore.Record, hasRecord bool) error {
+	maxAttempts := 1
+	if retryUID != "" {
+		maxAttempts = deleteLeaseRetryAttempts
+	}
+	delay := deleteLeaseRetryBase
+	for attempt := range maxAttempts {
+		uid := ""
+		if attempt > 0 {
+			uid = retryUID
+		}
+		err := s.deleteEnvironment(ctx, atespace, id, uid, record, hasRecord)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		if attempt+1 >= maxAttempts || !isDeleteLeaseConflict(err) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return status.FromContextError(ctx.Err()).Err()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		delay = min(delay*2, deleteLeaseRetryMax)
 	}
 	return nil
 }

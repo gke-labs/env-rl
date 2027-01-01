@@ -1332,9 +1332,14 @@ func (s *Server) DeleteEnvironment(ctx context.Context, req *ateenvv1alpha.Delet
 		}
 	}
 
-	// A caller's delete names the environment by its id and sends no uid
-	// precondition; the deadline sweep, on the same path, sends one.
-	if err := s.deleteEnvironment(ctx, atespace, req.GetId(), "", record, hasRecord); err != nil {
+	// AE-47: attempt 1 preserves the existing name-only delete contract; only
+	// retries on transient Aborted lease conflicts are pinned to the pre-read
+	// stored UID (falling back to 1 attempt when no UID is stored).
+	retryUID := ""
+	if hasRecord && record.UID != "" {
+		retryUID = record.UID
+	}
+	if err := s.deleteEnvironmentWithLeaseRetry(ctx, atespace, req.GetId(), retryUID, record, hasRecord); err != nil {
 		return nil, toGRPCError(err)
 	}
 
