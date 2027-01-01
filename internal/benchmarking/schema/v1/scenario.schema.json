@@ -141,6 +141,8 @@
         "dataset": { "type": "string" },
         "dataset_path": { "type": "string" },
         "trajectory": { "type": "string" },
+        "trajectories_dir": { "type": "string", "minLength": 1 },
+        "schedule_path": { "type": "string", "minLength": 1 },
         "image_prefix": { "type": "string" },
         "park": {
           "type": "string",

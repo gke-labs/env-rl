@@ -115,30 +115,15 @@ type StepRolloutBreakdown struct {
 
 // StepInterference summarizes per-step cross-job contention when multiple jobs
 // execute concurrently against the same SUT.
-type StepInterference struct {
-	Step            int                `json:"step"`
-	ActiveJobs      int                `json:"active_jobs"`
-	TotalTasks      int                `json:"total_tasks"`
-	CreateP50MS     float64            `json:"create_p50_ms,omitempty"`
-	CreateP95MS     float64            `json:"create_p95_ms,omitempty"`
-	SlotWaitP50MS   float64            `json:"slot_wait_p50_ms,omitempty"`
-	SlotWaitP95MS   float64            `json:"slot_wait_p95_ms,omitempty"`
-	PerJobTasks     map[string]int     `json:"per_job_tasks,omitempty"`
-	PerJobTTFIP50MS map[string]float64 `json:"per_job_ttfi_p50_ms,omitempty"`
-}
+type StepInterference = schema.StepInterference
+
+// InterferenceBucket summarizes operation latencies grouped by the number of
+// concurrently active jobs ("1", "2", "3+").
+type InterferenceBucket = schema.InterferenceBucket
 
 // InterferenceSummary quantifies cross-job contention and tail-latency
 // amplification across concurrent jobs in a multi-job scenario.
-type InterferenceSummary struct {
-	ActiveJobs         int                `json:"active_jobs"`
-	OverlappingSteps   int                `json:"overlapping_steps"`
-	OverlapWindowCount int                `json:"overlap_window_count,omitempty"`
-	SlotWaitP50MS      float64            `json:"slot_wait_p50_ms,omitempty"`
-	SlotWaitP95MS      float64            `json:"slot_wait_p95_ms,omitempty"`
-	SlotWaitMaxMS      float64            `json:"slot_wait_max_ms,omitempty"`
-	TTFISpreadRatio    float64            `json:"ttfi_spread_ratio,omitempty"`
-	Steps              []StepInterference `json:"steps,omitempty"`
-}
+type InterferenceSummary = schema.InterferenceSummary
 
 // HeadlineBaseline summarizes the published baseline at a scale rung (TTFI and
 // its client-boundary sub-phases, peak/sustained acquisition throughput, and
@@ -505,6 +490,12 @@ type jobAccum struct {
 	rewarded int
 	steps    map[int]int
 	ttfi     []float64
+	wake     []float64
+	ops      int
+	errCount int
+	runMS    float64
+	minStart time.Time
+	maxEnd   time.Time
 	faults   *faultTracker
 }
 
@@ -552,61 +543,63 @@ func maxFloat64(xs []float64) float64 {
 // Builder folds a stream of events into a Report without materializing the full
 // event slice in memory.
 type Builder struct {
-	rep                Report
-	durs               map[statKey][]float64
-	sizes              map[statKey][]float64
-	sizeRates          map[statKey][]float64
-	failed             map[statKey]int
-	retried            map[statKey]int
-	unresolved         map[string]string
-	order              []statKey
-	steps              map[int]*StepStat
-	wakes              map[int][]float64
-	barriers           map[int][]float64
-	parks              map[int][]float64
-	lives              map[int][]float64
-	runs               []float64
-	labels             labelUnion
-	errs               map[string]int
-	stepRollouts       map[int][]taskRolloutSample
-	stepThinkPool      map[int][]float64
-	customMetrics      map[string][]float64
-	jobs               map[string]*jobAccum
-	jobRunWS           map[string]wsSnapshot
-	stepJobBarrierWS   map[int]map[string]wsSnapshot
-	slotWaits          []float64
-	stepSlotWaits      map[int][]float64
-	stepCreates        map[int][]float64
-	stepJobTasks       map[int]map[string]int
-	stepJobTTFI        map[int]map[string][]float64
-	sources            map[string]int
-	claimTimes         []time.Time
-	createTimes        []time.Time
-	minEventStart      time.Time
-	maxEventEnd        time.Time
-	trainerStepMetrics map[int]map[string]float64
-	trainerStepDurMS   map[int]float64
-	distinctImages     map[string]bool
-	distinctInstances  map[string]bool
-	distinctEnvs       map[string]bool
-	runTags            map[string]string
-	jobRunTags         map[string]map[string]string
-	envState           map[string]string
-	stepActiveEnvs     map[int]map[string]bool
-	stepPausedEnvs     map[int]map[string]bool
-	stepTaskIntervals  map[int][][2]time.Time
-	stepCreated        map[int]int
-	stepReused         map[int]int
-	stepRetired        map[int]int
-	stepCacheHits      map[int]int
-	stepCacheMisses    map[int]int
-	stepInferredHits   map[int]int
-	stepInferredMisses map[int]int
-	peakActiveEnvs     int
-	peakPausedEnvs     int
-	curActiveEnvs      int
-	curPausedEnvs      int
-	faults             *faultTracker
+	rep                 Report
+	durs                map[statKey][]float64
+	sizes               map[statKey][]float64
+	sizeRates           map[statKey][]float64
+	failed              map[statKey]int
+	retried             map[statKey]int
+	unresolved          map[string]string
+	order               []statKey
+	steps               map[int]*StepStat
+	wakes               map[int][]float64
+	barriers            map[int][]float64
+	parks               map[int][]float64
+	lives               map[int][]float64
+	runs                []float64
+	labels              labelUnion
+	errs                map[string]int
+	stepRollouts        map[int][]taskRolloutSample
+	stepThinkPool       map[int][]float64
+	customMetrics       map[string][]float64
+	jobs                map[string]*jobAccum
+	jobRunWS            map[string]wsSnapshot
+	stepJobBarrierWS    map[int]map[string]wsSnapshot
+	slotWaits           []float64
+	stepSlotWaits       map[int][]float64
+	stepCreates         map[int][]float64
+	stepJobTasks        map[int]map[string]int
+	stepJobTTFI         map[int]map[string][]float64
+	jobTimeWindow       map[string][2]time.Time
+	interferenceSamples []interferenceSample
+	sources             map[string]int
+	claimTimes          []time.Time
+	createTimes         []time.Time
+	minEventStart       time.Time
+	maxEventEnd         time.Time
+	trainerStepMetrics  map[int]map[string]float64
+	trainerStepDurMS    map[int]float64
+	distinctImages      map[string]bool
+	distinctInstances   map[string]bool
+	distinctEnvs        map[string]bool
+	runTags             map[string]string
+	jobRunTags          map[string]map[string]string
+	envState            map[string]string
+	stepActiveEnvs      map[int]map[string]bool
+	stepPausedEnvs      map[int]map[string]bool
+	stepTaskIntervals   map[int][][2]time.Time
+	stepCreated         map[int]int
+	stepReused          map[int]int
+	stepRetired         map[int]int
+	stepCacheHits       map[int]int
+	stepCacheMisses     map[int]int
+	stepInferredHits    map[int]int
+	stepInferredMisses  map[int]int
+	peakActiveEnvs      int
+	peakPausedEnvs      int
+	curActiveEnvs       int
+	curPausedEnvs       int
+	faults              *faultTracker
 }
 
 // NewBuilder returns a streaming report Builder.
@@ -635,6 +628,7 @@ func NewBuilder() *Builder {
 		stepCreates:        map[int][]float64{},
 		stepJobTasks:       map[int]map[string]int{},
 		stepJobTTFI:        map[int]map[string][]float64{},
+		jobTimeWindow:      map[string][2]time.Time{},
 		sources:            map[string]int{},
 		trainerStepMetrics: map[int]map[string]float64{},
 		trainerStepDurMS:   map[int]float64{},
@@ -790,6 +784,25 @@ func (b *Builder) Add(e Event) {
 		}
 	}
 	ja := b.ensureJob(e.Job)
+	if ja != nil {
+		if !e.Time.IsZero() && e.Event != EventReap {
+			evStart := e.Time
+			if e.DurMS > 0 {
+				evStart = e.Time.Add(-time.Duration(e.DurMS * float64(time.Millisecond)))
+			}
+			if ja.minStart.IsZero() || evStart.Before(ja.minStart) {
+				ja.minStart = evStart
+			}
+			if ja.maxEnd.IsZero() || e.Time.After(ja.maxEnd) {
+				ja.maxEnd = e.Time
+			}
+		}
+		switch e.Event {
+		case EventRun, EventBarrier, EventPark, EventPrewarm, EventReap, EventThink:
+		default:
+			ja.ops++
+		}
+	}
 	if b.faults == nil {
 		b.faults = newFaultTracker()
 	}
@@ -858,6 +871,7 @@ func (b *Builder) Add(e Event) {
 				b.createTimes = append(b.createTimes, e.Time)
 			}
 			b.stepCreates[stepKey] = append(b.stepCreates[stepKey], e.DurMS)
+			b.recordInterferenceSample(e.Time, stepKey, "create", e.DurMS)
 		}
 	case EventDelete:
 		if e.OK {
@@ -883,12 +897,14 @@ func (b *Builder) Add(e Event) {
 				stepKey = 1
 			}
 			b.stepCreates[stepKey] = append(b.stepCreates[stepKey], e.DurMS)
+			b.recordInterferenceSample(e.Time, stepKey, "create", e.DurMS)
 			if ja != nil {
 				ja.ttfi = append(ja.ttfi, e.DurMS)
 				if b.stepJobTTFI[stepKey] == nil {
 					b.stepJobTTFI[stepKey] = map[string][]float64{}
 				}
 				b.stepJobTTFI[stepKey][e.Job] = append(b.stepJobTTFI[stepKey][e.Job], e.DurMS)
+				b.recordInterferenceSample(e.Time, stepKey, "ttfi", e.DurMS)
 			}
 		}
 	case EventTTFI:
@@ -905,6 +921,7 @@ func (b *Builder) Add(e Event) {
 				b.stepJobTTFI[stepKey] = map[string][]float64{}
 			}
 			b.stepJobTTFI[stepKey][e.Job] = append(b.stepJobTTFI[stepKey][e.Job], e.DurMS)
+			b.recordInterferenceSample(e.Time, stepKey, "ttfi", e.DurMS)
 		}
 	}
 
@@ -915,6 +932,17 @@ func (b *Builder) Add(e Event) {
 			stepKey = 1
 		}
 		b.stepSlotWaits[stepKey] = append(b.stepSlotWaits[stepKey], e.SlotWaitMS)
+		b.recordInterferenceSample(e.Time, stepKey, "slot_wait", e.SlotWaitMS)
+	}
+	if e.Job != "" && !e.Time.IsZero() {
+		win := b.jobTimeWindow[e.Job]
+		if win[0].IsZero() || e.Time.Before(win[0]) {
+			win[0] = e.Time
+		}
+		if win[1].IsZero() || e.Time.After(win[1]) {
+			win[1] = e.Time
+		}
+		b.jobTimeWindow[e.Job] = win
 	}
 
 	k := statKey{e.Event, ""}
@@ -971,6 +999,9 @@ func (b *Builder) Add(e Event) {
 		if e.Err != "" {
 			b.errs[e.Err]++
 		}
+		if ja != nil {
+			ja.errCount++
+		}
 	}
 	switch e.Event {
 	case EventRun:
@@ -987,6 +1018,9 @@ func (b *Builder) Add(e Event) {
 		}
 		b.runs = append(b.runs, e.DurMS)
 		b.rep.RunMS = e.DurMS
+		if ja != nil && e.DurMS > 0 {
+			ja.runMS = e.DurMS
+		}
 		b.labels.add(e.Labels)
 		b.rep.WorkingSetHits = e.WorkingSetHits
 		b.rep.WorkingSetMisses = e.WorkingSetMisses
@@ -1141,6 +1175,9 @@ func (b *Builder) Add(e Event) {
 			b.wakes[e.Step] = append(b.wakes[e.Step], e.DurMS)
 			if e.Step > 0 && e.Phase != PhaseSnapshotWake {
 				b.stepReused[e.Step]++
+			}
+			if ja != nil {
+				ja.wake = append(ja.wake, e.DurMS)
 			}
 		}
 	}
@@ -1473,11 +1510,23 @@ func (b *Builder) Finish() *Report {
 			if ja.faults != nil {
 				js.FaultClassification = ja.faults.Finish()
 			}
-			if len(ja.ttfi) > 0 {
-				js.Metrics = map[string]schema.MetricSummary{
-					"ttfi_ms": makeMetricSummary(ja.ttfi, "ms"),
-				}
+			metrics := map[string]schema.MetricSummary{
+				"error_count": SingleScalarSummary(float64(ja.errCount), "errors"),
 			}
+			if len(ja.ttfi) > 0 {
+				metrics["ttfi_ms"] = makeMetricSummary(ja.ttfi, "ms")
+			}
+			if len(ja.wake) > 0 {
+				metrics["wake_ms"] = makeMetricSummary(ja.wake, "ms")
+			}
+			durMS := ja.runMS
+			if durMS <= 0 && !ja.minStart.IsZero() && !ja.maxEnd.IsZero() && ja.maxEnd.After(ja.minStart) {
+				durMS = float64(ja.maxEnd.Sub(ja.minStart).Milliseconds())
+			}
+			if durMS > 0 && ja.ops > 0 {
+				metrics["ops_per_s"] = SingleScalarSummary(round2(float64(ja.ops)/(durMS/1000.0)), "ops/s")
+			}
+			js.Metrics = metrics
 			rep.Jobs[jobName] = js
 			stepCopy := make(map[int]int, len(ja.steps))
 			for stNum, cnt := range ja.steps {
@@ -2931,7 +2980,97 @@ func (b *Builder) buildInterferenceSummary() *InterferenceSummary {
 		}
 		sum.Steps = append(sum.Steps, si)
 	}
+
+	if len(b.interferenceSamples) > 0 {
+		type bucketAccum struct {
+			count     int
+			creates   []float64
+			ttfi      []float64
+			slotWaits []float64
+		}
+		accums := map[string]*bucketAccum{}
+		for _, smp := range b.interferenceSamples {
+			active := 0
+			if !smp.ts.IsZero() && len(b.jobTimeWindow) > 0 {
+				for _, win := range b.jobTimeWindow {
+					if !win[0].IsZero() && !smp.ts.Before(win[0]) && !smp.ts.After(win[1]) {
+						active++
+					}
+				}
+			}
+			if active == 0 {
+				active = len(b.stepJobTasks[smp.step])
+			}
+			if active < 1 {
+				active = 1
+			}
+			key := "1"
+			if active == 2 {
+				key = "2"
+			} else if active >= 3 {
+				key = "3+"
+			}
+			ba := accums[key]
+			if ba == nil {
+				ba = &bucketAccum{}
+				accums[key] = ba
+			}
+			ba.count++
+			switch smp.kind {
+			case "create":
+				ba.creates = append(ba.creates, smp.valMS)
+			case "ttfi":
+				ba.ttfi = append(ba.ttfi, smp.valMS)
+			case "slot_wait":
+				ba.slotWaits = append(ba.slotWaits, smp.valMS)
+			}
+		}
+		sum.Buckets = make(map[string]InterferenceBucket, len(accums))
+		for key, ba := range accums {
+			bucket := InterferenceBucket{
+				ActiveJobs: key,
+				Count:      ba.count,
+			}
+			if len(ba.creates) > 0 {
+				cp := append([]float64(nil), ba.creates...)
+				sort.Float64s(cp)
+				bucket.CreateP50MS = round1(percentile(cp, 0.50))
+				bucket.CreateP95MS = round1(percentile(cp, 0.95))
+			}
+			if len(ba.ttfi) > 0 {
+				cp := append([]float64(nil), ba.ttfi...)
+				sort.Float64s(cp)
+				bucket.TTFIP50MS = round1(percentile(cp, 0.50))
+				bucket.TTFIP95MS = round1(percentile(cp, 0.95))
+				bucket.TTFIMaxMS = round1(cp[len(cp)-1])
+			}
+			if len(ba.slotWaits) > 0 {
+				cp := append([]float64(nil), ba.slotWaits...)
+				sort.Float64s(cp)
+				bucket.SlotWaitP50MS = round1(percentile(cp, 0.50))
+				bucket.SlotWaitP95MS = round1(percentile(cp, 0.95))
+			}
+			sum.Buckets[key] = bucket
+		}
+	}
+
 	return sum
+}
+
+type interferenceSample struct {
+	ts    time.Time
+	step  int
+	kind  string
+	valMS float64
+}
+
+func (b *Builder) recordInterferenceSample(ts time.Time, step int, kind string, valMS float64) {
+	b.interferenceSamples = append(b.interferenceSamples, interferenceSample{
+		ts:    ts,
+		step:  step,
+		kind:  kind,
+		valMS: valMS,
+	})
 }
 
 // SummarizeFiles merges multiple JSONL event shard files in a single streaming
@@ -2967,6 +3106,26 @@ func SummarizeGlob(pattern string) (*Report, error) {
 	}
 	if len(matches) == 0 {
 		return nil, fmt.Errorf("no event files matched glob %q", pattern)
+	}
+	return SummarizeFiles(matches)
+}
+
+// SummarizeDir merges all JSONL event shards under dir/events/*.jsonl (or
+// falls back to dir/events.jsonl when no shards are present) in a single
+// streaming Builder pass.
+func SummarizeDir(dir string) (*Report, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "events", "*.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("glob events in %q: %w", dir, err)
+	}
+	if len(matches) == 0 {
+		fallback := filepath.Join(dir, "events.jsonl")
+		if info, statErr := os.Stat(fallback); statErr == nil && !info.IsDir() {
+			matches = []string{fallback}
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no event files found in %q", dir)
 	}
 	return SummarizeFiles(matches)
 }
@@ -3171,6 +3330,38 @@ func (rep *Report) WriteText(w io.Writer) {
 		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%.0f\t%.0f\t%.0f\n", s.Event, s.Name, s.Count, s.Failed, s.Retried, s.P50MS, s.P95MS, s.MaxMS)
 	}
 	tw.Flush()
+	if len(rep.Jobs) > 0 {
+		fmt.Fprintln(w)
+		tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "job\ttasks\trewarded\tfailed\terrors\tttfi_p50_ms\twake_p50_ms\tops_per_s")
+		jobNames := make([]string, 0, len(rep.Jobs))
+		for jn := range rep.Jobs {
+			jobNames = append(jobNames, jn)
+		}
+		sort.Strings(jobNames)
+		for _, jn := range jobNames {
+			js := rep.Jobs[jn]
+			ttfiP50 := "-"
+			if m, ok := js.Metrics["ttfi_ms"]; ok && m.Count > 0 {
+				ttfiP50 = fmt.Sprintf("%.0f", m.P50)
+			}
+			wakeP50 := "-"
+			if m, ok := js.Metrics["wake_ms"]; ok && m.Count > 0 {
+				wakeP50 = fmt.Sprintf("%.0f", m.P50)
+			}
+			opsPerS := "-"
+			if m, ok := js.Metrics["ops_per_s"]; ok && m.Count > 0 {
+				opsPerS = fmt.Sprintf("%.2f", m.P50)
+			}
+			errCount := 0
+			if m, ok := js.Metrics["error_count"]; ok && m.Count > 0 {
+				errCount = int(m.Sum)
+			}
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
+				jn, js.Tasks, js.Rewarded, js.Failed, errCount, ttfiP50, wakeP50, opsPerS)
+		}
+		tw.Flush()
+	}
 	if len(rep.Steps) > 0 {
 		fmt.Fprintln(w)
 		tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
@@ -3308,6 +3499,40 @@ func (rep *Report) WriteMarkdown(w io.Writer) {
 	}
 
 	writeFaultClassificationMarkdown(w, rep.FaultClassification)
+
+	if len(rep.Jobs) > 0 {
+		fmt.Fprintln(w, "\n## Per-Job Breakdown")
+		fmt.Fprintln(w, "| Job | Tasks | Rewarded | Failed | Errors | TTFI P50 (ms) | TTFI P95 (ms) | Wake P50 (ms) | Wake P95 (ms) | Ops/s |")
+		fmt.Fprintln(w, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+		jobNames := make([]string, 0, len(rep.Jobs))
+		for jn := range rep.Jobs {
+			jobNames = append(jobNames, jn)
+		}
+		sort.Strings(jobNames)
+		for _, jn := range jobNames {
+			js := rep.Jobs[jn]
+			ttfiP50, ttfiP95 := "-", "-"
+			if m, ok := js.Metrics["ttfi_ms"]; ok && m.Count > 0 {
+				ttfiP50 = fmt.Sprintf("%.1f", m.P50)
+				ttfiP95 = fmt.Sprintf("%.1f", m.P95)
+			}
+			wakeP50, wakeP95 := "-", "-"
+			if m, ok := js.Metrics["wake_ms"]; ok && m.Count > 0 {
+				wakeP50 = fmt.Sprintf("%.1f", m.P50)
+				wakeP95 = fmt.Sprintf("%.1f", m.P95)
+			}
+			opsPerS := "-"
+			if m, ok := js.Metrics["ops_per_s"]; ok && m.Count > 0 {
+				opsPerS = fmt.Sprintf("%.2f", m.P50)
+			}
+			errCount := 0
+			if m, ok := js.Metrics["error_count"]; ok && m.Count > 0 {
+				errCount = int(m.Sum)
+			}
+			fmt.Fprintf(w, "| %s | %d | %d | %d | %d | %s | %s | %s | %s | %s |\n",
+				jn, js.Tasks, js.Rewarded, js.Failed, errCount, ttfiP50, ttfiP95, wakeP50, wakeP95, opsPerS)
+		}
+	}
 
 	if rep.ScopeEnabled(schema.ScopeRL) && len(rep.RolloutBreakdown) > 0 {
 		fmt.Fprintln(w, "\n## Per-Step Rollout Decomposition")

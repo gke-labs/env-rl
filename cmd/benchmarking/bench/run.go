@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +56,9 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	k8sCollect := fs.Bool("k8s", false, "With -snapshot-interval: collect Kubernetes/Substrate telemetry in each sample.")
 	promURL := fs.String("prom-url", "", "With -snapshot-interval: Prometheus HTTP base URL to scrape in each sample.")
 	atespace := fs.String("atespace", "ate-env", "With -snapshot-interval -k8s: Substrate atespace.")
+	endpoint := fs.String("endpoint", "", "Optional ate-env-api gRPC endpoint (falls back to sut.endpoint or sut.server_addr; when empty, uses local mock client).")
+	authToken := fs.String("auth-token", "", "Optional bearer token for ate-env-api (falls back to $ENV_AUTH_TOKEN).")
+	insecure := fs.Bool("insecure", false, "Allow insecure TLS (skip certificate verification) or plaintext gRPC for ate-env-api.")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -96,6 +101,13 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 		insts = swebench.SyntheticInstances(16, "")
 	}
 
+	ctx := context.Background()
+	for i := range scen.Jobs {
+		if err := job.StageJobInputs(ctx, targetDir, &scen.Jobs[i], nil); err != nil {
+			return err
+		}
+	}
+
 	sched, err := job.GenerateSchedule(&scen, insts)
 	if err != nil {
 		return err
@@ -107,7 +119,6 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("-overlay: %w", err)
 		}
 	}
-	ctx := context.Background()
 
 	// Sample cluster telemetry for the whole job window so the rolled-up
 	// measurements reflect active sandboxes, not the idle cluster left after
@@ -146,12 +157,23 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	resolvedEndpoint := resolveRunEndpoint(*endpoint, &scen)
+	resolvedToken := strings.TrimSpace(*authToken)
+	if resolvedToken == "" {
+		resolvedToken = strings.TrimSpace(os.Getenv("ENV_AUTH_TOKEN"))
+	}
+	runOpts := scenarioRunOptions{
+		endpoint:  resolvedEndpoint,
+		authToken: resolvedToken,
+		insecure:  *insecure,
+	}
+
 	if len(overlays) <= 1 {
 		ovName := ""
 		if len(overlays) == 1 {
 			ovName = overlays[0]
 		}
-		if _, err := executeScenarioRunWithSampler(ctx, &scen, sched, ovName, *runID, *cluster, targetDir, startSampler, stderr); err != nil {
+		if _, err := executeScenarioRunWithOptions(ctx, &scen, sched, ovName, *runID, *cluster, targetDir, startSampler, runOpts, stderr); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "completed benchmark run in %s\n", targetDir)
@@ -167,11 +189,11 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	}
 	dirA := filepath.Join(targetDir, nameA)
 	dirB := filepath.Join(targetDir, nameB)
-	repA, err := executeScenarioRunWithSampler(ctx, &scen, sched, nameA, *runID+"-a", *cluster, dirA, startSampler, stderr)
+	repA, err := executeScenarioRunWithOptions(ctx, &scen, sched, nameA, *runID+"-a", *cluster, dirA, startSampler, runOpts, stderr)
 	if err != nil {
 		return fmt.Errorf("run overlay %s: %w", nameA, err)
 	}
-	repB, err := executeScenarioRunWithSampler(ctx, &scen, sched, nameB, *runID+"-b", *cluster, dirB, startSampler, stderr)
+	repB, err := executeScenarioRunWithOptions(ctx, &scen, sched, nameB, *runID+"-b", *cluster, dirB, startSampler, runOpts, stderr)
 	if err != nil {
 		return fmt.Errorf("run overlay %s: %w", nameB, err)
 	}
@@ -228,6 +250,27 @@ func executeScenarioRun(
 	return executeScenarioRunWithSampler(ctx, scen, sched, overlayName, runID, cluster, outDir, nil, io.Discard)
 }
 
+type scenarioRunOptions struct {
+	endpoint  string
+	authToken string
+	insecure  bool
+}
+
+func resolveRunEndpoint(flagEndpoint string, scen *schema.Scenario) string {
+	if ep := strings.TrimSpace(flagEndpoint); ep != "" {
+		return ep
+	}
+	if scen != nil {
+		if ep := strings.TrimSpace(scen.SUT.Endpoint); ep != "" {
+			return ep
+		}
+		if ep := strings.TrimSpace(scen.SUT.ServerAddr); ep != "" {
+			return ep
+		}
+	}
+	return ""
+}
+
 func executeScenarioRunWithSampler(
 	ctx context.Context,
 	scen *schema.Scenario,
@@ -237,6 +280,21 @@ func executeScenarioRunWithSampler(
 	cluster string,
 	outDir string,
 	startSampler samplerFactory,
+	stderr io.Writer,
+) (*swebench.Report, error) {
+	return executeScenarioRunWithOptions(ctx, scen, sched, overlayName, runID, cluster, outDir, startSampler, scenarioRunOptions{}, stderr)
+}
+
+func executeScenarioRunWithOptions(
+	ctx context.Context,
+	scen *schema.Scenario,
+	sched *schema.Schedule,
+	overlayName string,
+	runID string,
+	cluster string,
+	outDir string,
+	startSampler samplerFactory,
+	opts scenarioRunOptions,
 	stderr io.Writer,
 ) (*swebench.Report, error) {
 	if stderr == nil {
@@ -353,16 +411,58 @@ func executeScenarioRunWithSampler(
 	// 3. Run ScenarioRunner across all jobs (writing schedule.json and events.jsonl),
 	// sampling cluster telemetry for exactly the job window.
 	execSched := executionSchedule(sched, &runScen, resolvedOv)
+	var (
+		clientFunc func(schema.JobSpec) swebench.EnvClient
+		sleepFunc  func(context.Context, time.Duration) error
+	)
+	if opts.endpoint != "" {
+		atespace := strings.TrimSpace(runScen.SUT.Namespace)
+		if runScen.SUT.Substrate != nil && strings.TrimSpace(runScen.SUT.Substrate.Atespace) != "" {
+			atespace = strings.TrimSpace(runScen.SUT.Substrate.Atespace)
+		}
+		if atespace == "" {
+			atespace = "ate-env"
+		}
+		baseTemplate := "default-template"
+		if runScen.SUT.Substrate != nil && strings.TrimSpace(runScen.SUT.Substrate.BaseTemplate) != "" {
+			baseTemplate = strings.TrimSpace(runScen.SUT.Substrate.BaseTemplate)
+		} else if strings.TrimSpace(runScen.SUT.Template) != "" {
+			baseTemplate = strings.TrimSpace(runScen.SUT.Template)
+		}
+		var backendOpts []swebench.EnvBackendOption
+		if opts.insecure && strings.HasPrefix(opts.endpoint, "https://") {
+			backendOpts = append(backendOpts, swebench.WithTLSConfig(&tls.Config{InsecureSkipVerify: true}))
+		}
+		backend, berr := swebench.NewEnvBackend(opts.endpoint, atespace, baseTemplate, 4, opts.authToken, backendOpts...)
+		if berr != nil {
+			return nil, fmt.Errorf("connect ate-env-api %q: %w", opts.endpoint, berr)
+		}
+		defer backend.Close()
+		sharedClient := &envBackendClient{
+			backend:     backend,
+			runIDPrefix: sanitizeActorToken(runID),
+			source:      defaultSource,
+		}
+		clientFunc = func(_ schema.JobSpec) swebench.EnvClient {
+			return sharedClient
+		}
+		// Use ScenarioRunner's defaultSleep so StartOffsetMS, Step.Think, and StepPause are honored.
+		sleepFunc = nil
+	} else {
+		clientFunc = func(j schema.JobSpec) swebench.EnvClient {
+			return &localScenarioEnvClient{jobName: j.Name, source: defaultSource}
+		}
+		sleepFunc = func(_ context.Context, _ time.Duration) error { return nil }
+	}
+
 	sr := &job.ScenarioRunner{
-		RunID:    runID,
-		Scenario: &runScen,
-		Schedule: execSched,
-		OutDir:   outDir,
-		ClientFunc: func(_ schema.JobSpec) swebench.EnvClient {
-			return &localScenarioEnvClient{source: defaultSource}
-		},
-		SleepFunc: func(_ context.Context, _ time.Duration) error { return nil },
-		Warnf:     func(format string, args ...any) { fmt.Fprintf(stderr, "run: "+format+"\n", args...) },
+		RunID:      runID,
+		Scenario:   &runScen,
+		Schedule:   execSched,
+		OutDir:     outDir,
+		ClientFunc: clientFunc,
+		SleepFunc:  sleepFunc,
+		Warnf:      func(format string, args ...any) { fmt.Fprintf(stderr, "run: "+format+"\n", args...) },
 	}
 	stopSampler := func() error { return nil }
 	if startSampler != nil {
@@ -1037,8 +1137,9 @@ func compareCmd(args []string, stdout, stderr io.Writer) error {
 }
 
 type localScenarioEnvClient struct {
-	seq    atomic.Int64
-	source string
+	seq     atomic.Int64
+	jobName string
+	source  string
 }
 
 func (c *localScenarioEnvClient) Create(_ context.Context, _, _ string) (swebench.EnvHandle, error) {
@@ -1047,8 +1148,12 @@ func (c *localScenarioEnvClient) Create(_ context.Context, _, _ string) (swebenc
 	if src == "" {
 		src = string(schema.SourceWarmPool)
 	}
+	name := fmt.Sprintf("env-%d", id)
+	if c.jobName != "" {
+		name = fmt.Sprintf("%s-env-%d", c.jobName, id)
+	}
 	return swebench.EnvHandle{
-		Name:   fmt.Sprintf("env-%d", id),
+		Name:   name,
 		Source: src,
 	}, nil
 }
@@ -1070,4 +1175,113 @@ func (c *localScenarioEnvClient) Resume(_ context.Context, snapshot, _, _ string
 		Name:   "resumed-" + snapshot,
 		Source: string(schema.SourceSnapshotResume),
 	}, nil
+}
+
+type envBackendClient struct {
+	backend     *swebench.EnvBackend
+	runIDPrefix string
+	source      string
+	seq         atomic.Int64
+	sandboxes   sync.Map // envName -> swebench.Sandbox
+}
+
+func (c *envBackendClient) Create(ctx context.Context, image, instanceID string) (swebench.EnvHandle, error) {
+	seq := c.seq.Add(1)
+	id := buildActorID(c.runIDPrefix, instanceID, seq)
+	sb, err := c.backend.Create(ctx, id, image)
+	if err != nil {
+		return swebench.EnvHandle{}, err
+	}
+	c.sandboxes.Store(id, sb)
+	src := c.source
+	if src == "" {
+		src = string(schema.SourceWarmPool)
+	}
+	return swebench.EnvHandle{Name: id, Source: src}, nil
+}
+
+func (c *envBackendClient) Exec(ctx context.Context, envName, cmd string, timeout time.Duration) (swebench.ExecResult, error) {
+	sb, err := c.getOrAdopt(ctx, envName)
+	if err != nil {
+		return swebench.ExecResult{}, err
+	}
+	return sb.Run(ctx, cmd, timeout)
+}
+
+func (c *envBackendClient) Delete(ctx context.Context, envName string) error {
+	c.sandboxes.Delete(envName)
+	return c.backend.Delete(ctx, envName)
+}
+
+func (c *envBackendClient) Snapshot(ctx context.Context, envName string) (string, error) {
+	sb, err := c.getOrAdopt(ctx, envName)
+	if err != nil {
+		return "", err
+	}
+	if err := sb.Suspend(ctx); err != nil {
+		return "", err
+	}
+	return envName, nil
+}
+
+func (c *envBackendClient) Resume(ctx context.Context, snapshot, _, _ string) (swebench.EnvHandle, error) {
+	sb, err := c.backend.Adopt(ctx, snapshot)
+	if err != nil {
+		return swebench.EnvHandle{}, err
+	}
+	c.sandboxes.Store(snapshot, sb)
+	return swebench.EnvHandle{
+		Name:   snapshot,
+		Source: string(schema.SourceSnapshotResume),
+	}, nil
+}
+
+func (c *envBackendClient) getOrAdopt(ctx context.Context, envName string) (swebench.Sandbox, error) {
+	if v, ok := c.sandboxes.Load(envName); ok {
+		return v.(swebench.Sandbox), nil
+	}
+	sb, err := c.backend.Adopt(ctx, envName)
+	if err != nil {
+		return nil, err
+	}
+	c.sandboxes.Store(envName, sb)
+	return sb, nil
+}
+
+func sanitizeActorToken(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(raw) {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlnum {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func buildActorID(runPrefix, instanceID string, seq int64) string {
+	const maxActorLen = 63
+	suffix := fmt.Sprintf("-%d", seq)
+	rp := sanitizeActorToken(runPrefix)
+	if rp == "" {
+		rp = "bench"
+	}
+	inst := sanitizeActorToken(instanceID)
+	base := rp
+	if inst != "" {
+		base = rp + "-" + inst
+	}
+	maxBase := maxActorLen - len(suffix)
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], "-")
+	}
+	if base == "" {
+		base = "env"
+	}
+	return base + suffix
 }

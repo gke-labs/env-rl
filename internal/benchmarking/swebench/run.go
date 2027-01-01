@@ -16,12 +16,15 @@ package swebench
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"log/slog"
 	"math"
 	"math/rand"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -2516,6 +2519,18 @@ type EnvClient interface {
 	Resume(ctx context.Context, snapshot, image, instanceID string) (EnvHandle, error)
 }
 
+// EnvFileWriter is an optional interface an EnvClient can implement to handle
+// trajectory Write steps directly without shell fallback.
+type EnvFileWriter interface {
+	WriteFile(ctx context.Context, envName, filePath string, content []byte, mode fs.FileMode) error
+}
+
+// EnvFileReader is an optional interface an EnvClient can implement to handle
+// trajectory Read steps directly without shell fallback.
+type EnvFileReader interface {
+	ReadFile(ctx context.Context, envName, filePath string) ([]byte, error)
+}
+
 // Runner drives an open-loop or closed-loop workload against an EnvClient and
 // records events to Recorder.
 type Runner struct {
@@ -2847,6 +2862,10 @@ func (r *Runner) runScheduledTask(
 		})
 	}()
 
+	if traj := r.resolveScheduledTrajectory(st, taskNum); traj != nil && len(traj.Steps) > 0 {
+		return r.replayScheduledTrajectory(ctx, rec, jobName, worker, step, taskNum, st, handle, source, slotWaitMS, taskStart, traj)
+	}
+
 	tb0 := time.Now()
 	res, err := r.Client.Exec(ctx, handle.Name, "echo bootstrap", 30*time.Second)
 	rec.Emit(Event{
@@ -2953,5 +2972,292 @@ func (r *Runner) runScheduledTask(
 		OK:         evalOK,
 		Reward:     &reward,
 	})
+	return nil
+}
+
+func (r *Runner) resolveScheduledTrajectory(st schema.ScheduledTask, taskNum int) *Trajectory {
+	if st.Trajectory != "" && r.Config.TrajectoriesByName != nil {
+		if t := r.Config.TrajectoriesByName[st.Trajectory]; t != nil {
+			return t
+		}
+	}
+	if r.Config.Trajectory != nil {
+		return r.Config.Trajectory
+	}
+	if n := len(r.Config.Trajectories); n > 0 {
+		idx := (int(r.Config.Seed) + taskNum) % n
+		if idx < 0 {
+			idx = -idx
+		}
+		return r.Config.Trajectories[idx]
+	}
+	return nil
+}
+
+func (r *Runner) replayScheduledTrajectory(
+	ctx context.Context,
+	rec *Recorder,
+	jobName string,
+	worker string,
+	step int,
+	taskNum int,
+	st schema.ScheduledTask,
+	handle EnvHandle,
+	source string,
+	slotWaitMS float64,
+	taskStart time.Time,
+	traj *Trajectory,
+) error {
+	rendered, err := traj.Render(Instance{InstanceID: st.InstanceID, Image: st.Image})
+	if err != nil {
+		rec.Emit(Event{
+			RunID:      r.Config.RunID,
+			Job:        jobName,
+			Worker:     worker,
+			Event:      EventTask,
+			Source:     source,
+			Env:        handle.Name,
+			Instance:   st.InstanceID,
+			Image:      st.Image,
+			Step:       step,
+			Task:       taskNum,
+			DurMS:      DurMS(time.Since(taskStart)),
+			SlotWaitMS: slotWaitMS,
+			OK:         false,
+			Err:        err.Error(),
+		})
+		return err
+	}
+
+	sleepFn := r.SleepFunc
+	if sleepFn == nil {
+		sleepFn = func(ctx context.Context, d time.Duration) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(d):
+				return nil
+			}
+		}
+	}
+
+	defaultTimeout := r.Config.StepTimeout
+	if defaultTimeout <= 0 {
+		defaultTimeout = 60 * time.Second
+	}
+
+	allOK := true
+	var taskErr string
+	var rewardPtr *int
+	var totalThinkMS float64
+
+	execStep := func(s Step) (bool, string, *int) {
+		timeout := time.Duration(s.Timeout)
+		if timeout <= 0 {
+			timeout = defaultTimeout
+		}
+		ts := time.Now()
+		var (
+			stepOK  bool
+			stepErr string
+			stepRew *int
+		)
+		phase := s.Phase
+		name := s.Name
+
+		switch {
+		case s.Write != nil:
+			if phase == "" {
+				phase = "write_file"
+			}
+			if name == "" {
+				name = "write_file"
+			}
+			mode, modeErr := s.Write.FileMode()
+			if modeErr != nil {
+				stepErr = modeErr.Error()
+			} else if fw, ok := r.Client.(EnvFileWriter); ok {
+				if wErr := fw.WriteFile(ctx, handle.Name, s.Write.Path, []byte(s.Write.Content), mode); wErr != nil {
+					stepErr = wErr.Error()
+				} else {
+					stepOK = true
+				}
+			} else {
+				dir := path.Dir(s.Write.Path)
+				quotedPath := shellQuote(s.Write.Path)
+				var cmd string
+				if len(s.Write.Content) == 0 {
+					cmd = fmt.Sprintf("mkdir -p %s && : > %s", shellQuote(dir), quotedPath)
+				} else {
+					b64 := base64.StdEncoding.EncodeToString([]byte(s.Write.Content))
+					cmd = fmt.Sprintf("mkdir -p %s && printf %%s %s | base64 -d > %s", shellQuote(dir), shellQuote(b64), quotedPath)
+				}
+				if s.Write.Mode != "" {
+					cmd += " && chmod " + shellQuote(s.Write.Mode) + " " + quotedPath
+				}
+				res, wErr := r.Client.Exec(ctx, handle.Name, cmd, timeout)
+				if wErr != nil {
+					stepErr = wErr.Error()
+				} else if res.ExitCode != 0 {
+					stepErr = fmt.Sprintf("write_file exit %d", res.ExitCode)
+				} else {
+					stepOK = true
+				}
+			}
+		case s.Read != nil:
+			if phase == "" {
+				phase = "read_file"
+			}
+			if name == "" {
+				name = "read_file"
+			}
+			if fr, ok := r.Client.(EnvFileReader); ok {
+				if _, rErr := fr.ReadFile(ctx, handle.Name, s.Read.Path); rErr != nil {
+					stepErr = rErr.Error()
+				} else {
+					stepOK = true
+				}
+			} else {
+				cmd := "wc -c < " + shellQuote(s.Read.Path) + " >/dev/null 2>&1 || true"
+				res, rErr := r.Client.Exec(ctx, handle.Name, cmd, timeout)
+				if rErr != nil {
+					stepErr = rErr.Error()
+				} else if res.ExitCode != 0 {
+					stepErr = fmt.Sprintf("read_file exit %d", res.ExitCode)
+				} else {
+					stepOK = true
+				}
+			}
+		default:
+			if phase == "" {
+				phase = "step"
+			}
+			if name == "" {
+				name = "step"
+			}
+			res, eErr := r.Client.Exec(ctx, handle.Name, s.Run, timeout)
+			if s.ExpectExit != nil {
+				if eErr != nil {
+					stepErr = eErr.Error()
+				} else if res.ExitCode != *s.ExpectExit {
+					stepErr = fmt.Sprintf("step %s exit %d (want %d)", name, res.ExitCode, *s.ExpectExit)
+				} else {
+					stepOK = true
+				}
+			} else if s.Reward {
+				if eErr != nil {
+					stepErr = eErr.Error()
+				} else {
+					stepOK = true
+					rv := 0
+					if res.ExitCode == 0 {
+						rv = 1
+					}
+					stepRew = &rv
+				}
+			} else {
+				if eErr != nil {
+					stepErr = eErr.Error()
+				} else if res.ExitCode != 0 {
+					stepErr = fmt.Sprintf("step %s exit %d", name, res.ExitCode)
+				} else {
+					stepOK = true
+				}
+			}
+		}
+
+		rec.Emit(Event{
+			RunID:    r.Config.RunID,
+			Job:      jobName,
+			Worker:   worker,
+			Event:    EventPhase,
+			Name:     name,
+			Phase:    phase,
+			Env:      handle.Name,
+			Instance: st.InstanceID,
+			Image:    st.Image,
+			Step:     step,
+			Task:     taskNum,
+			DurMS:    DurMS(time.Since(ts)),
+			OK:       stepOK,
+			Err:      stepErr,
+			Reward:   stepRew,
+		})
+		return stepOK, stepErr, stepRew
+	}
+
+	for _, s := range rendered.Setup {
+		ok, sErr, _ := execStep(s)
+		if !ok {
+			allOK = false
+			if taskErr == "" {
+				taskErr = sErr
+			}
+			break
+		}
+	}
+
+	if allOK {
+		var lastStepDur time.Duration
+		for i, s := range rendered.Steps {
+			if i > 0 && s.Think > 0 {
+				waitDur := time.Duration(s.Think)
+				if rendered.PaceStartToStart && lastStepDur > 0 {
+					waitDur -= lastStepDur
+				}
+				if waitDur > 0 {
+					thinkStart := time.Now()
+					if sErr := sleepFn(ctx, waitDur); sErr != nil {
+						allOK = false
+						if taskErr == "" {
+							taskErr = sErr.Error()
+						}
+						break
+					}
+					totalThinkMS += DurMS(time.Since(thinkStart))
+				}
+			}
+			stepStart := time.Now()
+			ok, sErr, sRew := execStep(s)
+			lastStepDur = time.Since(stepStart)
+			if sRew != nil {
+				rewardPtr = sRew
+			}
+			if !ok {
+				allOK = false
+				if taskErr == "" {
+					taskErr = sErr
+				}
+				if !s.Reward {
+					break
+				}
+			}
+		}
+	}
+
+	ev := Event{
+		RunID:      r.Config.RunID,
+		Job:        jobName,
+		Worker:     worker,
+		Event:      EventTask,
+		Source:     source,
+		Env:        handle.Name,
+		Instance:   st.InstanceID,
+		Image:      st.Image,
+		Step:       step,
+		Task:       taskNum,
+		DurMS:      DurMS(time.Since(taskStart)),
+		SlotWaitMS: slotWaitMS,
+		OK:         allOK,
+		Err:        taskErr,
+		Reward:     rewardPtr,
+	}
+	if totalThinkMS > 0 {
+		ev.Metrics = map[string]float64{
+			"llm_think_ms": round1(totalThinkMS),
+			"env_wait_ms":  round1(math.Max(0, ev.DurMS-totalThinkMS)),
+		}
+	}
+	rec.Emit(ev)
 	return nil
 }

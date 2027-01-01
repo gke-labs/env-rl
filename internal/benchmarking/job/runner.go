@@ -21,7 +21,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,13 +54,123 @@ type ScenarioRunner struct {
 	SleepFunc func(ctx context.Context, d time.Duration) error
 }
 
+// StageJobInputs stages any `gs://` URIs in spec.SchedulePath or
+// spec.TrajectoriesDir locally under `<artifactDir>/inputs/<job>/` using
+// `gcloud storage cp -r`, rewriting those fields on spec to the staged local
+// paths. Local paths are left untouched without invoking `gcloud`.
+func StageJobInputs(ctx context.Context, artifactDir string, spec *schema.JobSpec, exec CommandExecutor) error {
+	if spec == nil {
+		return nil
+	}
+	hasGCS := strings.HasPrefix(spec.SchedulePath, "gs://") || strings.HasPrefix(spec.TrajectoriesDir, "gs://")
+	if !hasGCS {
+		return nil
+	}
+	if artifactDir == "" {
+		return fmt.Errorf("job %q: artifactDir is required to stage gs:// inputs", spec.Name)
+	}
+	if exec == nil {
+		exec = OSCommandExecutor{}
+	}
+	jobDirName := sanitizeJobPrefix(spec.Name)
+	if jobDirName == "" {
+		jobDirName = "job"
+	}
+	stageDir := filepath.Join(artifactDir, "inputs", jobDirName)
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return fmt.Errorf("job %q: mkdir %s: %w", spec.Name, stageDir, err)
+	}
+	if strings.HasPrefix(spec.SchedulePath, "gs://") {
+		trimmed := strings.TrimRight(spec.SchedulePath, "/")
+		base := path.Base(trimmed)
+		if base == "" || base == "." || base == "/" {
+			base = "schedule.json"
+		}
+		out, err := exec.Run(ctx, "gcloud", nil, "storage", "cp", "-r", spec.SchedulePath, stageDir+"/")
+		if err != nil {
+			return fmt.Errorf("job %q: stage schedule_path %s: %w (%s)", spec.Name, spec.SchedulePath, err, strings.TrimSpace(string(out)))
+		}
+		spec.SchedulePath = filepath.Join(stageDir, base)
+	}
+	if strings.HasPrefix(spec.TrajectoriesDir, "gs://") {
+		trimmed := strings.TrimRight(spec.TrajectoriesDir, "/")
+		localTrajDir := filepath.Join(stageDir, "trajectories")
+		out, err := exec.Run(ctx, "gcloud", nil, "storage", "cp", "-r", trimmed, localTrajDir)
+		if err != nil {
+			return fmt.Errorf("job %q: stage trajectories_dir %s: %w (%s)", spec.Name, spec.TrajectoriesDir, err, strings.TrimSpace(string(out)))
+		}
+		spec.TrajectoriesDir = localTrajDir
+	}
+	return nil
+}
+
 // GenerateSchedule builds a deterministic `schema.Schedule` for all jobs in a
-// Scenario using the scenario's seed.
+// Scenario using the scenario's seed, loading any per-job `schedule_path`
+// schedules and merging them.
 func GenerateSchedule(sc *schema.Scenario, dataset []swebench.Instance) (*schema.Schedule, error) {
+	return GenerateScheduleWithDatasets(sc, "", map[string][]swebench.Instance{"": dataset})
+}
+
+// GenerateScheduleWithDatasets builds a deterministic `schema.Schedule` for all
+// jobs in a Scenario using the provided dataset map, loading and merging any
+// per-job `schedule_path` schedules.
+func GenerateScheduleWithDatasets(sc *schema.Scenario, defaultDataset string, datasets map[string][]swebench.Instance) (*schema.Schedule, error) {
 	if sc == nil {
 		return nil, fmt.Errorf("scenario is nil")
 	}
-	return swebench.ResolveScenarioSchedule(*sc, "", map[string][]swebench.Instance{"": dataset})
+	hasExplicit := false
+	for _, j := range sc.Jobs {
+		if j.SchedulePath != "" {
+			hasExplicit = true
+			break
+		}
+	}
+	if !hasExplicit {
+		return swebench.ResolveScenarioSchedule(*sc, defaultDataset, datasets)
+	}
+	scenName := sc.Name
+	if scenName == "" {
+		scenName = "scenario"
+	}
+	seed := sc.Seed
+	if seed == 0 && len(sc.Jobs) > 0 {
+		seed = sc.Jobs[0].Seed
+	}
+	if seed == 0 {
+		seed = 42
+	}
+	out := &schema.Schedule{
+		SchemaVersion: schema.SchemaVersion,
+		ScenarioName:  scenName,
+		Seed:          seed,
+		Jobs:          make([]schema.ScheduledJob, 0, len(sc.Jobs)),
+	}
+	for idx, j := range sc.Jobs {
+		if j.SchedulePath != "" {
+			sj, err := loadJobSchedule(j)
+			if err != nil {
+				return nil, err
+			}
+			out.Jobs = append(out.Jobs, sj)
+			continue
+		}
+		subScen := *sc
+		jCopy := j
+		if jCopy.Seed == 0 {
+			jCopy.Seed = seed + int64(idx)*1000
+		}
+		subScen.Jobs = []schema.JobSpec{jCopy}
+		subScen.Seed = seed
+		subSched, err := swebench.ResolveScenarioSchedule(subScen, defaultDataset, datasets)
+		if err != nil {
+			return nil, err
+		}
+		out.Jobs = append(out.Jobs, subSched.Jobs[0])
+	}
+	if err := out.Validate(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Run executes all jobs in the Scenario concurrently (honoring per-job
@@ -78,10 +191,18 @@ func (sr *ScenarioRunner) Run(ctx context.Context) error {
 		runID = fmt.Sprintf("%s-%d", sr.Scenario.Name, time.Now().UTC().Unix())
 	}
 
+	scen := *sr.Scenario
+	scen.Jobs = slices.Clone(sr.Scenario.Jobs)
+	for i := range scen.Jobs {
+		if err := StageJobInputs(ctx, sr.OutDir, &scen.Jobs[i], sr.CmdRunner); err != nil {
+			return err
+		}
+	}
+
 	sched := sr.Schedule
 	if sched == nil {
 		var err error
-		sched, err = GenerateSchedule(sr.Scenario, nil)
+		sched, err = GenerateSchedule(&scen, nil)
 		if err != nil {
 			return fmt.Errorf("generate schedule: %w", err)
 		}
@@ -110,9 +231,9 @@ func (sr *ScenarioRunner) Run(ctx context.Context) error {
 	}
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(sr.Scenario.Jobs))
+	errCh := make(chan error, len(scen.Jobs))
 
-	for idx, jobSpec := range sr.Scenario.Jobs {
+	for idx, jobSpec := range scen.Jobs {
 		sj := schedByJob[jobSpec.Name]
 		driver, err := sr.buildDriver(idx, jobSpec, sj, runID)
 		if err != nil {

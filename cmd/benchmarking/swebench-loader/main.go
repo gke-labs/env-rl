@@ -909,6 +909,7 @@ func convertTraceCmd(args []string) error {
 		defaultJob       = fs.String("job", "", "Default job name when trace events omit job.")
 		defaultImage     = fs.String("default-image", "", "Default pinned digest image when trace events omit image.")
 		safeReplayWrites = fs.Bool("safe-replay-writes", false, "Redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands and commands that only create an archive under /tmp/) and reads of an archive that a removed command created, and guard the /r2e_tests symlink before run_tests.sh.")
+		portableReplay   = fs.Bool("portable-replay", false, "Extend -safe-replay-writes to normalize repo-specific paths (/r2e_tests, /testbed, /workspace, /repo, /app) and repo-local test runners to image-agnostic /tmp/ equivalents while preserving real sandbox load.")
 		paceStartToStart = fs.Bool("pace-start-to-start", false, "Record start-to-start inter-step intervals in Step.Think and enable Trajectory.PaceStartToStart so replay subtracts prior step execution duration.")
 	)
 	fs.Var(&inFlags, "in", "Input trace.jsonl path, directory of *.jsonl shards, or glob (repeatable; or pass positional arguments).")
@@ -940,6 +941,7 @@ func convertTraceCmd(args []string) error {
 		DefaultJob:       *defaultJob,
 		DefaultImage:     *defaultImage,
 		SafeReplayWrites: *safeReplayWrites,
+		PortableReplay:   *portableReplay,
 		PaceStartToStart: *paceStartToStart,
 	})
 	if err != nil {
@@ -948,9 +950,9 @@ func convertTraceCmd(args []string) error {
 	if err := trace.WriteConvertedArtifacts(targetDir, conv); err != nil {
 		return err
 	}
-	if *safeReplayWrites || conv.Stats.Any() {
-		fmt.Fprintf(os.Stderr, "convert-trace safe-replay stats: redirected_writes=%d removed_destructive_ops=%d removed_dependent_reads=%d kept_compound_r2e_ops=%d guarded_run_tests_ops=%d\n",
-			conv.Stats.RedirectedWrites, conv.Stats.RemovedDestructiveOps, conv.Stats.RemovedDependentReads, conv.Stats.KeptCompoundR2EOps, conv.Stats.GuardedRunTestsOps)
+	if *safeReplayWrites || *portableReplay || conv.Stats.Any() {
+		fmt.Fprintf(os.Stderr, "convert-trace safe-replay stats: redirected_writes=%d redirected_reads=%d removed_destructive_ops=%d removed_dependent_reads=%d kept_compound_r2e_ops=%d guarded_run_tests_ops=%d normalized_portable_ops=%d\n",
+			conv.Stats.RedirectedWrites, conv.Stats.RedirectedReads, conv.Stats.RemovedDestructiveOps, conv.Stats.RemovedDependentReads, conv.Stats.KeptCompoundR2EOps, conv.Stats.GuardedRunTestsOps, conv.Stats.NormalizedPortableOps)
 		if conv.Stats.KeptCompoundR2EOps > 0 {
 			locs := make([]string, 0, len(conv.Stats.KeptCompoundOps))
 			for _, op := range conv.Stats.KeptCompoundOps {
@@ -1149,6 +1151,7 @@ func runCmd(args []string) (retErr error) {
 		convertTrace     = fs.String("convert-trace", "", "Convert a trace.jsonl file into schedule.json and trajectory.yaml before running (or exit if -dataset is omitted).")
 		traceOut         = fs.String("trace-out", "", "Output directory for -convert-trace artifacts.")
 		safeReplayWrites = fs.Bool("safe-replay-writes", false, "With -convert-trace: redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands and commands that only create an archive under /tmp/) and reads of an archive that a removed command created, and guard the /r2e_tests symlink before run_tests.sh.")
+		portableReplay   = fs.Bool("portable-replay", false, "With -convert-trace: extend -safe-replay-writes to normalize repo-specific paths and repo-local test runners to image-agnostic /tmp/ equivalents while preserving real sandbox load.")
 		paceStartToStart = fs.Bool("pace-start-to-start", false, "With -convert-trace: record start-to-start inter-step intervals and enable Trajectory.PaceStartToStart.")
 		keep             = fs.Bool("keep", false, "Leave the environments (and any -snapshot-after-setup snapshots) in place when the run ends.")
 		adopt            = fs.Bool("adopt", false, "steps: start on the parked environments a previous run of the same -run-id left behind with -keep (ate-env-api only). Existing environments wake on step 1 and missing ones are created. Needs a suspend park.")
@@ -1245,6 +1248,9 @@ func runCmd(args []string) (retErr error) {
 		ctArgs := []string{"-in", *convertTrace, "-out", targetDir, "-job", *jobName}
 		if *safeReplayWrites {
 			ctArgs = append(ctArgs, "-safe-replay-writes")
+		}
+		if *portableReplay {
+			ctArgs = append(ctArgs, "-portable-replay")
 		}
 		if *paceStartToStart {
 			ctArgs = append(ctArgs, "-pace-start-to-start")

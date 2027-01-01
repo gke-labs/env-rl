@@ -342,7 +342,6 @@ seed: 42
 sut:
   backend: substrate
   access: ate-env-api
-  endpoint: localhost:7777
 jobs:
   - name: job-closed
     kind: simulated
@@ -907,7 +906,6 @@ seed: 7
 sut:
   backend: substrate
   access: ate-env-api
-  endpoint: localhost:7777
 jobs:
   - name: job
     kind: simulated

@@ -1445,3 +1445,39 @@ func readEventsFile(t *testing.T, path string) ([]swebench.Event, error) {
 	defer f.Close()
 	return swebench.ReadEvents(f)
 }
+
+// SL-46, SL-47: bench run resolves live dialing flags/fallbacks and mints run_id-first actor IDs.
+func TestResolveRunEndpointAndBuildActorID(t *testing.T) {
+	scen := &schema.Scenario{
+		SUT: schema.SUTSpec{
+			Endpoint:   "scen-endpoint:7777",
+			ServerAddr: "scen-server:8080",
+		},
+	}
+	if got := resolveRunEndpoint("flag-endpoint:9999", scen); got != "flag-endpoint:9999" {
+		t.Fatalf("resolveRunEndpoint(flag) = %q, want flag-endpoint:9999", got)
+	}
+	if got := resolveRunEndpoint("", scen); got != "scen-endpoint:7777" {
+		t.Fatalf("resolveRunEndpoint(sut.endpoint) = %q, want scen-endpoint:7777", got)
+	}
+	scen.SUT.Endpoint = ""
+	if got := resolveRunEndpoint("", scen); got != "scen-server:8080" {
+		t.Fatalf("resolveRunEndpoint(sut.server_addr) = %q, want scen-server:8080", got)
+	}
+	scen.SUT.ServerAddr = ""
+	if got := resolveRunEndpoint("", scen); got != "" {
+		t.Fatalf("resolveRunEndpoint(empty) = %q, want empty", got)
+	}
+
+	idA := buildActorID("bench_run", "job-a--very-long-instance-identifier-that-must-truncate-cleanly", 12)
+	idB := buildActorID("bench_run", "job-b--very-long-instance-identifier-that-must-truncate-cleanly", 12)
+	if len(idA) > 63 || len(idB) > 63 {
+		t.Fatalf("actor ID exceeded 63 chars: len(A)=%d len(B)=%d", len(idA), len(idB))
+	}
+	if idA == idB {
+		t.Fatalf("expected distinct actor IDs for different jobs, got %q", idA)
+	}
+	if !strings.HasSuffix(idA, "-12") || !strings.HasSuffix(idB, "-12") {
+		t.Fatalf("expected sequence suffix preserved, got %q and %q", idA, idB)
+	}
+}

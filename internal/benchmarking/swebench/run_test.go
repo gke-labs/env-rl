@@ -1507,3 +1507,143 @@ func TestRunnerFailedCreateIsARolloutInBothLoops(t *testing.T) {
 		})
 	}
 }
+
+type recordingEnvClient struct {
+	mu       sync.Mutex
+	execCmds []string
+}
+
+func (c *recordingEnvClient) Create(_ context.Context, _, instanceID string) (EnvHandle, error) {
+	return EnvHandle{Name: "env-" + instanceID, Source: "warm_pool"}, nil
+}
+
+func (c *recordingEnvClient) Exec(_ context.Context, _, cmd string, _ time.Duration) (ExecResult, error) {
+	c.mu.Lock()
+	c.execCmds = append(c.execCmds, cmd)
+	c.mu.Unlock()
+	return ExecResult{ExitCode: 0}, nil
+}
+
+func (c *recordingEnvClient) Delete(context.Context, string) error { return nil }
+func (c *recordingEnvClient) Snapshot(context.Context, string) (string, error) {
+	return "snap-1", nil
+}
+func (c *recordingEnvClient) Resume(_ context.Context, _, _, instanceID string) (EnvHandle, error) {
+	return EnvHandle{Name: "env-" + instanceID, Source: "resume"}, nil
+}
+
+// SL-45: swebench.Runner replays scheduled task trajectories with Create/Delete lifecycle.
+func TestRunnerScheduledTaskReplaysTrajectory(t *testing.T) {
+	client := &recordingEnvClient{}
+	var out bytes.Buffer
+	rec := NewRecorder(&out)
+
+	var slept []time.Duration
+	traj := &Trajectory{
+		Name:             "replay-traj",
+		PaceStartToStart: true,
+		Setup: []Step{
+			{Name: "init", Run: "git status"},
+		},
+		Steps: []Step{
+			{
+				Name:  "write_patch",
+				Think: Duration(50 * time.Millisecond), // first step: Think must not sleep
+				Write: &WriteSpec{Path: "/tmp/patch.diff", Content: "diff --git a/{{.InstanceID}} b/{{.InstanceID}}"},
+			},
+			{
+				Name:  "read_file",
+				Think: Duration(250 * time.Millisecond),
+				Read:  &ReadSpec{Path: "/tmp/{{.InstanceID}}.patch"},
+			},
+			{
+				Name:   "grade",
+				Think:  Duration(100 * time.Millisecond),
+				Run:    "pytest -k {{.InstanceID}}",
+				Phase:  "grade",
+				Reward: true,
+			},
+		},
+	}
+
+	r := &Runner{
+		Client:   client,
+		Recorder: rec,
+		SleepFunc: func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		},
+		Config: Config{
+			RunID:   "sim-replay",
+			JobName: "job-a",
+			Mode:    ModeSteps,
+			Width:   1,
+			TrajectoriesByName: map[string]*Trajectory{
+				"replay-traj": traj,
+			},
+		},
+		Scheduled: schema.ScheduledJob{
+			Job: "job-a",
+			Steps: []schema.ScheduledStep{
+				{
+					Step: 1,
+					Tasks: []schema.ScheduledTask{
+						{InstanceID: "inst-42", Image: "img:1", Trajectory: "replay-traj"},
+					},
+				},
+			},
+		},
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if err := rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(client.execCmds) != 4 {
+		t.Fatalf("execCmds = %v (len %d), want 4 (setup, write, read, grade)", client.execCmds, len(client.execCmds))
+	}
+	for _, cmd := range client.execCmds {
+		if cmd == "echo bootstrap" {
+			t.Fatalf("unexpected hardcoded echo bootstrap in execCmds: %v", client.execCmds)
+		}
+	}
+	if client.execCmds[0] != "git status" {
+		t.Fatalf("setup cmd = %q, want %q", client.execCmds[0], "git status")
+	}
+	if !strings.Contains(client.execCmds[1], "/tmp/patch.diff") || !strings.Contains(client.execCmds[1], "base64 -d") {
+		t.Fatalf("write cmd = %q, want base64 write to /tmp/patch.diff", client.execCmds[1])
+	}
+	if !strings.Contains(client.execCmds[2], "wc -c < '/tmp/inst-42.patch'") {
+		t.Fatalf("read cmd = %q, want wc -c on /tmp/inst-42.patch", client.execCmds[2])
+	}
+	if client.execCmds[3] != "pytest -k inst-42" {
+		t.Fatalf("grade cmd = %q, want %q", client.execCmds[3], "pytest -k inst-42")
+	}
+	if len(slept) != 2 {
+		t.Fatalf("SleepFunc called %d times (%v), want 2 (steps 2 and 3 only)", len(slept), slept)
+	}
+
+	events := parseEvents(t, out.String())
+	var phases []string
+	var taskEv *Event
+	for i := range events {
+		e := &events[i]
+		if e.Event == EventPhase {
+			phases = append(phases, e.Phase)
+		}
+		if e.Event == EventTask {
+			taskEv = e
+		}
+	}
+	for _, wantPhase := range []string{"create", "step", "write_file", "read_file", "grade", "delete"} {
+		if !slices.Contains(phases, wantPhase) {
+			t.Fatalf("missing phase %q in phases %v", wantPhase, phases)
+		}
+	}
+	if taskEv == nil || !taskEv.OK || taskEv.Reward == nil || *taskEv.Reward != 1 {
+		t.Fatalf("unexpected EventTask: %+v", taskEv)
+	}
+}
