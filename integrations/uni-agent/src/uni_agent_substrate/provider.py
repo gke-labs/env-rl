@@ -191,6 +191,9 @@ _GUEST_FS_INVALID_ARG_RE = re.compile(
     r"expected_sha256 must be 64 lowercase hexadecimal characters|"
     r"cannot overwrite sandbox root directory|target path is a directory)\Z"
 )
+_GUEST_FS_FAILED_PRECONDITION_RE = re.compile(
+    r"^target path is not a regular file or directory\Z"
+)
 _CREATE_RETRYABLE_CODE_NAMES = frozenset(
     {"NOT_FOUND", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED"}
 )
@@ -691,7 +694,8 @@ class AteEnvSandbox(Sandbox):
 
         Precedence: ``ProcessExitedError``, guest missing-file ``NotFoundError``
         (when ``allow_missing_file`` is True), guest filesystem ``INTERNAL`` /
-        ``PermissionDeniedError`` / ``InvalidArgumentError`` path rejections (when
+        ``PermissionDeniedError`` / ``InvalidArgumentError`` /
+        ``FailedPreconditionError`` path rejections (when
         ``file_op`` is True), guest process-start ``INTERNAL`` (``starting
         process: ``) and process-cap ``RESOURCE_EXHAUSTED`` (when
         ``allow_process_start_passthrough`` is True on command calls), and
@@ -711,6 +715,8 @@ class AteEnvSandbox(Sandbox):
             if isinstance(exc, PermissionDeniedError) and _GUEST_FS_PERMISSION_DENIED_RE.match(str(exc)):
                 raise exc
             if isinstance(exc, InvalidArgumentError) and _GUEST_FS_INVALID_ARG_RE.match(str(exc)):
+                raise exc
+            if isinstance(exc, FailedPreconditionError) and _GUEST_FS_FAILED_PRECONDITION_RE.match(str(exc)):
                 raise exc
         elif allow_process_start_passthrough:
             if code_name == "INTERNAL" and _GUEST_PROCESS_START_INTERNAL_RE.match(str(exc)):

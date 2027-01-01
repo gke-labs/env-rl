@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -71,8 +72,6 @@ type gcTarget struct {
 	unblock func()
 }
 
-// makeGCTarget creates a target of kind in ws, reached through an in-root relative symlink when
-// viaLink is set. It skips the test when mknod is not permitted.
 // gcTempDir returns a new directory that is removed at cleanup. It is shorter than
 // t.TempDir, whose path holds the subtest name: a Unix socket path must fit in
 // sun_path (108 bytes on Linux), and CI runs under a long TMPDIR.
@@ -86,6 +85,8 @@ func gcTempDir(t *testing.T) string {
 	return dir
 }
 
+// makeGCTarget creates a target of kind in ws, reached through an in-root relative symlink when
+// viaLink is set. It skips the test when mknod is not permitted.
 func makeGCTarget(t *testing.T, ws string, kind gcKind, viaLink bool) *gcTarget {
 	t.Helper()
 	name := filepath.Join(ws, "target")
@@ -724,6 +725,151 @@ func TestGC5SwapToFIFOFailsFast(t *testing.T) {
 					t.Errorf("results %v: want both OK and FailedPrecondition, so the swap reached the call", counts)
 				}
 			})
+		}
+	}
+}
+
+// TestGC5WaitingFIFOPeerNotDisturbed checks that ReadFile and WriteFile reject an existing FIFO
+// without opening it, so a peer blocked in open(O_WRONLY) does not get EPIPE and a peer blocked in
+// open(O_RDONLY) does not get EOF.
+func TestGC5WaitingFIFOPeerNotDisturbed(t *testing.T) {
+	for _, withRoot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root=%t/read-waiting-writer", withRoot), func(t *testing.T) {
+			ws := gcTempDir(t)
+			fifo := filepath.Join(ws, "fifo")
+			if err := syscall.Mkfifo(fifo, 0644); err != nil {
+				t.Fatal(err)
+			}
+			peerErr := make(chan error, 1)
+			go func() {
+				f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+				if err != nil {
+					peerErr <- err
+					return
+				}
+				_, err = f.Write(gcPeerBytes)
+				_ = f.Close()
+				peerErr <- err
+			}()
+			// Give the peer goroutine a moment to enter open(O_WRONLY).
+			time.Sleep(20 * time.Millisecond)
+
+			cfg := Config{ReadBufferSize: 4096}
+			path := fifo
+			if withRoot {
+				cfg.RootDirectory = ws
+				path = "fifo"
+			}
+			err := NewService(cfg).ReadFile(gcReadRequest(gcRead, path), &gcReadStream{ctx: context.Background()})
+			if got := status.Code(err); got != codes.FailedPrecondition {
+				t.Errorf("ReadFile code = %v, want FailedPrecondition (%v)", got, err)
+			}
+			select {
+			case perr := <-peerErr:
+				t.Fatalf("waiting writer woke up before real reader: %v", perr)
+			default:
+			}
+			r, err := os.OpenFile(fifo, os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, len(gcPeerBytes)+1)
+			n, readErr := r.Read(buf)
+			_ = r.Close()
+			if readErr != nil || !bytes.Equal(buf[:n], gcPeerBytes) {
+				t.Errorf("reader got %q (%v), want %q", buf[:n], readErr, gcPeerBytes)
+			}
+			if perr := <-peerErr; perr != nil {
+				t.Errorf("peer write failed: %v", perr)
+			}
+		})
+
+		t.Run(fmt.Sprintf("root=%t/write-waiting-reader", withRoot), func(t *testing.T) {
+			ws := gcTempDir(t)
+			fifo := filepath.Join(ws, "fifo")
+			if err := syscall.Mkfifo(fifo, 0644); err != nil {
+				t.Fatal(err)
+			}
+			type readRes struct {
+				data string
+				err  error
+			}
+			peerRes := make(chan readRes, 1)
+			go func() {
+				f, err := os.OpenFile(fifo, os.O_RDONLY, 0)
+				if err != nil {
+					peerRes <- readRes{err: err}
+					return
+				}
+				var buf bytes.Buffer
+				_, err = buf.ReadFrom(f)
+				_ = f.Close()
+				peerRes <- readRes{data: buf.String(), err: err}
+			}()
+			time.Sleep(20 * time.Millisecond)
+
+			cfg := Config{ReadBufferSize: 4096}
+			path := fifo
+			if withRoot {
+				cfg.RootDirectory = ws
+				path = "fifo"
+			}
+			err := NewService(cfg).WriteFile(&scriptedWriteStream{
+				ctx:  context.Background(),
+				reqs: []*ateenvv1alpha.WriteFileRequest{gcWriteRequest(gcPlainWrite, path)},
+			})
+			if got := status.Code(err); got != codes.FailedPrecondition {
+				t.Errorf("WriteFile code = %v, want FailedPrecondition (%v)", got, err)
+			}
+			select {
+			case res := <-peerRes:
+				t.Fatalf("waiting reader woke up before real writer: %+v", res)
+			default:
+			}
+			w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, werr := w.Write(gcPeerBytes)
+			_ = w.Close()
+			if werr != nil {
+				t.Fatal(werr)
+			}
+			res := <-peerRes
+			if res.err != nil || res.data != string(gcPeerBytes) {
+				t.Errorf("peer read = %+v, want %q", res, gcPeerBytes)
+			}
+		})
+	}
+}
+
+// TestGC5ErrorOmitsProcessExitedMarker checks that rejecting a special file whose path contains
+// "has exited" does not include "has exited" in the FailedPrecondition message, which clients map
+// to a process-exited error.
+func TestGC5ErrorOmitsProcessExitedMarker(t *testing.T) {
+	ws := gcTempDir(t)
+	name := "process has exited"
+	fifo := filepath.Join(ws, name)
+	if err := syscall.Mkfifo(fifo, 0644); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Config{RootDirectory: ws, ReadBufferSize: 4096})
+	for _, op := range []gcOp{gcRead, gcPlainWrite} {
+		var err error
+		if op.isRead() {
+			err = svc.ReadFile(gcReadRequest(op, name), &gcReadStream{ctx: context.Background()})
+		} else {
+			err = svc.WriteFile(&scriptedWriteStream{
+				ctx:  context.Background(),
+				reqs: []*ateenvv1alpha.WriteFileRequest{gcWriteRequest(op, name)},
+			})
+		}
+		st := status.Convert(err)
+		if st.Code() != codes.FailedPrecondition {
+			t.Errorf("%s code = %v, want FailedPrecondition (%v)", op, st.Code(), err)
+		}
+		if strings.Contains(st.Message(), "has exited") {
+			t.Errorf("%s message %q contains %q", op, st.Message(), "has exited")
 		}
 	}
 }

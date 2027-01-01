@@ -1467,6 +1467,36 @@ async def test_hb49_guest_fs_internal_stays_rpc_error_while_transport_internal_m
         ),
         (
             "download_file",
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "target path is not a regular file or directory",
+            FailedPreconditionError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "target path is not a regular file or directory",
+            FailedPreconditionError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "environment not ready",
+            SandboxProtocolError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "environment not ready",
+            SandboxProtocolError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.UNAVAILABLE,
+            "target path is not a regular file or directory",
+            SandboxUnavailableError,
+        ),
+        (
+            "download_file",
             grpc.StatusCode.RESOURCE_EXHAUSTED,
             "maximum concurrent processes limit reached (10); wait for running processes to exit or signal them",
             SandboxProtocolError,
@@ -2261,6 +2291,10 @@ _MISSING_FILE_PATH = st.one_of(
             ),
         ),
         st.tuples(
+            st.just("guest_fs_failed_precond"),
+            st.just("target path is not a regular file or directory"),
+        ),
+        st.tuples(
             st.just("guest_proc_start_internal"),
             st.sampled_from(
                 [
@@ -2298,7 +2332,13 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
     )
     assume(
         not (
-            kind in ("missing_file", "guest_fs_internal", "guest_fs_perm_denied", "guest_fs_invalid_arg")
+            kind in (
+                "missing_file",
+                "guest_fs_internal",
+                "guest_fs_perm_denied",
+                "guest_fs_invalid_arg",
+                "guest_fs_failed_precond",
+            )
             and op == "exec"
         )
     )
@@ -2342,6 +2382,8 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
             return PermissionDeniedError(detail)
         if kind == "guest_fs_invalid_arg":
             return InvalidArgumentError(detail)
+        if kind == "guest_fs_failed_precond":
+            return FailedPreconditionError(detail)
         if kind == "guest_proc_start_internal":
             return RpcError(f"{detail}: chdir /missing: no such file or directory", grpc.StatusCode.INTERNAL)
         if kind == "guest_proc_cap":
@@ -2371,7 +2413,13 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
         if (
             op == "download_dir"
             and call_kind == "shell"
-            and kind in ("missing_file", "guest_fs_internal", "guest_fs_perm_denied", "guest_fs_invalid_arg")
+            and kind in (
+                "missing_file",
+                "guest_fs_internal",
+                "guest_fs_perm_denied",
+                "guest_fs_invalid_arg",
+                "guest_fs_failed_precond",
+            )
         ):
             return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
         if kind == "guest_exit":
@@ -2446,6 +2494,9 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
     elif kind == "guest_fs_invalid_arg":
         assert type(err) is InvalidArgumentError
         assert not isinstance(err, InfrastructureError)
+    elif kind == "guest_fs_failed_precond":
+        assert type(err) is FailedPreconditionError
+        assert not isinstance(err, InfrastructureError)
     elif kind == "guest_proc_cap":
         assert type(err) is RpcError
         assert err.code == grpc.StatusCode.RESOURCE_EXHAUSTED
@@ -2472,6 +2523,7 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
 def test_hb49_guest_filesystem_regexes_match_service_go():
     """HB-49: pin guest filesystem regexes to guest/filesystem/service.go."""
     from ate_env_harbor.environment import (
+        _GUEST_FS_FAILED_PRECONDITION_RE,
         _GUEST_FS_INTERNAL_RE,
         _GUEST_FS_INVALID_ARG_RE,
         _GUEST_FS_PERMISSION_DENIED_RE,
@@ -2522,6 +2574,15 @@ def test_hb49_guest_filesystem_regexes_match_service_go():
             f"trailing newline should not match InvalidArgument format: {fmt!r}"
         )
     assert not _GUEST_FS_INVALID_ARG_RE.match("bad arg")
+
+    failed_precond_fmts = re.findall(r'status\.Errorf?\(codes\.FailedPrecondition,\s*"([^"]+)"', src)
+    assert failed_precond_fmts, "expected codes.FailedPrecondition formats in guest/filesystem/service.go"
+    for fmt in failed_precond_fmts:
+        assert _GUEST_FS_FAILED_PRECONDITION_RE.match(fmt), f"unmatched FailedPrecondition format: {fmt!r}"
+        assert not _GUEST_FS_FAILED_PRECONDITION_RE.match(fmt + "\n"), (
+            f"trailing newline should not match FailedPrecondition format: {fmt!r}"
+        )
+    assert not _GUEST_FS_FAILED_PRECONDITION_RE.match("bad state")
 
 
 def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):

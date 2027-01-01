@@ -170,21 +170,36 @@ func isPathEscape(err error) bool {
 
 func openFileAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
 	if root != nil {
-		defer root.Close()
 		return root.OpenFile(name, flag, perm)
 	}
 	return os.OpenFile(name, flag, perm)
 }
 
+func statAt(root *os.Root, name string) (os.FileInfo, error) {
+	if root != nil {
+		return root.Stat(name)
+	}
+	return os.Stat(name)
+}
+
 // errNotRegular is returned by openRegularAt for a target that is not a regular file or directory.
 var errNotRegular = errors.New("not a regular file or directory")
 
-// openRegularAt opens name like openFileAt but fails with errNotRegular, without blocking and
-// without keeping a descriptor, when name is a FIFO, socket, or device (GC-5). It opens with
-// O_NONBLOCK so that the open returns at once on a FIFO (ENXIO for a write open with no reader, and
-// for a socket), checks the type of the open file, and clears O_NONBLOCK before returning. O_TRUNC
-// has no effect on a FIFO or device, so the open changes no rejected target.
+// openRegularAt opens name like openFileAt and closes root before returning, failing with
+// errNotRegular, without blocking and without keeping a descriptor, when name is a FIFO,
+// socket, or device (GC-5). It stats name first so existing non-regular targets fail without an
+// open (which would wake a FIFO peer or open a terminal device), then opens with O_NONBLOCK so a
+// target swapped in before the open cannot block, checks the open file's type, and clears
+// O_NONBLOCK before returning.
 func openRegularAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
+	defer closeRoot(root)
+	if info, err := statAt(root, name); err == nil {
+		if !info.Mode().IsRegular() && !info.IsDir() {
+			return nil, errNotRegular
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	f, err := openFileAt(root, name, flag|openSpecialFlags, perm)
 	if errors.Is(err, syscall.ENXIO) {
 		return nil, errNotRegular
@@ -206,8 +221,8 @@ func openRegularAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.
 	return f, nil
 }
 
-func (s *Service) notRegular(reqPath string) error {
-	return status.Errorf(codes.FailedPrecondition, "%q is not a regular file or directory", reqPath)
+func (s *Service) notRegular() error {
+	return status.Error(codes.FailedPrecondition, "target path is not a regular file or directory")
 }
 
 func mkdirAllAt(root *os.Root, name string, perm os.FileMode) error {
@@ -312,7 +327,7 @@ func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1al
 			return s.deniedPath(reqPath)
 		}
 		if errors.Is(err, errNotRegular) {
-			return s.notRegular(reqPath)
+			return s.notRegular()
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			return status.Errorf(codes.NotFound, "file %q not found", reqPath)
@@ -584,7 +599,7 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 						return s.deniedPath(reqPath)
 					}
 					if errors.Is(err, errNotRegular) {
-						return s.notRegular(reqPath)
+						return s.notRegular()
 					}
 					if errors.Is(err, os.ErrPermission) {
 						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
