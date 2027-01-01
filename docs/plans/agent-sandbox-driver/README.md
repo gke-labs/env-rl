@@ -237,7 +237,8 @@ name comes from a hash of the run ID and the template name.
   template and the pool again. Both fleets support a `setup()` or a `run()` after `teardown()`, and
   `teardown()` calls `reap`. The records are in the memory of the driver instance, thus only a
   `reap` through that instance clears them. A name that `ensure_template` returned before the reap
-  names a deleted template, and a call with it raises the missing-template error.
+  names a deleted template, and a call with it raises the missing-template error. A call that
+  overlaps the reap is in [Calls that overlap a teardown](#calls-that-overlap-a-teardown).
 - `ensure_template(env)` uses `env.image` as `rootfs_image` and `default-template` as `template_id`.
   A later call with the returned name and no `rootfs_image` uses the same template and pool.
 
@@ -249,6 +250,9 @@ an object, and the reap of one run cannot delete the objects of a different run.
 - A driver instance serves one run. It takes the run ID from `AgentSandboxDriver(run_id=...)`, which
   is optional. Without it, the first `warm_pool`, `acquire` or `configure_labels` binds the driver
   to its `run_id`. A later one of these calls with a different run ID raises before it writes.
+- The three calls bind the driver after all their checks that need no write, just before their first
+  write. A call that raises before that, for a policy, a missing template or a label that is not
+  valid, binds and stores nothing. A call whose write fails keeps the bind.
 - `reap` and `verify_teardown` accept each run ID and do not bind the driver. One driver without a
   run ID can thus reap two runs in sequence (see
   [Cleanup when the client dies](#cleanup-when-the-client-dies)). A `reap` of a run that is not the
@@ -315,6 +319,43 @@ The alternative is one `deletecollection` request for each kind (see
 the three resources, it returns no count, and a timeout of the request leaves a part of the objects
 with no report of which. The plan thus uses lists and deletes, which need only the `list` and
 `delete` rights that the driver has already.
+
+### Calls that overlap a teardown
+
+A `warm_pool`, a `resize_pool` with more than zero replicas, an `ensure_template` or an `acquire`
+can run at the same time as `reap(run_id)` or `close()`. Without a rule it can create a pool after
+the reap listed the pools, and that pool keeps its warm replicas until a second reap.
+
+The driver has one teardown counter for each run ID. `reap(run_id)` adds one to the counter of
+`run_id` when it starts. `close()` adds one to all counters. The four calls read the counter of
+their run ID at their start. They read it again before each write, after each write, and while they
+wait for a pod or a replica. A call is stale when the counter changed or when a reap of its run ID
+or a `close()` is in progress. The Substrate driver has the same check (`_run_reaped_since`,
+`_may_pool` and `_ttl_reap_seq` in
+[`backend/substrate.py`](../../../clients/python/src/ate_env_rl/backend/substrate.py)).
+
+- **A stale call** sends no create and no change of `replicas`, records no first-use key, starts no
+  renewal, and raises `SandboxStartError` with `retryable=False`. A stale `acquire` deletes its
+  claim first. A call that starts while the reap or the close is in progress is stale too.
+- **`reap(run_id)`** does these steps in order: it adds one to the counter, stops the renewals,
+  clears the first-use records, waits for the writes of the driver for that run that are in flight,
+  then lists. Each write has a request timeout, which bounds the wait. The lists thus contain each
+  object that a stale call created.
+- **`close()`** waits until the stale calls end, then ends the renewal thread. A template or a pool
+  that a stale call created before the close stays until a reap, as each other pool does.
+- **After the teardown.** A call that starts after `reap` or `close()` returned is not stale. It
+  runs the first-use step, and an `acquire` with a time to live starts the renewal thread again. The
+  Substrate driver also takes calls after `close()`. The claims that were held at the `close()` get
+  no renewal again.
+- **A reap of a different run** changes only the counter of that run. It stops no call and no
+  renewal of the run of the driver.
+
+What stays open:
+
+- A write that passes its request timeout can still reach the API server after the lists of the
+  reap. `verify_teardown(run_id)` reports the object, and a second reap deletes it.
+- The counters are in the memory of the driver instance. A reap from a different process does not
+  stop the calls of this one. Stop the other processes of a run before the reap.
 
 ### Labels and time to live
 
@@ -436,12 +477,13 @@ driver deletes on purpose thus gives no `ttl_lost` event. This is the order of t
 - **An `acquire` that fails** (a timeout, a claim that the controller refuses, a cancel) stops the
   renewal of its claim, then deletes the claim.
 - **`reap(run_id)`** with the run ID of the driver stops the renewal of all claims of the driver
-  before it lists an object. An `acquire` that is in progress at that time starts no renewal
-  afterward. It deletes its claim and raises. When a delete of the reap fails, the renewal does not
-  start again, thus the claim expires at its `shutdownTime`.
-- **`close()`** stops the renewal of all claims and ends the renewal thread. It deletes no object.
-  `SandboxFleet.close()` calls `teardown()` first. `AsyncSandboxFleet.close()` does not, thus a
-  claim that is left expires at its `shutdownTime`.
+  before it lists an object. A reap of a different run stops no renewal. When a delete of the reap
+  fails, the renewal does not start again, thus the claim expires at its `shutdownTime`.
+- **`close()`** stops the renewal of all claims and ends the renewal thread. It deletes no claim
+  that the fleet holds. `SandboxFleet.close()` calls `teardown()` first. `AsyncSandboxFleet.close()`
+  does not, thus a claim that is left expires at its `shutdownTime`.
+- **An `acquire` in progress** when the `reap` or the `close()` starts gets no renewal. It deletes
+  its claim and raises (see [Calls that overlap a teardown](#calls-that-overlap-a-teardown)).
 - **A request in flight** when its renewal stops has no effect on the driver: it gives no event, no
   warning and no retry, for each result.
 
@@ -662,30 +704,58 @@ The pod exec API has no call that signals or ends the remote process. A closed e
 end it reliably, and it does not end its children. Thus the runtime does not use the stream to end a
 command. The sandbox ends it, in two steps:
 
-1. **Deadline in the sandbox.** The wrapper command starts the command, records its ID, and ends it
-   at `timeout_s`. The wrapper reports the expiry apart from the exit code of the command.
+1. **Deadline in the sandbox.** The wrapper command records the ID of the command, starts it, and
+   ends it at `timeout_s`. The wrapper reports the expiry apart from the exit code of the command.
 2. **Second exec from the client.** The client waits `timeout_s` plus a short grace period for the
    exec status. With no status, the runtime runs a second exec that ends the command by the recorded
    ID, then closes the stream. The call returns `timed_out=True` when the second exec succeeds, and
-   raises an infrastructure error when it fails. A command or a process group that already ended is
-   success, because the command is gone: the kill script reads "no such process" as success. An exec
-   that does not start, a missing record of the ID, and each other error of the kill are failures.
+   raises an infrastructure error when it fails. A command that already ended is success, because
+   the command is gone. An exec that does not start, a missing record, and each error of the kill
+   other than "no such process" are failures.
 
 A `stream_process` iterator that the caller closes before the process exits uses the second exec of
 step 2, with the same rule for a process that already ended.
 
-| Command form                                   | How the command ends                                                                                                                                                 | What `AD-15` promises                                                                                            | Out of scope                                                                                             |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `bash -c` (arm64, Kata, Firecracker, GPU)      | The wrapper makes the command the leader of a new process group. At the deadline it sends `SIGKILL` to the group. The second exec sends `SIGKILL` to the same group. | No process of the group is in the pod. This is the rule of the Substrate guest, which signals the process group. | A process that left the group (its own session, a daemon).                                               |
-| `cmd /c`, `pwsh -Command` (Windows containers) | A PowerShell wrapper starts the command and waits. At the deadline it ends the process tree (`taskkill /T /F`). The second exec does the same by process ID.         | The command and the children that the tree walk finds are gone.                                                  | A child whose parent exited before the kill. An image without PowerShell has no deadline in the sandbox. |
-| `adb shell` (Android)                          | The `bash -c` rule applies to the `adb` client in the pod. On the device, the command runs under the device's `timeout` with `SIGKILL`.                              | The `adb` client is gone from the pod, and the command is gone from the device.                                  | Children of the command on the device.                                                                   |
+**The life of the record.** The client gives each exec a unique ID. The record is one small file
+with that ID in its name, in the temporary directory of the container:
+
+- **Before the command.** The process that becomes the command writes its process ID and its start
+  time to the record, then starts the command in its place. Thus each command that ran has a record.
+  When the write fails, the command does not start and the call raises an infrastructure error. A
+  Windows process cannot start a command in its place. There the wrapper writes a record with no
+  process ID first, starts the command, then adds the ID and the start time. It holds the handle of
+  the process until the record says `ended`, thus Windows does not use the ID again. A second exec
+  that finds a record with no process ID is a failure.
+- **When the command ends**, by itself or by a kill, the wrapper does not remove the record. It
+  changes the record to `ended`.
+- **The second exec** reads the record. `ended` is success, and it sends no signal. Otherwise it
+  compares the start time of the process that has the recorded ID now. A different start time or no
+  process is a command that ended: it is success, and it sends no signal. Only the same start time
+  gets the kill. A process ID that the system used again thus gets no kill. No record means that the
+  command did not start or that the container started again, which is a failure.
+- **Removal.** The client needs a record until it has the exec status or until the second exec
+  succeeds. After that it sends the ID with a later exec of the sandbox, at most 100 IDs in one
+  exec, and the wrapper of that exec removes the files. No removal makes an API request of its own.
+  The files that are left go away with the pod.
+
+The Substrate guest has the same rule: its tracker keeps the state of a process that ended and sends
+no signal to it (`Signal` in [`guest/process/tracker.go`](../../../guest/process/tracker.go)). The
+tracker keeps the last 100 such processes. This driver removes by ID and not by count, thus a record
+that a call can still need is always there.
+
+| Command form                                   | How the command ends                                                                                                                                                 | What `AD-15` promises                                                                                            | Out of scope                                                                                                                                                                   |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bash -c` (arm64, Kata, Firecracker, GPU)      | The wrapper makes the command the leader of a new process group. At the deadline it sends `SIGKILL` to the group. The second exec sends `SIGKILL` to the same group. | No process of the group is in the pod. This is the rule of the Substrate guest, which signals the process group. | A process that left the group (its own session, a daemon). A child that still runs after the command ended by itself: the Substrate guest also stops its timeout at that time. |
+| `cmd /c`, `pwsh -Command` (Windows containers) | A PowerShell wrapper starts the command and waits. At the deadline it ends the process tree (`taskkill /T /F`). The second exec does the same by process ID.         | The command and the children that the tree walk finds are gone.                                                  | A child whose parent exited before the kill. An image without PowerShell has no deadline in the sandbox.                                                                       |
+| `adb shell` (Android)                          | The `bash -c` rule applies to the `adb` client in the pod. On the device, the command runs under the device's `timeout` with `SIGKILL`.                              | The `adb` client is gone from the pod, and the command is gone from the device.                                  | Children of the command on the device.                                                                                                                                         |
 
 The wrapper needs `bash` in a Linux image, which the string command contract needs already. It uses
 `setsid` when the image has it, and bash job control otherwise.
 
 To verify in the contract tests and the Kind job, before these are facts:
 
-- The second exec sees the process IDs of the first exec, on runc and on Kata.
+- The second exec sees the process IDs, the start times and the record of the first exec, on runc
+  and on Kata.
 - The Windows tree kill ends each child, and the base images have PowerShell (PR 7).
 - The device ends the command when the `adb` client ends, and the device's `timeout` is in each
   supported system image (PR 6).
@@ -727,18 +797,18 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 
 ## Pull requests
 
-| #   | Content                                                                                                                                                                                                                                                                                                                      |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0   | This plan and the criteria.                                                                                                                                                                                                                                                                                                  |
-| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                                                                                                                     |
-| 1a  | Core: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the calls from both fleets (see [Preflight](#preflight)). Its own pull request, a prerequisite of `AD-21`, `AD-31` and `AD-42` only.                                                                                               |
-| 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source.                                                                    |
-| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, and what the rule `integration-shape` of `hack/verify/layers.py` needs: a member of the `uv` workspace in the root `pyproject.toml` and a row in `integrations/README.md`. |
-| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                                                                                         |
-| 4   | Time to live and its renewal (`AD-50`, `AD-51`), labels, `verify_teardown`, the reap of a large run (`AD-52`), and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                      |
-| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                                                                                              |
-| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                                                                                     |
-| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                                                                                            |
+| #   | Content                                                                                                                                                                                                                                                                                                                                                                                       |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | This plan and the criteria.                                                                                                                                                                                                                                                                                                                                                                   |
+| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                                                                                                                                                                                      |
+| 1a  | Core: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the calls from both fleets (see [Preflight](#preflight)). Its own pull request, a prerequisite of `AD-21`, `AD-31` and `AD-42` only.                                                                                                                                                                |
+| 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source.                                                                                                                                     |
+| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, the rule for calls that overlap a teardown (`AD-62` to `AD-64`), unit tests on a fake Kubernetes API, CI job, and what the rule `integration-shape` of `hack/verify/layers.py` needs: a member of the `uv` workspace in the root `pyproject.toml` and a row in `integrations/README.md`. |
+| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                                                                                                                                                          |
+| 4   | Time to live and its renewal (`AD-50`, `AD-51`, `AD-58` to `AD-61`, `AD-65`), labels, `verify_teardown`, the reap of a large run (`AD-52`), and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                                                          |
+| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                                                                                                                                                               |
+| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                                                                                                                                                      |
+| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                                                                                                                                                             |
 
 ## Risks
 
@@ -754,6 +824,9 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   the controller is not measured. A renewal that stays late for one time to live lets the controller
   delete a sandbox in use. Measure before a large run. The mitigation is a longer time to live: 900
   s with 10,000 claims are 33 writes per second.
+- **A process ID that is used again.** The second exec compares the start time, then sends the
+  signal. The two steps are not atomic. A command that ends between them, with its ID in use again
+  before the signal, gives a kill of a different process. The time between the steps is short.
 - **Commands after a lost stream.** A lost exec stream does not end the command. The deadline in the
   sandbox ends it at `timeout_s`. A `stream_process` call has no deadline, thus its process can run
   until the release deletes the pod.
