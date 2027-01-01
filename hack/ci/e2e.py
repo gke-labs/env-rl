@@ -1473,11 +1473,13 @@ def router_route_timeout(target: KindTarget, timeout: str):
     restore replaces its pod."""
     kctl = ["kubectl", f"--context={target.context}", "-n", ROUTER_NS]
 
-    def patch(args: list[str]) -> list[str]:
+    def patch(args: list[str], strict: bool = True) -> list[str]:
+        """Sets the args and returns the router pods from before the patch.
+        Unless strict, a failed pod list returns none and the patch still runs."""
         deploy = json.loads(lib.run(*kctl, "get", "deploy", ROUTER, "-o", "json").stdout)
         labels = deploy.get("spec", {}).get("selector", {}).get("matchLabels") or {"app": ROUTER}
         selector = ",".join(f"{k}={v}" for k, v in sorted(labels.items()))
-        old_pods = lib.run(*kctl, "get", "pods", "-l", selector, "-o", "jsonpath={.items[*].metadata.name}").stdout.split()
+        old_pods = lib.run(*kctl, "get", "pods", "-l", selector, "-o", "jsonpath={.items[*].metadata.name}", check=strict).stdout.split()
         lib.run(*kctl, "patch", "deploy", ROUTER, "--type=json", "-p", json.dumps(router_args_patch(deploy, args)))
         return old_pods
 
@@ -1502,8 +1504,9 @@ def router_route_timeout(target: KindTarget, timeout: str):
         raise
     finally:
         lib.step(f"RS-32: restoring the args of deploy/{ROUTER}...")
-        restored_old = patch(original)
-        rollout(restored_old)
+        # After a failed rollout the original pods still run, and the restore
+        # keeps them: wait for the deletion of the patched pods only.
+        rollout([p for p in patch(original, strict=False) if p not in old_pods])
 
 
 def check_rs_resumable_exec(
