@@ -25,9 +25,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"

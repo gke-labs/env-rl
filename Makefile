@@ -28,7 +28,7 @@ CLI_LDFLAGS := -X main.version=$(VERSION) -X main.defaultAPIImage=$(ATE_ENV_API_
 PRETTIER_VERSION := 3.8.3
 PRETTIER ?= npx --yes prettier@$(PRETTIER_VERSION)
 
-.PHONY: build build-cli install test vet clean images python-protos python-test nemo-gym-test e2b-test verify-boilerplate verify-go-client-deps verify-layers verify-dafny-drift verify-gofmt verify-protos verify-docs format-docs \
+.PHONY: build build-cli install test vet clean images python-protos python-test nemo-gym-test e2b-test verify-boilerplate verify-go-client-deps verify-layers verify-plans verify-dafny-drift verify-gofmt verify-protos verify-docs format-docs \
 	help ci ci-go ci-python coverage ci-openhands ci-harbor ci-e2b ci-dafny ci-e2e smoke check-substrate-head check-pins update-pins protos lint-actions-locally dev-shell
 
 help: ## Show this help message
@@ -116,6 +116,12 @@ verify-go-client-deps:
 verify-layers:
 	python3 hack/verify/test_layers.py
 	hack/verify/layers.py
+
+# Fail when a plan under docs/plans has no valid plan.toml, when a criteria ID
+# or prefix is not unique, or when docs/plans/README.md is not the rendered index.
+verify-plans:
+	python3 hack/verify/test_plans.py
+	hack/verify/plans.py
 
 # Fail when code that a Dafny model describes changed and the fingerprints in
 # docs/plans/telemetry/verify/modelled-code.json did not. Needs no Dafny.

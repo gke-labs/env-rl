@@ -22,7 +22,7 @@ syntax = "proto3";
 
 package ateenv.v1alpha;
 
-option go_package = "github.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alpha";
+option go_package = "github.com/gke-labs/env-rl/proto/ateenv/v1alpha;ateenvv1alpha";
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";

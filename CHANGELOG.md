@@ -14,6 +14,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   or `integrations/` imports, routing deny-all specs to `EgressPolicy()` (merging into one
   `"shared"` warmer when the effective rollout policy is also deny-all per `FL-33`) and ordering
   rollout handle release ahead of deny-all clean-copy grading acquisition.
+- `integrations/openhands`: added `AteEnvWorkspace.attach_health_timeout` (strict bounded `/health`
+  wait on attach), `HealthTimeoutError(SandboxStartError, RuntimeError)` (health-wait timeouts now
+  raise `HealthTimeoutError` instead of bare `RuntimeError` so `except InfrastructureError` and
+  `classify_fault` match them, chained from `TimeoutError` with `pickle`/`copy` cause preservation),
+  opt-in `AteEnvWorkspace.probe_on_persistent_5xx`, and `assert_alive()` /
+  `ensure_alive_for_grading()` for pre-grading liveness and identity checks (`OH-46` to `OH-49`,
+  #411).
 - `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
   `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
   `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
@@ -951,6 +958,30 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `ate-env-api`: during a rolling upgrade, an older replica no longer deletes the snapshot records
+  of a newer release. `snapstore.Store.SweepOrphans` leaves a record with a tag `uid` and an
+  `ate-env.dev/snapshot-state` or `origin` value it does not know in place, whatever its tag, so
+  the newer release keeps its tombstones, labels and time to live, and its `fork-*` tags stay
+  collectable. Records with no state, origin or `uid` are still deleted after `OrphanGrace`
+  (`SN-22`, Ref #415).
+- Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
+  repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
+  plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.
+  Importers update their import paths and drop the
+  `replace github.com/agent-substrate/env => github.com/gke-labs/env-rl` line:
+  `git grep -l 'github.com/agent-substrate/env' -- '*.go' | xargs sed -i 's#github.com/agent-substrate/env#github.com/gke-labs/env-rl#g'`,
+  then `go mod edit -dropreplace github.com/agent-substrate/env && go mod tidy`. A `.ko.yaml`
+  `baseImageOverrides` key for `ate-env-guest` takes the new path too. Move every importer in one
+  binary at once. If one binary links both paths (for example, a dependency still imports
+  `github.com/agent-substrate/env`), both copies register `ateenv/v1alpha/env.proto` and
+  `guest.proto`, and Go protobuf panics at startup with `proto: file ... is already registered`.
+  `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` avoids the panic for the time of the move. The wire
+  protocol does not change (the proto package stays `ateenv.v1alpha`). Clients and servers of the
+  two paths work together, and the Python SDK, the images and the manifests do not change.
+- `ate-env-guest`: `MaxRetainedProcesses` now holds at every recorded exit. The exit that takes the
+  history past the limit forgets the oldest exited process and removes its spool, so a loop of short
+  commands no longer keeps up to two minutes of exited processes and spools until the pruner's tick
+  (`WF-31`, Ref #415).
 - `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
   extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
   logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)
@@ -2097,6 +2128,28 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-api`: `-authz-policy-file` refuses a member that names no principal an authenticator
+  returns (`CA-81`, Ref #415). `mtls:spiffe://*` matched every mTLS principal of every trust domain,
+  and `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper-case trust domain),
+  `mtls:spiffe://td:*` and `oidc:a b:x` (bad provider name) matched none. Such a policy now ends the
+  process before it serves, and the reload of such a file keeps the last valid policy.
+- `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
+  non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
+  #415).
+- `guest/process`: a second `Tracker.Close` call, sequential or concurrent, returns without a panic.
+  Before, it panicked with `close of closed channel` (`WF-35`, Ref #415). `Close` still stops only
+  the pruner and leaves running processes running.
+- `ate-env-guest`: a `WriteProcessInput` stream to a process that reads none of its stdin (pipe or
+  PTY) now returns within 1 s when its caller cancels or disconnects, also while it waits behind
+  another stream, and writes nothing after it returns. Before, the handler held the stdin lock until
+  the process read or exited, and a later close-input waited behind it. On a PTY whose terminal
+  input queue stays full for 500 ms, close-input now returns `DeadlineExceeded` and leaves stdin
+  open, so a later close-input can deliver EOT; before, it blocked (`WF-30`, Ref #415).
+- `ate-env-api`: an MCP tool call on an environment that was deleted and created again with the same
+  id no longer fails with `Canceled: grpc: the client connection is closing` on the replica that
+  deleted it. `internal/mcp.NewHandler` builds the MCP server of each request on the guest
+  connection that `ate.Client` pools at that time, instead of caching it per `<atespace>/<id>`
+  around the connection that the delete closed (`AE-48`, Ref #415).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

@@ -31,7 +31,7 @@ import (
 	"testing"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -1474,9 +1474,10 @@ func TestWF28WaitForOutputEOFViaService(t *testing.T) {
 	}
 }
 
-// TestWF28WaitForOutputEOFRetentionAndEvictionOrder checks that pruneExpired
-// measures RetentionPeriod and MaxRetainedProcesses eviction order from when
-// PROCESS_STATE_EXITED was recorded (after the EOF wait), not from leader exit.
+// TestWF28WaitForOutputEOFRetentionAndEvictionOrder checks that the tracker
+// measures RetentionPeriod (pruneExpired) and MaxRetainedProcesses eviction
+// order (trimRetained, WF-31) from when PROCESS_STATE_EXITED was recorded
+// (after the EOF wait), not from leader exit.
 func TestWF28WaitForOutputEOFRetentionAndEvictionOrder(t *testing.T) {
 	t.Run("retention_after_long_eof_wait", func(t *testing.T) {
 		cfg := DefaultConfig(t.TempDir())

@@ -29,7 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/inventory"
+	"github.com/gke-labs/env-rl/internal/inventory"
 )
 
 type fakeEvents struct {

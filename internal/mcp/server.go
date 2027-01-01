@@ -20,11 +20,10 @@ package mcp
 import (
 	"context"
 	"net/http"
-	"sync"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/tool"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/tool"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -66,31 +65,10 @@ func (s *Server) MCPServer() *mcp.Server {
 }
 
 // NewHandler returns an http.Handler that dynamically serves MCP requests for
-// environment actors backed by client.
+// environment actors backed by client. Each request gets a server on the
+// connection that client.DialGuest pools at that time, because a delete
+// closes the pooled connection (AE-48).
 func NewHandler(client *ate.Client) http.Handler {
-	var (
-		mu      sync.Mutex
-		servers = make(map[string]*Server)
-	)
-
-	getServer := func(atespace, id string) (*mcp.Server, error) {
-		key := atespace + "/" + id
-		mu.Lock()
-		defer mu.Unlock()
-		if s, ok := servers[key]; ok {
-			return s.mcpServer, nil
-		}
-		conn, err := client.DialGuest(atespace, id)
-		if err != nil {
-			return nil, err
-		}
-		fsClient := ateenvv1alpha.NewFileSystemServiceClient(conn)
-		procClient := ateenvv1alpha.NewProcessServiceClient(conn)
-		srv := NewServerForClients(fsClient, procClient)
-		servers[key] = srv
-		return srv.mcpServer, nil
-	}
-
 	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		id := r.PathValue("id")
 		if id == "" {
@@ -103,11 +81,11 @@ func NewHandler(client *ate.Client) http.Handler {
 				atespace = ate.DefaultAtespace
 			}
 		}
-		s, err := getServer(atespace, id)
+		conn, err := client.DialGuest(atespace, id)
 		if err != nil {
 			return nil
 		}
-		return s
+		return NewServerForClients(ateenvv1alpha.NewFileSystemServiceClient(conn), ateenvv1alpha.NewProcessServiceClient(conn)).mcpServer
 	}, &mcp.StreamableHTTPOptions{
 		JSONResponse:               true,
 		Stateless:                  true,

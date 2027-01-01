@@ -27,8 +27,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 // windowPromServer answers `up` with one sample and the ttfi bucket range

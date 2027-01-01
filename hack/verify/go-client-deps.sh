@@ -31,8 +31,8 @@ cd "$(git rev-parse --show-toplevel)"
 # resolve, a build error) fails this check instead of reading as no output.
 deps="$(go list -deps ./clients/go/...)"
 
-repo='github.com/agent-substrate/env'
-bad="$(grep -E '^(github\.com/agent-substrate/env/|go\.ate\.dev/|k8s\.io/)' <<<"$deps" |
+repo='github.com/gke-labs/env-rl'
+bad="$(grep -E '^(github\.com/gke-labs/env-rl/|go\.ate\.dev/|k8s\.io/)' <<<"$deps" |
   grep -v -E "^${repo//./\\.}/(proto/ateenv/|clients/go(/|$))" || true)"
 if [[ -n "$bad" ]]; then
   echo "clients/go depends on packages it must not import (outside tests):" >&2

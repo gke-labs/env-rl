@@ -78,13 +78,6 @@ def make(api_url, state, tmp_path, **kw) -> AteEnvWorkspace:
     return AteEnvWorkspace(**args)
 
 
-@pytest.fixture
-def no_finalizer(monkeypatch):
-    """Stub __del__, so a test proves the explicit cleanup and not the
-    finalizer that CPython runs as soon as the failed object is released."""
-    monkeypatch.setattr(AteEnvWorkspace, "__del__", lambda self: None)
-
-
 # -- validation, before any call ---------------------------------------------
 
 
@@ -224,8 +217,8 @@ def test_a_proxy_refusal_in_the_key_check_blames_the_token(no_finalizer, stack, 
     state.api_token = "tok"
     wait = AteEnvWorkspace._wait_for_health
 
-    def wait_then_rotate(self, *, timeout):
-        wait(self, timeout=timeout)
+    def wait_then_rotate(self, *, timeout, strict=False):
+        wait(self, timeout=timeout, strict=strict)
         state.api_token = "rotated"  # the token changes after the health wait
 
     monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", wait_then_rotate)

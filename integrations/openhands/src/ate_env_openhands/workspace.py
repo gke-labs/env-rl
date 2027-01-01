@@ -83,7 +83,12 @@ from ate_env_rl import (
     resolve_auth_token_source,
     tls_context_from_env,
 )
-from ate_env_rl.errors import START_FAILURE_CRASHED
+from ate_env_rl.errors import (
+    START_FAILURE_CRASHED,
+    FailedPreconditionError,
+    InvalidArgumentError,
+    PermissionDeniedError,
+)
 from openhands.sdk.logger import get_logger
 from openhands.sdk.workspace import RemoteWorkspace
 from pydantic import Field, PrivateAttr, field_serializer, field_validator
@@ -153,6 +158,99 @@ STATE_READ_TIMEOUT = 5.0
 ALIVE_PROBE_TIMEOUT = 5.0
 # Deadline of the initial identity probe after the first health wait (OH-29).
 START_PROBE_TIMEOUT = 10.0
+# Upper bound for timeout fields, matching _MAX_TIMEOUT_S in ate_env_rl.client.
+_MAX_TIMEOUT_S = 3_153_600_000.0
+# Non-retryable gRPC status codes that fresh-sandbox retries cannot fix.
+_NON_RETRYABLE_GRPC_CODES = frozenset(
+    {
+        grpc.StatusCode.UNIMPLEMENTED,
+        grpc.StatusCode.UNAUTHENTICATED,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.FAILED_PRECONDITION,
+    }
+)
+# Consecutive 5xx responses that trigger a control-plane liveness probe even for
+# non-empty/JSON 500s (preserving OH-17 single-response passthrough) (OH-48).
+_PERSISTENT_5XX_PROBE_THRESHOLD = 2
+_PERSISTENT_5XX_STATUSES = frozenset({500, 502, 503, 504})
+
+
+def _rebuild_health_timeout_error(
+    cls: type[HealthTimeoutError],
+    message: str,
+    sandbox_id: str | None,
+    status: str | None,
+    retryable: bool | None,
+    reason: str | None,
+    cause: BaseException | None = None,
+    cause_is_timeout: bool = False,
+) -> HealthTimeoutError:
+    err = cls(
+        message,
+        sandbox_id=sandbox_id,
+        status=status,
+        retryable=retryable,
+        reason=reason,
+    )
+    if cause is not None:
+        # Pickle protocols 0-2 map builtin TimeoutError to OSError via
+        # _compat_pickle; restore TimeoutError with its original args.
+        if cause_is_timeout and type(cause) is OSError:
+            cause = TimeoutError(*cause.args)
+        err.__cause__ = cause
+    return err
+
+
+class HealthTimeoutError(SandboxStartError, RuntimeError):
+    """The agent-server did not answer /health before the wait budget expired (OH-47).
+
+    Inherits from both ``SandboxStartError`` (``InfrastructureError``) and
+    ``RuntimeError`` so infrastructure-fault handlers and existing
+    ``RuntimeError`` timeout callers (``README.md``,
+    ``test_oh18_health_wait_raises_infrastructure_error_on_lost_sandbox``)
+    both catch it cleanly. Raised chained ``from TimeoutError(...)`` with
+    ``reason=None`` so ``classify_fault`` maps it to ``create_timeout`` in
+    ``before_episode`` (AC-26.2) and ``wake_resume_failure`` in
+    ``during_episode``.
+
+    Note: ``__reduce__`` preserves ``__cause__`` across ``pickle`` and
+    ``copy``. Caller-attached ``__cause__`` values must therefore be picklable
+    and avoid embedding secret request headers (for example, prefer
+    ``TimeoutError`` or ``RpcError`` over raw ``httpx`` request exceptions).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sandbox_id: str | None = None,
+        status: str | None = "health_timeout",
+        retryable: bool | None = True,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            sandbox_id=sandbox_id,
+            status=status,
+            retryable=retryable,
+            reason=reason,
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            _rebuild_health_timeout_error,
+            (
+                type(self),
+                str(self),
+                self.sandbox_id,
+                self.status,
+                self.retryable,
+                self.reason,
+                self.__cause__,
+                type(self.__cause__) is TimeoutError,
+            ),
+        )
 
 # HTTP statuses that may come from either the proxy/router on a lost sandbox
 # or from the agent-server itself; text/plain answers (or empty 500s) are
@@ -217,11 +315,14 @@ def _infra_stacks() -> dict[int, list[_InfraFrame]]:
     return stacks
 
 
-def _read_timeout(deadline: float) -> float:
+def _read_timeout(deadline: float, *, strict: bool = False) -> float:
     """Deadline of a state read in the health wait: STATE_READ_TIMEOUT, or the
-    time left in the wait if less, at least 1 s, so a stalled control plane
-    cannot hold the wait past its end."""
-    return max(1.0, min(STATE_READ_TIMEOUT, deadline - time.monotonic()))
+    time left in the wait if less (at least 1 s when ``strict=False``; no 1 s
+    floor when ``strict=True``)."""
+    remaining = deadline - time.monotonic()
+    if strict:
+        return min(STATE_READ_TIMEOUT, max(0.0, remaining))
+    return max(1.0, min(STATE_READ_TIMEOUT, remaining))
 
 
 def _base_url(url: str) -> str:
@@ -525,6 +626,7 @@ class _LostSandboxTransport(httpx.BaseTransport):
         self._last_non_final_check: float | None = None
         self._final_state: EnvironmentStatus | str | None = None
         self._in_flight_check: _StateRead | None = None
+        self._consecutive_5xx: int = 0
 
     def close(self) -> None:
         self._inner.close()
@@ -548,6 +650,8 @@ class _LostSandboxTransport(httpx.BaseTransport):
         env_id: str,
         where: str,
         state_timeout: float,
+        *,
+        cache_unreachable: bool = True,
     ) -> EnvironmentStatus | str | None:
         """Read environment state at most once per STATE_CHECK_INTERVAL, sharing
         one in-flight RPC across concurrent callers and caching terminal states."""
@@ -559,7 +663,9 @@ class _LostSandboxTransport(httpx.BaseTransport):
             call_timeout = min(STATE_READ_TIMEOUT, remaining)
             leader = False
             with self._state_lock:
-                if self._final_state is not None:
+                if self._final_state is not None and (
+                    cache_unreachable or self._final_state != "unreachable"
+                ):
                     return self._final_state
                 now = time.monotonic()
                 if (
@@ -641,7 +747,9 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 read.final = final
                 read.short_timeout = short_timeout
                 with self._state_lock:
-                    if final is not None:
+                    if final is not None and (
+                        cache_unreachable or final != "unreachable"
+                    ):
                         self._final_state = final
                     elif completed and not short_timeout:
                         self._last_non_final_check = time.monotonic()
@@ -701,7 +809,24 @@ class _LostSandboxTransport(httpx.BaseTransport):
             raise err
 
         if code == 503 and env_state in _WAKING_STATES:
+            with self._state_lock:
+                self._consecutive_5xx = 0
             return self._wrap_response(resp)
+
+        consecutive_5xx = 0
+        if code < 500:
+            with self._state_lock:
+                self._consecutive_5xx = 0
+                if (
+                    ws is not None
+                    and ws.probe_on_persistent_5xx
+                    and self._final_state == "unreachable"
+                ):
+                    self._final_state = None
+        elif ws is not None and ws.probe_on_persistent_5xx and code in _PERSISTENT_5XX_STATUSES:
+            with self._state_lock:
+                self._consecutive_5xx += 1
+                consecutive_5xx = self._consecutive_5xx
 
         media_type = _media_type(resp)
         if code in _AMBIGUOUS_STATUSES:
@@ -720,6 +845,15 @@ class _LostSandboxTransport(httpx.BaseTransport):
         else:
             ambiguous = False
 
+        persistent_5xx_probe = False
+        if not ambiguous and code in _PERSISTENT_5XX_STATUSES and (
+            ws is not None
+            and ws.probe_on_persistent_5xx
+            and consecutive_5xx >= _PERSISTENT_5XX_PROBE_THRESHOLD
+        ):
+            ambiguous = True
+            persistent_5xx_probe = True
+
         if not ambiguous or ws is None or env_id is None:
             return self._wrap_response(resp)
 
@@ -732,7 +866,14 @@ class _LostSandboxTransport(httpx.BaseTransport):
         )
 
         try:
-            final = self._read_state(ws, atespace, env_id, where, state_timeout)
+            final = self._read_state(
+                ws,
+                atespace,
+                env_id,
+                where,
+                state_timeout,
+                cache_unreachable=not persistent_5xx_probe,
+            )
         except BaseException:
             resp.close()
             raise
@@ -935,6 +1076,26 @@ class AteEnvWorkspace(RemoteWorkspace):
         "deleted environment, 410 or X-Env-State for a crashed or deleting one, and a "
         "TLS handshake that a retry cannot fix) stop the wait at once.",
     )
+    attach_health_timeout: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=_MAX_TIMEOUT_S,
+        allow_inf_nan=False,
+        description="Optional override timeout in seconds when attaching to an existing "
+        "env_id (OH-46). Bounds the /health wait (strict), the initial identity probe "
+        "(capped at START_PROBE_TIMEOUT), and the session-key check (capped at "
+        "read_timeout); _ensure_working_dir uses 30 s and _check_versions / subsequent "
+        "SDK calls use read_timeout. Leaves create_timeout and health_check_timeout "
+        "unchanged for cold creates.",
+    )
+    probe_on_persistent_5xx: bool = Field(
+        default=False,
+        description="Opt-in strict mode: probe ProbeEnvironment after consecutive HTTP "
+        "500/502/503/504 responses (including non-empty JSON 500s) so crashed, deleting, "
+        "deleted, unreachable, replaced, or restarted sandboxes surface as typed "
+        "InfrastructureError (OH-48). Does not read the task rootfs; defaults False to "
+        "preserve OH-17 zero-probe passthrough.",
+    )
     delete_on_exit: bool | None = Field(
         default=None,
         description="Delete the environment in cleanup(). Unset means: delete it when "
@@ -952,6 +1113,9 @@ class AteEnvWorkspace(RemoteWorkspace):
     # (OH-29). Plain strings so model_copy(deep=True) preserves them.
     _uid: str = PrivateAttr(default="")
     _guest_boot_id: str = PrivateAttr(default="")
+    # True only when _record_initial_identity() captured both uid and guest_boot_id
+    # at startup (OH-49); late population by `alive` does not set this flag.
+    _initial_identity_recorded: bool = PrivateAttr(default=False)
     # Resolved bearer token source (OH-37): PrivateAttr so dumps and repr never expose tokens.
     _auth_token_source: AuthTokenSource | None = PrivateAttr(default=None)
     _resolved_token: str | None = PrivateAttr(default=None)
@@ -961,6 +1125,13 @@ class AteEnvWorkspace(RemoteWorkspace):
     @classmethod
     def _validate_api_token_file(cls, value: Any) -> str | None:
         return _normalize_token_file_value(value, "api_token_file")
+
+    @field_validator("attach_health_timeout", mode="before")
+    @classmethod
+    def _validate_attach_health_timeout(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("attach_health_timeout must be a float, not bool")
+        return value
 
     def _resolve_auth(self) -> None:
         source = resolve_auth_token_source(
@@ -1016,12 +1187,32 @@ class AteEnvWorkspace(RemoteWorkspace):
         # no object to close when the constructor raises.
         try:
             self._set_host()
-            self._wait_for_health(timeout=self.health_check_timeout)
-            self._record_initial_identity()
+            strict_attach = self._attached and self.attach_health_timeout is not None
+            wait_timeout = (
+                self.attach_health_timeout
+                if strict_attach and self.attach_health_timeout is not None
+                else self.health_check_timeout
+            )
+            self._wait_for_health(timeout=wait_timeout, strict=strict_attach)
+            probe_timeout = (
+                min(START_PROBE_TIMEOUT, self.attach_health_timeout)
+                if strict_attach and self.attach_health_timeout is not None
+                else START_PROBE_TIMEOUT
+            )
+            self._record_initial_identity(timeout=probe_timeout)
             super().model_post_init(context)
-            self._check_session_key()
+            key_timeout: float | None = None
+            if strict_attach and self.attach_health_timeout is not None:
+                read_t = getattr(self, "read_timeout", None)
+                key_timeout = (
+                    min(self.attach_health_timeout, float(read_t))
+                    if isinstance(read_t, (int, float)) and read_t > 0
+                    else self.attach_health_timeout
+                )
+            self._check_session_key(timeout=key_timeout)
             self._ensure_working_dir()
             self._check_versions()
+            self._reset_persistent_5xx()
             logger.info("ate-env workspace is ready at %s", _redact(self.host))
         except Exception:
             self.cleanup()
@@ -1295,7 +1486,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             boot_mismatch = bool(kept_boot and guest_boot_id and guest_boot_id != kept_boot)
             return uid_mismatch, boot_mismatch
 
-    def _record_initial_identity(self) -> None:
+    def _record_initial_identity(self, *, timeout: float = START_PROBE_TIMEOUT) -> None:
         """Probe once after the first health wait to record sandbox identity (OH-29).
 
         A probe failure does not fail workspace start; the first later probe records it.
@@ -1307,12 +1498,12 @@ class AteEnvWorkspace(RemoteWorkspace):
                 self._ate().probe(
                     self.env_id,
                     atespace=self.atespace,
-                    timeout=START_PROBE_TIMEOUT,
+                    timeout=timeout,
                 ),
-                timeout=START_PROBE_TIMEOUT,
+                timeout=timeout,
             )
         except Exception as exc:
-            logger.debug(
+            logger.warning(
                 "initial liveness probe of %s/%s skipped: %s",
                 self.atespace,
                 self.env_id,
@@ -1320,6 +1511,8 @@ class AteEnvWorkspace(RemoteWorkspace):
             )
             return
         self._record_and_compare_identity(result.uid, result.guest_boot_id)
+        if result.uid and result.guest_boot_id:
+            self._initial_identity_recorded = True
 
     @property
     def alive(self) -> bool:
@@ -1375,6 +1568,252 @@ class AteEnvWorkspace(RemoteWorkspace):
         except httpx.HTTPError:
             return False
         return 200 <= resp.status_code < 300
+
+    def _reset_persistent_5xx(self) -> None:
+        client = self._client
+        if client is None:
+            return
+        transports: list[Any] = [getattr(client, "_transport", None)]
+        mounts = getattr(client, "_mounts", None)
+        if isinstance(mounts, dict):
+            transports.extend(mounts.values())
+        for transport in transports:
+            if isinstance(transport, _LostSandboxTransport):
+                with transport._state_lock:
+                    transport._consecutive_5xx = 0
+                    if transport._final_state == "unreachable":
+                        transport._final_state = None
+
+    def assert_alive(
+        self,
+        *,
+        timeout: float = ALIVE_PROBE_TIMEOUT,
+        require_identity: bool = True,
+    ) -> None:
+        """Raise a typed InfrastructureError if the sandbox is dead, non-RUNNING, unreachable, or replaced (OH-49).
+
+        Fails closed on ``UNIMPLEMENTED`` (no fallback to ``/health`` alone),
+        requires ``EnvironmentStatus.RUNNING`` and ``GuestProbe.REACHABLE``,
+        verifies non-empty ``(uid, guest_boot_id)`` identity when
+        ``require_identity=True``, and checks ``GET /health`` within one shared
+        monotonic ``timeout`` budget (note: ``httpx.Timeout(remaining)`` applies
+        per phase rather than as a hard wall-clock cap on slow-drip responses).
+        Neither ``ProbeEnvironment`` nor ``/health`` reads the task rootfs;
+        callers must still inspect patch-extraction exit status and errors for
+        live-guest rootfs ``EIO``.
+
+        Notes:
+            - Callers must call ``resume()`` before ``assert_alive()`` on a
+              ``SUSPENDED`` or ``PAUSED`` workspace (``CRASHED`` raises
+              ``SandboxStartError`` with ``reason="crashed"``, and other
+              non-``RUNNING`` states raise ``SandboxUnavailableError`` naming
+              ``result.status.name``).
+            - ``timeout < 3 s`` sits below the server's
+              ``DefaultProbeRunningBudget`` (3 s).
+            - Older guests omitting ``guest_boot_id`` (AE-25) or a failed
+              startup probe (OH-29) fail ``require_identity=True`` with
+              ``SandboxUnavailableError``; pass ``require_identity=False`` to
+              bypass missing-identity rejection (recorded identity mismatches
+              still raise ``SandboxLostError``).
+            - Raises ``TypeError`` / ``ValueError`` on invalid ``timeout`` or
+              bad TLS/token settings, and ``RuntimeError`` if called on the
+              shared gRPC loop thread.
+        """
+        if timeout is None or isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError(f"timeout must be a positive finite float, got {timeout!r}")
+        try:
+            timeout_f = float(timeout)
+        except OverflowError as exc:
+            raise ValueError(
+                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}]"
+            ) from exc
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0 or timeout_f > _MAX_TIMEOUT_S:
+            raise ValueError(
+                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}], got {timeout_f!r}"
+            )
+        verify = self._verify()
+        where = f"environment {self.atespace}/{self.env_id}"
+        if self.env_id is None:
+            err = SandboxUnavailableError(
+                f"{where} has no active environment id",
+                sandbox_id=None,
+                status="no_env_id",
+                retryable=False,
+            )
+            self._record_infra_error(err)
+            raise err
+        client = self._ate()
+        deadline = time.monotonic() + timeout_f
+        try:
+            result = self._call(
+                client.probe(self.env_id, atespace=self.atespace, timeout=timeout_f),
+                timeout=timeout_f,
+            )
+        except InfrastructureError as exc:
+            self._record_infra_error(exc)
+            raise
+        except NotFoundError:
+            err = SandboxUnavailableError(
+                f"{where} no longer exists",
+                sandbox_id=self.env_id,
+                status="grpc NOT_FOUND",
+            )
+            self._record_infra_error(err)
+            raise err from None
+        except RpcError as exc:
+            retryable = exc.code not in _NON_RETRYABLE_GRPC_CODES
+            err = SandboxUnavailableError(
+                f"{where} liveness probe failed ({_redact(str(exc))})",
+                sandbox_id=self.env_id,
+                status=f"grpc {exc.code.name}" if exc.code is not None else "grpc RpcError",
+                retryable=retryable,
+            )
+            self._record_infra_error(err)
+            raise err from exc
+        except (EnvError, TimeoutError) as exc:
+            retryable = not isinstance(
+                exc,
+                (PermissionDeniedError, InvalidArgumentError, FailedPreconditionError),
+            )
+            err = SandboxUnavailableError(
+                f"{where} liveness probe timed out or failed ({_redact(str(exc))})",
+                sandbox_id=self.env_id,
+                status=type(exc).__name__,
+                retryable=retryable,
+            )
+            self._record_infra_error(err)
+            raise err from exc
+        else:
+            if result.status == EnvironmentStatus.CRASHED:
+                err = SandboxStartError(
+                    f"{where} has crashed and will not recover (state CRASHED); "
+                    "delete it and create a new one",
+                    sandbox_id=self.env_id,
+                    status="EnvironmentStatus.CRASHED",
+                    reason=START_FAILURE_CRASHED,
+                )
+                self._record_infra_error(err)
+                raise err
+            if result.status == EnvironmentStatus.DELETING:
+                err = SandboxUnavailableError(
+                    f"{where} is being deleted (state DELETING)",
+                    sandbox_id=self.env_id,
+                    status="EnvironmentStatus.DELETING",
+                )
+                self._record_infra_error(err)
+                raise err
+            if result.status != EnvironmentStatus.RUNNING:
+                err = SandboxUnavailableError(
+                    f"{where} is not running (state {result.status.name}); "
+                    "call resume() before asserting liveness",
+                    sandbox_id=self.env_id,
+                    status=f"EnvironmentStatus.{result.status.name}",
+                )
+                self._record_infra_error(err)
+                raise err
+            with _IDENTITY_LOCK:
+                has_baseline = bool(
+                    self._initial_identity_recorded and self._uid and self._guest_boot_id
+                )
+            uid_mismatch, boot_mismatch = self._record_and_compare_identity(
+                result.uid, result.guest_boot_id
+            )
+            if uid_mismatch:
+                err = SandboxLostError(
+                    f"{where} was replaced by a different sandbox instance",
+                    sandbox_id=self.env_id,
+                    status="uid_mismatch",
+                    reason="replaced",
+                )
+                self._record_infra_error(err)
+                raise err
+            if boot_mismatch:
+                err = SandboxLostError(
+                    f"{where} guest restarted with a new boot id",
+                    sandbox_id=self.env_id,
+                    status="boot_id_mismatch",
+                    reason="restarted",
+                )
+                self._record_infra_error(err)
+                raise err
+            if result.guest != GuestProbe.REACHABLE:
+                err = SandboxLostError(
+                    f"{where} guest probe is not reachable ({result.guest.name})",
+                    sandbox_id=self.env_id,
+                    status=f"GuestProbe.{result.guest.name}",
+                    reason="unreachable",
+                )
+                self._record_infra_error(err)
+                raise err
+            if require_identity and not has_baseline:
+                err = SandboxUnavailableError(
+                    f"{where} has no recorded startup identity (uid/guest_boot_id); "
+                    "refusing to trust unverified sandbox for grading",
+                    sandbox_id=self.env_id,
+                    status="missing_baseline_identity",
+                )
+                self._record_infra_error(err)
+                raise err
+            if require_identity and (not result.uid or not result.guest_boot_id):
+                err = SandboxUnavailableError(
+                    f"{where} probe omitted required sandbox identity (uid/guest_boot_id)",
+                    sandbox_id=self.env_id,
+                    status="missing_identity",
+                )
+                self._record_infra_error(err)
+                raise err
+        health_remaining = deadline - time.monotonic()
+        if health_remaining <= 0:
+            err = SandboxUnavailableError(
+                f"{where} /health check skipped: {timeout_f}s liveness budget expired after probe",
+                sandbox_id=self.env_id,
+                status="TimeoutError",
+            )
+            self._record_infra_error(err)
+            raise err
+        try:
+            resp = httpx.get(
+                f"{self._rest_host}/health",
+                headers=dict(self._headers),
+                timeout=health_remaining,
+                verify=verify,
+            )
+        except httpx.HTTPError as exc:
+            err = SandboxUnavailableError(
+                f"{where} /health check failed ({_redact(str(exc))})",
+                sandbox_id=self.env_id,
+                status=type(exc).__name__,
+                retryable=not _tls_failed(exc),
+            )
+            self._record_infra_error(err)
+            raise err from exc
+        if not (200 <= resp.status_code < 300):
+            detail = _response_detail(resp)
+            try:
+                self._raise_if_gone(resp, detail)
+            except InfrastructureError as exc:
+                self._record_infra_error(exc)
+                raise
+            err = SandboxUnavailableError(
+                f"{where} /health returned unhealthy status ({detail})",
+                sandbox_id=self.env_id,
+                status=f"HTTP {resp.status_code}",
+                retryable=resp.status_code not in (400, 401, 403),
+            )
+            self._record_infra_error(err)
+            raise err
+        if time.monotonic() > deadline:
+            err = SandboxUnavailableError(
+                f"{where} /health HTTP {resp.status_code} arrived after {timeout_f}s liveness budget",
+                sandbox_id=self.env_id,
+                status="TimeoutError",
+            )
+            self._record_infra_error(err)
+            raise err
+
+    def ensure_alive_for_grading(self, *, timeout: float = ALIVE_PROBE_TIMEOUT) -> None:
+        """Convenience alias for ``assert_alive(timeout=timeout, require_identity=True)`` (OH-49)."""
+        self.assert_alive(timeout=timeout, require_identity=True)
 
     def _verify(self) -> ssl.SSLContext | bool:
         """httpx's verify for the port proxy: a new TLS context, or the default.
@@ -1515,7 +1954,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             raise RuntimeError("no environment")
         return port_url(self.proxy_url or self.api_url, self.atespace, self.env_id, port)
 
-    def _wait_for_health(self, *, timeout: float) -> None:
+    def _wait_for_health(self, *, timeout: float, strict: bool = False) -> None:
         """Poll the agent-server's /health through the proxy until it answers.
 
         The first request also wakes a suspended environment. A 503 from the
@@ -1528,12 +1967,17 @@ class AteEnvWorkspace(RemoteWorkspace):
         the wait also reads the environment's state over gRPC, at most once
         each STATE_CHECK_INTERVAL, and stops on CRASHED, DELETING or a deleted
         environment: a proxy without that answer passes the router's 503 for
-        a crashed environment unchanged. Before timing out with RuntimeError,
-        it runs one final state check unless a check just completed at the
-        deadline. A TLS handshake that a retry cannot
-        fix (a certificate that does not verify, https:// to a plaintext
-        listener, a refused client certificate) raises ConnectionError at once. Otherwise the last answer is in
-        the error when the deadline passes.
+        a crashed environment unchanged. When ``strict=False`` (cold creates,
+        unset ``attach_health_timeout``, and ``resume()``), it runs one final
+        state check before timing out unless a check just completed at the
+        deadline. When ``strict=True`` (attaching with ``attach_health_timeout``
+        set), in-loop state reads have no 1 s floor, are skipped once the
+        deadline expires, late 200 responses after the deadline are rejected, and
+        the post-deadline state read is omitted (``httpx.Timeout`` bounds each
+        socket phase/read). A TLS handshake that a retry cannot fix raises
+        ConnectionError at once. Otherwise a ``HealthTimeoutError`` (chained
+        from ``TimeoutError``) is raised with the last answer when the deadline
+        passes.
         """
         deadline = time.monotonic() + timeout
         url = f"{self._rest_host}/health"
@@ -1550,7 +1994,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             # 10 s, then answers 504 (or 503 with X-Env-State through a port
             # proxy with the state check), which the loop retries. A shorter
             # client timeout would only cut that hold short.
-            budget = max(remaining, 1.0)
+            budget = remaining if strict else max(remaining, 1.0)
             headers = dict(self._headers)
             try:
                 resp = httpx.get(url, headers=headers, verify=self._verify(),
@@ -1564,7 +2008,10 @@ class AteEnvWorkspace(RemoteWorkspace):
             else:
                 code = resp.status_code
                 if 200 <= code < 300:
-                    return
+                    if not strict or time.monotonic() <= deadline:
+                        return
+                    last = f"HTTP {code} arrived after {timeout}s deadline"
+                    break
                 last = _response_detail(resp)
                 self._raise_if_gone(resp, last)
                 if code in (401, 403):
@@ -1574,21 +2021,30 @@ class AteEnvWorkspace(RemoteWorkspace):
                 if code == 400:
                     raise ValueError(f"the port proxy rejected {url} ({last})")
                 if code == 404:
-                    self._raise_if_state_is_final(last, _read_timeout(deadline))
+                    state_timeout = _read_timeout(deadline, strict=strict)
+                    if strict and state_timeout <= 0:
+                        break
+                    self._raise_if_state_is_final(last, state_timeout)
                     next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
                     checked_at_deadline = time.monotonic() >= deadline
             if time.monotonic() >= next_state_check:
+                state_timeout = _read_timeout(deadline, strict=strict)
+                if strict and state_timeout <= 0:
+                    break
                 next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
-                self._raise_if_state_is_final(last, _read_timeout(deadline))
+                self._raise_if_state_is_final(last, state_timeout)
                 checked_at_deadline = time.monotonic() >= deadline
             sleep_for = min(1.0, max(deadline - time.monotonic(), 0))
             if sleep_for > 0:
                 checked_at_deadline = False
                 time.sleep(sleep_for)
-        if not checked_at_deadline:
+        if not checked_at_deadline and not strict:
             self._raise_if_state_is_final(last, STATE_READ_TIMEOUT)
-        raise RuntimeError(f"agent-server in {self.atespace}/{self.env_id} did not answer "
-                           f"/health within {timeout}s; last: {last}")
+        msg = (
+            f"agent-server in {self.atespace}/{self.env_id} did not answer "
+            f"/health within {timeout}s; last: {last}"
+        )
+        raise HealthTimeoutError(msg, sandbox_id=self.env_id) from TimeoutError(msg)
 
     def _raise_if_gone(self, resp: httpx.Response, last: str) -> None:
         """Raise when an answer says that the environment will not wake.
@@ -1648,7 +2104,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 status="EnvironmentStatus.DELETING",
             )
 
-    def _check_session_key(self) -> None:
+    def _check_session_key(self, *, timeout: float | None = None) -> None:
         """Fail at construction when the agent-server rejects api_key.
 
         /health answers without a key; the command API does not. The SDK turns
@@ -1658,7 +2114,10 @@ class AteEnvWorkspace(RemoteWorkspace):
         serves it behind the session key. Check it again when the pin moves; a
         404 skips the check with a warning instead of failing.
         """
-        resp = self.client.get(f"{self.api_prefix}/bash/bash_events/search", params={"limit": 1})
+        kwargs: dict[str, Any] = {"params": {"limit": 1}}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        resp = self.client.get(f"{self.api_prefix}/bash/bash_events/search", **kwargs)
         if resp.status_code in (401, 403):
             detail = f"HTTP {resp.status_code}: {resp.text.strip()[:200]}"
             if _from_port_proxy(resp):
@@ -1735,7 +2194,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         logger.info("Resuming environment %s/%s", self.atespace, self.env_id)
         if self._has_credential():
             self._set_host()
-        self._wait_for_health(timeout=self.health_check_timeout)
+        self._wait_for_health(timeout=self.health_check_timeout, strict=False)
+        self._reset_persistent_5xx()
 
     def __enter__(self) -> AteEnvWorkspace:
         return self
