@@ -179,8 +179,8 @@ func TestAE51ProbeRunningBudgetFlag(t *testing.T) {
 	if resp.GetGuestBootId() != "" {
 		t.Errorf("guest_boot_id = %q, want empty", resp.GetGuestBootId())
 	}
-	if got := stubGuest.calls.Load(); got != 1 {
-		t.Errorf("guest GetProcess calls = %d, want 1", got)
+	if got := stubGuest.calls.Load(); got > 1 {
+		t.Errorf("guest GetProcess calls = %d, want <= 1", got)
 	}
 	if elapsed >= 1*time.Second {
 		t.Errorf("ProbeEnvironment elapsed = %s, want < 1s (budget=150ms, not 3s default)", elapsed)

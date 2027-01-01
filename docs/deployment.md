@@ -242,10 +242,14 @@ kubectl get pods -n ate-env
 `ate-env-api` waits for a suspended environment to wake before forwarding a guest call, up to
 `--wake-budget` (default 5m; cold image pulls and cross-region snapshot reads exceed the router's own
 parking budget) and, once the control plane reports the environment RUNNING, up to
-`--wake-running-budget` (default 20s). `ProbeEnvironment` retries `Unavailable` answers on a `RUNNING`
-actor up to `-probe-running-budget` (default 3s; `0` or less ends the process at start). All three
-are server-wide flags of the `ate-env-api` binary; `ate-env manifest` does not set them, thus add
-them to the Deployment's arguments to change them. Setting `-probe-running-budget` to `200ms` or
+`--wake-running-budget` (default 20s). `ProbeEnvironment` bounds the guest probe (including the
+first attempt, connection setup, and any retries on `Unavailable`) on a `RUNNING` actor to
+`-probe-running-budget` (default 3s; `0` or less ends the process at start). All three are
+server-wide flags of the `ate-env-api` binary; `ate-env manifest` does not set them, thus add them
+to the Deployment's arguments to change them. A healthy guest that does not answer within
+`-probe-running-budget` receives `GUEST_PROBE_UNREACHABLE`, and clients (`lost_sandbox_error`, the
+OpenHands state check, and `alive`) then report the sandbox as lost; keep the budget above the
+slowest connection setup plus guest answer. Setting `-probe-running-budget` to `200ms` or
 less runs one guest attempt with no retry and no `AE-31` `GetActor` re-read (sleeping the remaining
 budget on `Unavailable`); raising it to `5s` or more reaches or exceeds OpenHands
 `STATE_READ_TIMEOUT`/`ALIVE_PROBE_TIMEOUT` (5s), and `10s` or more reaches or exceeds
