@@ -11,6 +11,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   to configure `Server.ProbeRunningBudget` server-wide (`AE-51`, Ref #429). Values `<= 200ms` run
   one guest probe attempt with no retry and no `AE-31` `GetActor` re-read; DNS, TCP, TLS, and
   HTTP/2 setup count against the budget while the initial `GetActor` is excluded.
+- `integrations/openhands`: added `AteEnvWorkspace.attach_health_timeout` (strict bounded `/health`
+  wait on attach), `HealthTimeoutError(SandboxStartError, RuntimeError)` (health-wait timeouts now
+  raise `HealthTimeoutError` instead of bare `RuntimeError` so `except InfrastructureError` and
+  `classify_fault` match them, chained from `TimeoutError` with `pickle`/`copy` cause preservation),
+  opt-in `AteEnvWorkspace.probe_on_persistent_5xx`, and `assert_alive()` /
+  `ensure_alive_for_grading()` for pre-grading liveness and identity checks (`OH-46` to `OH-49`,
+  #411).
 - `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
   `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
   `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
@@ -2126,6 +2133,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 - `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
   non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
   #415).
+- `guest/process`: a second `Tracker.Close` call, sequential or concurrent, returns without a panic.
+  Before, it panicked with `close of closed channel` (`WF-35`, Ref #415). `Close` still stops only
+  the pruner and leaves running processes running.
 - `ate-env-guest`: a `WriteProcessInput` stream to a process that reads none of its stdin (pipe or
   PTY) now returns within 1 s when its caller cancels or disconnects, also while it waits behind
   another stream, and writes nothing after it returns. Before, the handler held the stdin lock until

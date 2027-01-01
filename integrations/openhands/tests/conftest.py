@@ -87,3 +87,11 @@ def stack(agent_server):
     """(api_url, state): fake ate-env-api and port proxy, agent-server on port 8000."""
     with serve(FakeAteEnv(upstreams={8000: agent_server})) as (api_url, state):
         yield api_url, state
+
+
+@pytest.fixture
+def no_finalizer(monkeypatch):
+    """Stub __del__, so a test proves explicit cleanup rather than CPython GC finalization."""
+    from ate_env_openhands import AteEnvWorkspace
+
+    monkeypatch.setattr(AteEnvWorkspace, "__del__", lambda self: None)
