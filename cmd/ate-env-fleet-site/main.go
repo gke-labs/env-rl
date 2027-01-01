@@ -35,8 +35,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
-	"github.com/agent-substrate/env/internal/fleetsite"
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/fleetsite"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 )
 
 const shutdownTimeout = 10 * time.Second

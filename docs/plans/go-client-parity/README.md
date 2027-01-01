@@ -114,12 +114,13 @@ Nothing registers on the default registry unless the caller passes it. The famil
 buckets are the Python ones, with `source="direct"`. Registration is idempotent per registry, as
 `telemetry/metrics.py` does it.
 
-### D8. Out of this plan
+### D8. Module path, and what stays out of this plan
 
-The Go module path (`github.com/agent-substrate/env` in `go.mod`, for a repository that lives at
-`gke-labs/env-rl`) is a separate decision; PR 1 makes the client importable from another module
-under either path. Also out: TLS to `ate-env-api`, a port-proxy client, the MCP surface and the
-benchmark trace-file mode.
+Decided (#118, option A): the Go module path is `github.com/gke-labs/env-rl`, the repository's own
+path, instead of `github.com/agent-substrate/env`, which resolves to the previous repository on the
+public proxy. PR #409 renamed `go.mod`, every import, the `go_package` options and the scripts, so
+`go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive. Out of this
+plan: TLS to `ate-env-api`, a port-proxy client, the MCP surface and the benchmark trace-file mode.
 
 ## 5. Pull request sequence
 
@@ -144,7 +145,7 @@ keeps the heuristic and PR 6 records `ate_env.timed_out` from it.
 - `clients/go/client.go`: `const DefaultAtespace = "ate-env"`; `Env()` uses it. `internal/ate` keeps
   its own constant.
 - `hack/verify/go-client-deps.sh`: fails when `go list -deps ./clients/go` names a package under
-  `github.com/agent-substrate/env/internal/`, `go.ate.dev/` or `k8s.io/`.
+  `github.com/gke-labs/env-rl/internal/`, `go.ate.dev/` or `k8s.io/`.
 - [AGENTS.md](../../../AGENTS.md), "Architecture invariants": outside tests, `clients/go` imports
   only `proto/ateenv/v1alpha` from this repository, because an external module that imports the
   client must not pull the Substrate control-plane module (enforced by the verify script).
@@ -274,8 +275,8 @@ keeps the heuristic and PR 6 records `ate_env.timed_out` from it.
 - As built: PR 8 added `clients/go/README.md` and compiled examples in `clients/go/example_test.go`,
   including a PTY (`StartProcessRequest.Tty` and `Process.Resize`) and an
   `errors.Is(err, ErrNotFound)` example. Only `ExampleNewClient` has an `// Output:` line and runs
-  under `go test`; the others need a reachable `ate-env-api`. The install section uses a `replace`
-  directive until the module path (D8) is decided.
+  under `go test`; the others need a reachable `ate-env-api`. The install section used a `replace`
+  directive until #409 renamed the module path (D8).
 
 - `clients/go/README.md`: install (`go get`), connect, create, shell and `Run` options, processes,
   stdin and signals, PTY, files, suspend and delete, readiness (wake on first call, `StartError`,
@@ -304,7 +305,7 @@ keeps the heuristic and PR 6 records `ate_env.timed_out` from it.
 
 | ID     | PR   | Criterion and command                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------ | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| AC-G1  | 1    | `go list -deps ./clients/go \| grep -E 'github\.com/agent-substrate/env/internal/\|go\.ate\.dev\|k8s\.io'` prints nothing (today it prints `internal/ate`, `internal/routertls` and `go.ate.dev/substrate/api/ateapi/v1`); `hack/verify/go-client-deps.sh` runs in the Go CI job and fails on a violation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| AC-G1  | 1    | `go list -deps ./clients/go \| grep -E 'github\.com/gke-labs/env-rl/internal/\|go\.ate\.dev\|k8s\.io'` prints nothing (today it prints `internal/ate`, `internal/routertls` and `go.ate.dev/substrate/api/ateapi/v1`); `hack/verify/go-client-deps.sh` runs in the Go CI job and fails on a violation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | AC-G2  | 2    | With the fixture, a guest call on a CRASHED actor returns an error where `errors.As(err, &se)` gives `se.Reason == "crashed"`; with `-wake-no-capacity-grace`, `"no-capacity"`; on `StartProcess`, `ReadFile` and `WriteFile`. `status.Code(err)` returns the code on every branch of `fromGRPCError`, `codes.NotFound` on an `ErrNotFound` error included; `errors.Is(err, ErrNotFound)` and `errors.Is(err, ErrProcessExited)` are unchanged                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | AC-G3  | 3    | `Run` with `Poll` never holds a stream while the process runs (the fixture router gains a count of open guest streams); the loader's `runPolledProcess` cases pass against the client; `Duration` is set; cancelling `ctx` kills the process                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | AC-G4  | 4    | `sh -c 'sleep 10'` with a 1 s timeout gives `TimedOut=true, ExitCode=137`; `sh -c 'kill -9 $$'` gives `TimedOut=false, ExitCode=137`; the Python e2e asserts the same two on `ExecResult.timed_out`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |

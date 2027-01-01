@@ -395,7 +395,8 @@ Key non-obvious points:
 - **Inside the actor**: File modifications persist in `/workspace` across process executions. Spool
   files live in `DefaultLogDir` (`/var/log/ate-jobs`) and are capped at `DefaultMaxLogBytes` (10 MB
   per stream for non-PTY commands). `guest/process.Tracker` prunes finished process records after
-  `DefaultRetentionPeriod` (1 hour) or when history exceeds `DefaultMaxRetainedProcesses` (100).
+  `DefaultRetentionPeriod` (1 hour), and drops the oldest one as each exit takes history past
+  `DefaultMaxRetainedProcesses` (100).
 
 ## Relationship to Substrate
 

@@ -127,7 +127,7 @@ def test_extract_changelog_unreleased(tmp_path: Path) -> None:
 
 def test_parse_go_mod(tmp_path: Path) -> None:
     (tmp_path / "go.mod").write_text(
-        "module github.com/agent-substrate/env\n\n"
+        "module github.com/gke-labs/env-rl\n\n"
         "go 1.27.5 // comment\n\n"
         "require go.ate.dev/substrate v0.6.1-0.20261028195031-475f49b02335\n"
         "require github.com/example/indirect-single v1.0.0 // indirect\n\n"

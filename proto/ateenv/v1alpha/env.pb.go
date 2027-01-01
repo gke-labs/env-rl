@@ -5302,7 +5302,7 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\x14ListPlacementDomains\x12+.ateenv.v1alpha.ListPlacementDomainsRequest\x1a,.ateenv.v1alpha.ListPlacementDomainsResponse\x12O\n" +
 	"\tWarmImage\x12 .ateenv.v1alpha.WarmImageRequest\x1a\x1e.ateenv.v1alpha.WarmImageEvent0\x01\x12_\n" +
 	"\x0eCheckImagePull\x12%.ateenv.v1alpha.CheckImagePullRequest\x1a&.ateenv.v1alpha.CheckImagePullResponse\x12k\n" +
-	"\x12MintPortCapability\x12).ateenv.v1alpha.MintPortCapabilityRequest\x1a*.ateenv.v1alpha.MintPortCapabilityResponseBCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
+	"\x12MintPortCapability\x12).ateenv.v1alpha.MintPortCapabilityRequest\x1a*.ateenv.v1alpha.MintPortCapabilityResponseB?Z=github.com/gke-labs/env-rl/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
 
 var (
 	file_proto_ateenv_v1alpha_env_proto_rawDescOnce sync.Once

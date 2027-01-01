@@ -26,7 +26,7 @@
 #   integrations/nemo-gym/hack/bake-task-image.sh python:3.12-slim gcr.io/PROJECT/py-task-guest
 #
 # Env:
-#   ATE_ENV_REPO   path to an agent-substrate/env checkout (default: this repo)
+#   ATE_ENV_REPO   path to a gke-labs/env-rl checkout (default: this repo)
 #   KO             ko binary (default: ko on PATH, else ~/go/bin/ko)
 set -o errexit -o nounset -o pipefail
 
@@ -39,7 +39,7 @@ BASE="$1"
 REPO="$2"
 ENV_REPO="${3:-${ATE_ENV_REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}}"
 KO="${KO:-$(command -v ko || echo "${HOME}/go/bin/ko")}"
-GUEST_PKG="github.com/agent-substrate/env/cmd/ate-env-guest"
+GUEST_PKG="github.com/gke-labs/env-rl/cmd/ate-env-guest"
 
 [[ -x "${KO}" ]] || { echo "ko not found (set \$KO or install to ~/go/bin)" >&2; exit 1; }
 [[ -d "${ENV_REPO}/cmd/ate-env-guest" ]] || {

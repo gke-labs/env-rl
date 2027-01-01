@@ -24,7 +24,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 )
 
 // tokenPrincipalPrefix is the prefix of the static token's principal and of

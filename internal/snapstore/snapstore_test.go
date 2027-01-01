@@ -27,7 +27,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/agent-substrate/env/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/envstore"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1282,17 +1282,21 @@ func TestSN8SnapstoreOrphanSweep(t *testing.T) {
 				bt.Fatalf("inside grace = (%d, %v), want (0, nil)", n, err)
 			}
 			n, err := s.SweepOrphans(bt.Context(), tagsOf(nil), time.Minute, now.Add(time.Minute))
-			if n != 9 || err == nil {
-				bt.Fatalf("after grace = (%d, %v), want 9 deleted and report", n, err)
+			// bad-origin and bad-state carry a uid and an origin or state value
+			// a newer release may write, so the sweep leaves them (SN-22).
+			if n != 7 || err == nil {
+				bt.Fatalf("after grace = (%d, %v), want 7 deleted and report", n, err)
 			}
 			msg := err.Error()
-			if strings.Count(msg, "the sweep deleted it") != 9 ||
+			if strings.Count(msg, "the sweep deleted it") != 7 || strings.Contains(msg, "bad-origin") || strings.Contains(msg, "bad-state") ||
 				!strings.Contains(msg, "empty-label") ||
 				!strings.Contains(msg, "written again") ||
 				!strings.Contains(msg, "lacks uid or resourceVersion") {
 				bt.Errorf("unexpected report:\n%s", msg)
 			}
 			if got, want := listNames(bt, client), []string{
+				ObjectName("team", "bad-origin"),
+				ObjectName("team", "bad-state"),
 				ObjectName("team", "conflict"),
 				ObjectName("team", "no-meta"),
 			}; !slices.Equal(got, want) {
