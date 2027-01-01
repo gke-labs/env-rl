@@ -573,8 +573,8 @@ func TestMainRefusesBadReactiveWakeVariable(t *testing.T) {
 	}
 }
 
-// TestMainRefusesPositionalArguments checks that main ends before it dials
-// the control plane when an argument is not a flag. The flag package stops
+// TestMainRefusesPositionalArguments checks WF-9 through main(): main ends
+// before it dials the control plane when an argument is not a flag. The flag package stops
 // at such an argument, so "-reactive-wake false" would turn the setting on
 // and drop each flag after it, -authz-policy-file included.
 func TestMainRefusesPositionalArguments(t *testing.T) {

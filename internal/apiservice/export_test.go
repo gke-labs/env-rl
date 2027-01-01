@@ -83,6 +83,16 @@ func (s *Server) RouterConns() []*grpc.ClientConn {
 	return out
 }
 
+// RouterAddr returns the address that guest calls dial.
+func (s *Server) RouterAddr() string { return s.routerAddr }
+
+// SetRouterAddr changes the address that guest calls dial. Call it before the
+// first guest call.
+func (s *Server) SetRouterAddr(addr string) { s.routerAddr = addr }
+
+// PickPooledRouterConn returns the pooled connection the next guest call gets.
+func (s *Server) PickPooledRouterConn() (*grpc.ClientConn, error) { return s.pickPooledRouterConn() }
+
 // IsAwakeCached reports whether targetActor is currently recorded as awake in the awake cache.
 func (s *Server) IsAwakeCached(targetActor string) bool {
 	if s.awakeEnvs == nil {

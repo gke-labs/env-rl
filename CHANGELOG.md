@@ -953,6 +953,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `ate-env manifest --router-pool-size=0`); operators running more than 4 `atenet-router` replicas
   behind `ClusterIP` should size `-router-pool-size` to at least their router replica count (see
   `docs/deployment.md`).
+- `ate-env-api`: with `-router-pool-size` above `0`, a pooled router connection that cannot
+  reconnect gets no guest call while another one is usable. Before, each call that came to it in the
+  rotation waited or failed with `Unavailable`, and `ProbeEnvironment` could report a healthy guest
+  as unreachable (`WF-9`, Ref #142).
 - `ate-env-api` exits at start on an argument that is not a flag. Before, `-reactive-wake false`
   turned the setting on and dropped each flag after it, `-authz-policy-file` included. Write
   `-reactive-wake=false`.
