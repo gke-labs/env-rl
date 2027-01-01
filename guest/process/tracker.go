@@ -404,8 +404,9 @@ func NewTracker(cfg TrackerConfig) (*Tracker, error) {
 	return t, nil
 }
 
-// Close stops the background pruner. Later calls do nothing. Close does not
-// signal running processes, and Start and Get keep working after it.
+// Close stops the background pruner. Close does not wait for the pruner to
+// exit. Later calls do nothing. Close does not signal running processes, and
+// Start and Get keep working after it.
 func (t *Tracker) Close() {
 	t.closeOnce.Do(func() { close(t.stopPruner) })
 }
