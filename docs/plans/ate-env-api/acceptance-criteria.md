@@ -482,8 +482,8 @@ is not in these criteria.
   concurrent, panicked with `close of closed channel`. The guest server calls it once, so only an
   embedder or a test that closes twice hit it. `Close` now closes the channel once.
   `TestWF35CloseIsIdempotent` runs up to 32 `Close` calls at once next to `Start` and `Get` and
-  checks the goroutine trace for the tracker's `prunerLoop`. `TestWF35ConcurrentFirstClose` races
-  16 first calls on each of 500 trackers, so a check-then-close guard fails without `-race`.
+  checks the goroutine trace for the tracker's `prunerLoop`. `TestWF35ConcurrentFirstClose` races 16
+  first calls on each of 500 trackers, so a check-then-close guard fails without `-race`.
 
 ### How the wake tests check them
 
