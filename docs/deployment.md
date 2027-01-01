@@ -268,15 +268,24 @@ router pod until the connection breaks or is idle for 30 m:
 - **Router scale-out**: a new router pod gets no calls from an `ate-env-api` replica until that
   replica reconnects. Restart `ate-env-api` to spread its connections again.
 - **Router rollout**: a pooled connection can stay on a draining pod for the 13 s `--drain-delay`
-  and the drain after it, and the exit of the pod cuts the streams on it. The SDKs
-  resume a cut output stream.
+  and the drain after it, and the exit of the pod cuts the streams on it. The SDKs resume a cut
+  output stream, except in Go `Process.Output` and Python `Process.output()`, which return the
+  failure.
+- **Failed connection**: a connection that cannot reconnect gets no calls while another connection
+  is usable. It reconnects by itself, with a backoff of up to about 120 s.
+- **Calls in flight**: all guest calls and open streams of a replica share the `N` connections. Each
+  one holds an HTTP/2 stream, and Envoy allows 1,024 streams per connection by default, which
+  Substrate `v1.1.0` does not change. Calls above the limit wait for a free stream. The pool rotates
+  by call and does not count the open streams, thus long streams can fill one connection before the
+  others. Set `N` well above the expected calls in flight divided by 1,024. The measurement below
+  covers 64 execs at once only.
 - **Certificates**: the 24 h `podidentity` client certificate and the `servicedns` CA reload at a
   handshake only (see [docs/security/threat-model.md](security/threat-model.md)).
 
 `-reactive-wake` is off by default. On an `ate-env-api` with one replica, turn it on with
-`ate-env manifest --reactive-wake` (or `ATE_ENV_REACTIVE_WAKE=true`) to skip the wake probe before a call to
-an environment cached as awake. Keep it off when `--api-replicas` is above 1: each replica keeps its
-own 10 m `boundedAwakeCache` (see [docs/security/threat-model.md](security/threat-model.md) for the
+`ate-env manifest --reactive-wake` (or `ATE_ENV_REACTIVE_WAKE=true`) to skip the wake probe before
+most calls to an environment cached as awake (`WriteFile` and `WriteProcessInput` still send it).
+Keep it off when `--api-replicas` is above 1: each replica keeps its own 10 m `boundedAwakeCache` (see [docs/security/threat-model.md](security/threat-model.md) for the
 `SignalProcess` and older-guest replay limits). With `-reactive-wake`, if an environment fails on a
 cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
 read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
