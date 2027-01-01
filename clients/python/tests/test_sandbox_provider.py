@@ -2072,6 +2072,39 @@ def test_tx38_warmer_rollback_finish_consistency_and_shutdown_interrupts(caplog)
     assert comp_max_active[0] == 1
     assert comp_calls[0] == 2
 
+    # 11. Second _warmer_lock.acquire(blocking=False) in close() closes warmers if first acquire missed
+    #     a concurrent release right before _deferred_warmer_close was set.
+    w11_closed = [0]
+
+    class _W11Warmer:
+        def close(self) -> Any:
+            w11_closed[0] += 1
+            return None
+
+    class _RetryLock:
+        def __init__(self) -> None:
+            self.attempts = 0
+            self.released = 0
+
+        def acquire(self, blocking: bool = True) -> bool:
+            self.attempts += 1
+            return self.attempts >= 2
+
+        def release(self) -> None:
+            self.released += 1
+
+    fleet11, _ = _make_fleet()
+    p11 = SubstrateSandboxProvider(fleet11)
+    p11._rollout_warmer = _W11Warmer()
+    retry_lock = _RetryLock()
+    p11._warmer_lock = retry_lock  # type: ignore[assignment]
+    p11.close()
+    assert retry_lock.attempts == 2
+    assert retry_lock.released == 1
+    assert w11_closed[0] == 1
+    assert p11._rollout_warmer is None
+    assert p11._deferred_warmer_close is False
+
 
 @pytest.mark.asyncio
 async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner(
@@ -2212,7 +2245,209 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
         assert not th.is_alive()
         assert close_errs == []
         assert len(acq_errs) == 1
+        assert isinstance(acq_errs[0], RuntimeError) and "closed" in str(acq_errs[0]), acq_errs
         assert drv._loop_runner is None
+
+    # (c2) close() while a failing fleet.acquire() is in flight re-closes restarted driver and raises closed error
+    def _case_failed_late_acquire() -> None:
+        p, drv = _make_provider()
+        in_acq = threading.Event()
+        release_acq = threading.Event()
+        orig_acquire = drv.acquire
+
+        def _failing_late_acquire(*args: Any, **kwargs: Any) -> Any:
+            in_acq.set()
+            assert release_acq.wait(timeout=5.0)
+            # Touch the driver after close() so a new LoopRunner starts, then fail.
+            try:
+                orig_acquire(*args, **kwargs)
+            except Exception:
+                pass
+            raise RuntimeError("backend create failed after close")
+
+        drv.acquire = _failing_late_acquire  # type: ignore[method-assign]
+        acq_errs: list[BaseException] = []
+
+        def _acq() -> None:
+            try:
+                p.acquire(_spec("fail-late", IMG_A, "public"))
+            except BaseException as exc:
+                acq_errs.append(exc)
+
+        th = threading.Thread(target=_acq)
+        th.start()
+        try:
+            assert in_acq.wait(timeout=5.0)
+            p.close()
+        finally:
+            release_acq.set()
+            th.join(timeout=5.0)
+        assert not th.is_alive()
+        assert len(acq_errs) == 1
+        assert isinstance(acq_errs[0], RuntimeError) and "closed" in str(acq_errs[0]), acq_errs
+        assert isinstance(acq_errs[0].__cause__, RuntimeError)
+        assert drv._loop_runner is None
+
+    # (f) close() returning before real SubstrateBackendDriver.release() finishes still re-closes driver
+    def _case_late_release() -> None:
+        p, drv = _make_provider()
+        sbx = p.acquire(_spec("rel-race", IMG_A, "public"))
+        in_rel = threading.Event()
+        release_rel = threading.Event()
+        orig_release = drv.release
+        runner_ref: list[Any] = []
+
+        def _slow_release(*args: Any, **kwargs: Any) -> Any:
+            in_rel.set()
+            assert release_rel.wait(timeout=5.0)
+            res = orig_release(*args, **kwargs)
+            runner_ref.append(drv._loop_runner)
+            return res
+
+        drv.release = _slow_release  # type: ignore[method-assign]
+        rel_errs: list[BaseException] = []
+        orig_drain_timeout = sp_mod._CLOSE_DRAIN_TIMEOUT_S
+
+        def _do_rel() -> None:
+            try:
+                p.release(sbx)
+            except BaseException as exc:
+                rel_errs.append(exc)
+
+        th_rel = threading.Thread(target=_do_rel)
+        th_rel.start()
+        try:
+            assert in_rel.wait(timeout=5.0)
+            sp_mod._CLOSE_DRAIN_TIMEOUT_S = 0.05
+            # close() times out waiting for the in-flight release and returns first.
+            p.close()
+            assert p._fleet_closed is True
+            release_rel.set()
+        finally:
+            sp_mod._CLOSE_DRAIN_TIMEOUT_S = orig_drain_timeout
+            release_rel.set()
+            th_rel.join(timeout=5.0)
+        assert not th_rel.is_alive()
+        assert rel_errs == []
+        assert drv._loop_runner is None
+        assert p._reclose_needed is False
+        assert p._inflight_releases == {}
+        assert p._late_recloses_inflight == {}
+        if runner_ref and runner_ref[0] is not None:
+            assert not runner_ref[0]._thread.is_alive()
+
+    # (f2) Two overlapping late releases finishing after close() returns re-close fleet once,
+    #      even if a late acquire entry is still registered in _inflight_acquires.
+    def _case_two_late_releases() -> None:
+        p, drv = _make_provider()
+        sbx1 = p.acquire(_spec("rel2-a", IMG_A, "public"))
+        sbx2 = p.acquire(_spec("rel2-b", IMG_A, "public"))
+        both_in_rel = threading.Barrier(3, timeout=5.0)
+        release_rel = threading.Event()
+        exit_barrier = threading.Barrier(2, timeout=5.0)
+        orig_release = drv.release
+        orig_fleet_close = p._fleet.close
+        close_calls = [0]
+
+        def _counting_close() -> None:
+            close_calls[0] += 1
+            orig_fleet_close()
+
+        def _slow_release(*args: Any, **kwargs: Any) -> Any:
+            both_in_rel.wait()
+            assert release_rel.wait(timeout=5.0)
+            res = orig_release(*args, **kwargs)
+            exit_barrier.wait()
+            return res
+
+        drv.release = _slow_release  # type: ignore[method-assign]
+        p._fleet.close = _counting_close  # type: ignore[method-assign]
+        rel_errs: list[BaseException] = []
+        orig_drain_timeout = sp_mod._CLOSE_DRAIN_TIMEOUT_S
+
+        def _do_rel(sbx: SubstrateSandbox) -> None:
+            try:
+                p.release(sbx)
+            except BaseException as exc:
+                rel_errs.append(exc)
+
+        t1 = threading.Thread(target=_do_rel, args=(sbx1,))
+        t2 = threading.Thread(target=_do_rel, args=(sbx2,))
+        t1.start()
+        t2.start()
+        try:
+            both_in_rel.wait()
+            sp_mod._CLOSE_DRAIN_TIMEOUT_S = 0.05
+            p.close()
+            assert p._fleet_closed is True
+            assert close_calls[0] == 1
+            # Simulate a late acquire between its own re-close and unregistering.
+            with p._state_lock:
+                p._inflight_acquires[-1] = 1
+            release_rel.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        finally:
+            sp_mod._CLOSE_DRAIN_TIMEOUT_S = orig_drain_timeout
+            with p._state_lock:
+                p._inflight_acquires.pop(-1, None)
+            release_rel.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert rel_errs == []
+        assert close_calls[0] == 2
+        assert drv._loop_runner is None
+        assert p._reclose_needed is False
+        assert p._inflight_releases == {}
+        assert p._late_recloses_inflight == {}
+
+    # (f3) Late release whose fleet.release() raises after close() returns still re-closes fleet
+    #      and propagates the original exception.
+    def _case_late_release_exception() -> None:
+        p, drv = _make_provider()
+        sbx = p.acquire(_spec("rel-err", IMG_A, "public"))
+        in_rel = threading.Event()
+        release_rel = threading.Event()
+        orig_release = drv.release
+
+        def _failing_release(*args: Any, **kwargs: Any) -> Any:
+            in_rel.set()
+            assert release_rel.wait(timeout=5.0)
+            orig_release(*args, **kwargs)
+            raise RuntimeError("late release boom")
+
+        drv.release = _failing_release  # type: ignore[method-assign]
+        rel_errs: list[BaseException] = []
+        orig_drain_timeout = sp_mod._CLOSE_DRAIN_TIMEOUT_S
+
+        def _do_rel() -> None:
+            try:
+                p.release(sbx)
+            except BaseException as exc:
+                rel_errs.append(exc)
+
+        th_rel = threading.Thread(target=_do_rel)
+        th_rel.start()
+        try:
+            assert in_rel.wait(timeout=5.0)
+            sp_mod._CLOSE_DRAIN_TIMEOUT_S = 0.05
+            p.close()
+            assert p._fleet_closed is True
+            release_rel.set()
+        finally:
+            sp_mod._CLOSE_DRAIN_TIMEOUT_S = orig_drain_timeout
+            release_rel.set()
+            th_rel.join(timeout=5.0)
+        assert not th_rel.is_alive()
+        assert len(rel_errs) == 1
+        assert isinstance(rel_errs[0], RuntimeError) and "late release boom" in str(
+            rel_errs[0]
+        )
+        assert drv._loop_runner is None
+        assert p._reclose_needed is False
+        assert p._inflight_releases == {}
+        assert p._late_recloses_inflight == {}
 
     # (d) close() racing with two late acquire() handles returning after first fleet.close()
     def _case_two_late_acquires() -> None:
@@ -2321,7 +2556,11 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
         _case_warm_step,
         _case_finish_step,
         _case_slow_create_environment,
+        _case_failed_late_acquire,
         _case_two_late_acquires,
         _case_close_warmers,
+        _case_late_release,
+        _case_two_late_releases,
+        _case_late_release_exception,
     ):
         await asyncio.to_thread(case)

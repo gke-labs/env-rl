@@ -473,6 +473,8 @@ class SubstrateSandboxProvider:
         self._state_lock = threading.RLock()
         self._acquire_cv = threading.Condition(self._state_lock)
         self._inflight_acquires: dict[int, int] = {}
+        self._inflight_releases: dict[int, int] = {}
+        self._late_recloses_inflight: dict[int, int] = {}
         self._closed = False
         self._fleet_closed = False
         self._closing_fleet_tid: int | None = None
@@ -486,9 +488,18 @@ class SubstrateSandboxProvider:
         )
 
     def _other_inflight_locked(self, tid: int) -> int:
-        return sum(
+        acquires = sum(
             cnt for owner, cnt in self._inflight_acquires.items() if owner != tid
         )
+        releases = sum(
+            cnt for owner, cnt in self._inflight_releases.items() if owner != tid
+        )
+        recloses = sum(
+            cnt
+            for owner, cnt in self._late_recloses_inflight.items()
+            if owner != tid
+        )
+        return acquires + releases + recloses
 
     def _close_fleet_serialized(self) -> None:
         """Call self._fleet.close() serialized under _close_lock.
@@ -606,7 +617,29 @@ class SubstrateSandboxProvider:
                 raise RuntimeError("SubstrateSandboxProvider is closed")
             self._inflight_acquires[tid] = self._inflight_acquires.get(tid, 0) + 1
         try:
-            handle = self._fleet.acquire(task)
+            try:
+                handle = self._fleet.acquire(task)
+            except BaseException as exc:
+                with self._state_lock:
+                    closing = self._closed
+                if closing:
+                    with self._close_lock:
+                        with self._state_lock:
+                            reclose_now = self._fleet_closed
+                            if not reclose_now:
+                                self._reclose_needed = True
+                        if reclose_now:
+                            try:
+                                self._close_fleet_serialized()
+                            except Exception:
+                                logger.warning(
+                                    "Failed to re-close fleet after failed late acquire",
+                                    exc_info=True,
+                                )
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    raise RuntimeError("SubstrateSandboxProvider is closed") from exc
+                raise
             with self._state_lock:
                 closing = self._closed
             if closing:
@@ -654,11 +687,50 @@ class SubstrateSandboxProvider:
             raise ValueError(
                 f"sandbox {sandbox.sandbox_id!r} does not belong to this SubstrateSandboxProvider"
             )
+        tid = threading.get_ident()
         with sandbox._lock:
             if sandbox._closed:
                 return
-            self._fleet.release(sandbox.handle)
-            sandbox._closed = True
+            with self._state_lock:
+                self._inflight_releases[tid] = self._inflight_releases.get(tid, 0) + 1
+            try:
+                self._fleet.release(sandbox.handle)
+                sandbox._closed = True
+            finally:
+                reclose_now = False
+                with self._state_lock:
+                    rem = self._inflight_releases.get(tid, 1) - 1
+                    if rem <= 0:
+                        self._inflight_releases.pop(tid, None)
+                    else:
+                        self._inflight_releases[tid] = rem
+                    if self._closed:
+                        if self._fleet_closed and not self._inflight_releases:
+                            reclose_now = True
+                            self._reclose_needed = False
+                            self._late_recloses_inflight[tid] = (
+                                self._late_recloses_inflight.get(tid, 0) + 1
+                            )
+                        else:
+                            self._reclose_needed = True
+                    if not reclose_now:
+                        self._acquire_cv.notify_all()
+                if reclose_now:
+                    try:
+                        self._close_fleet_serialized()
+                    except Exception:
+                        logger.warning(
+                            "Failed to re-close fleet after late release",
+                            exc_info=True,
+                        )
+                    finally:
+                        with self._state_lock:
+                            rem = self._late_recloses_inflight.get(tid, 1) - 1
+                            if rem <= 0:
+                                self._late_recloses_inflight.pop(tid, None)
+                            else:
+                                self._late_recloses_inflight[tid] = rem
+                            self._acquire_cv.notify_all()
 
     def warm_step(
         self,

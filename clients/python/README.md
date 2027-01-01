@@ -1732,6 +1732,11 @@ backend-agnostic `Sandbox`, `SandboxProvider`, and `WarmupController` protocols 
   `"public"` maps to `rollout_egress_policy` (falling back to `FleetConfig.egress_policy`, server
   default, or deny-all when `None`). When the effective rollout policy is also deny-all, rollout and
   grading share a single `"shared"` `LookaheadWarmer`.
+- **Sync-only lifecycle:** `SubstrateSandboxProvider` is synchronous only and rejects
+  `AsyncSandboxFleet`. If an async caller wraps `provider.acquire(...)` in `asyncio.to_thread(...)`
+  and cancels the coroutine after `acquire()` has started, the worker thread cannot be interrupted
+  and its returned handle is dropped, leaving the sandbox alive until `provider.close()` or its TTL
+  expires.
 - **Clean-copy grading handoff:** `release_rollout_before_grade(provider, rollout_sandbox, grade_spec)`
   is a context manager that validates `grade_spec`, releases the rollout handle before acquiring a
   deny-all grading sandbox, yields `(grade_sandbox, transition)` (a `CleanGradeTransition` timing
