@@ -1066,3 +1066,96 @@ def test_oh49_assert_alive_timeout_budget_and_non_retryable_errors(
         ) as caught_budget:
             ws2.assert_alive(timeout=0.5)
         assert caught_budget.value.status == "TimeoutError"
+
+
+def test_oh46_strict_attach_bounds_session_key_check(stack, tmp_path, monkeypatch):
+    """OH-46: strict attach bounds _check_session_key() with attach_health_timeout instead of 600s read_timeout."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as created:
+        seen_timeouts: list[object] = []
+        real_client_get = httpx.Client.get
+
+        def _stall_session_check(self_client, url, *args, **kwargs):
+            if "bash_events/search" in str(url):
+                seen_timeouts.append(kwargs.get("timeout"))
+                raise httpx.ReadTimeout("stalled session key check")
+            return real_client_get(self_client, url, *args, **kwargs)
+
+        monkeypatch.setattr(httpx.Client, "get", _stall_session_check)
+        with pytest.raises(httpx.ReadTimeout, match="stalled session key check"):
+            AteEnvWorkspace(
+                env_id=created.env_id,
+                api_url=api_url,
+                proxy_url=state.proxy_url,
+                api_key=created.api_key,
+                working_dir=str(tmp_path / "work"),
+                attach_health_timeout=0.35,
+                read_timeout=4.0,
+            )
+        assert seen_timeouts == [pytest.approx(0.35)]
+
+
+def test_oh48_persistent_5xx_unreachable_recovery_and_resume(
+    stack, tmp_path, monkeypatch, caplog
+):
+    """OH-48: transient UNREACHABLE is not permanently cached on persistent-5xx path and startup probe failure logs WARNING."""
+    import logging
+
+    api_url, state = stack
+    # Failed startup identity probe logs at WARNING level.
+    orig_probe_code = state.probe_code
+    state.probe_code = grpc.StatusCode.UNAVAILABLE
+    try:
+        with caplog.at_level(logging.WARNING, logger=ws_mod.__name__):
+            with make(api_url, state, tmp_path) as _ws_warn:
+                pass
+        assert any(
+            "initial liveness probe" in r.message and r.levelno == logging.WARNING
+            for r in caplog.records
+        )
+    finally:
+        state.probe_code = orig_probe_code
+
+    # Transient UNREACHABLE -> REACHABLE on probe_on_persistent_5xx=True does not poison later 500s.
+    with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws:
+        transport = ws.client._transport
+        assert isinstance(transport, ws_mod._LostSandboxTransport)
+
+        def _json_500(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"detail": "app error"})
+
+        orig_inner = transport._inner
+        transport._inner = httpx.MockTransport(_json_500)
+        try:
+            # 1. Two consecutive JSON 500s while guest is UNREACHABLE -> SandboxLostError(reason="unreachable"),
+            #    without permanently caching "unreachable" in _final_state.
+            state.envs[ws.env_id]["guest_probe"] = int(GuestProbe.UNREACHABLE)
+            resp1 = ws.client.get("/api/test")
+            assert resp1.status_code == 500
+            with pytest.raises(SandboxLostError) as caught:
+                ws.client.get("/api/test")
+            assert caught.value.reason == "unreachable"
+            assert transport._final_state is None
+
+            # 2. Guest recovers to REACHABLE; after throttle window expires, later JSON 500s pass through.
+            state.envs[ws.env_id]["guest_probe"] = int(GuestProbe.REACHABLE)
+            transport._last_non_final_check = 0.0
+            resp2 = ws.client.get("/api/test")
+            assert resp2.status_code == 500
+            resp3 = ws.client.get("/api/test")
+            assert resp3.status_code == 500
+
+            # 3. Even if _final_state was set to "unreachable" (e.g. via an earlier ambiguous text/plain 502),
+            #    a < 500 response or resume() clears it when probe_on_persistent_5xx=True.
+            transport._final_state = "unreachable"
+            transport._inner = httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"ok": True})
+            )
+            assert ws.client.get("/api/test").status_code == 200
+            assert transport._final_state is None
+
+            transport._final_state = "unreachable"
+            ws._reset_persistent_5xx()
+            assert transport._final_state is None
+        finally:
+            transport._inner = orig_inner

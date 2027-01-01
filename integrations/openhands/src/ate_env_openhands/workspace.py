@@ -650,6 +650,8 @@ class _LostSandboxTransport(httpx.BaseTransport):
         env_id: str,
         where: str,
         state_timeout: float,
+        *,
+        cache_unreachable: bool = True,
     ) -> EnvironmentStatus | str | None:
         """Read environment state at most once per STATE_CHECK_INTERVAL, sharing
         one in-flight RPC across concurrent callers and caching terminal states."""
@@ -661,7 +663,9 @@ class _LostSandboxTransport(httpx.BaseTransport):
             call_timeout = min(STATE_READ_TIMEOUT, remaining)
             leader = False
             with self._state_lock:
-                if self._final_state is not None:
+                if self._final_state is not None and (
+                    cache_unreachable or self._final_state != "unreachable"
+                ):
                     return self._final_state
                 now = time.monotonic()
                 if (
@@ -743,7 +747,9 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 read.final = final
                 read.short_timeout = short_timeout
                 with self._state_lock:
-                    if final is not None:
+                    if final is not None and (
+                        cache_unreachable or final != "unreachable"
+                    ):
                         self._final_state = final
                     elif completed and not short_timeout:
                         self._last_non_final_check = time.monotonic()
@@ -811,6 +817,12 @@ class _LostSandboxTransport(httpx.BaseTransport):
         if code < 500:
             with self._state_lock:
                 self._consecutive_5xx = 0
+                if (
+                    ws is not None
+                    and ws.probe_on_persistent_5xx
+                    and self._final_state == "unreachable"
+                ):
+                    self._final_state = None
         elif ws is not None and ws.probe_on_persistent_5xx and code in _PERSISTENT_5XX_STATUSES:
             with self._state_lock:
                 self._consecutive_5xx += 1
@@ -833,12 +845,14 @@ class _LostSandboxTransport(httpx.BaseTransport):
         else:
             ambiguous = False
 
+        persistent_5xx_probe = False
         if not ambiguous and code in _PERSISTENT_5XX_STATUSES and (
             ws is not None
             and ws.probe_on_persistent_5xx
             and consecutive_5xx >= _PERSISTENT_5XX_PROBE_THRESHOLD
         ):
             ambiguous = True
+            persistent_5xx_probe = True
 
         if not ambiguous or ws is None or env_id is None:
             return self._wrap_response(resp)
@@ -852,7 +866,14 @@ class _LostSandboxTransport(httpx.BaseTransport):
         )
 
         try:
-            final = self._read_state(ws, atespace, env_id, where, state_timeout)
+            final = self._read_state(
+                ws,
+                atespace,
+                env_id,
+                where,
+                state_timeout,
+                cache_unreachable=not persistent_5xx_probe,
+            )
         except BaseException:
             resp.close()
             raise
@@ -1060,8 +1081,11 @@ class AteEnvWorkspace(RemoteWorkspace):
         gt=0.0,
         le=_MAX_TIMEOUT_S,
         allow_inf_nan=False,
-        description="Optional override /health wait budget in seconds when attaching to "
-        "an existing env_id (OH-46). Leaves create_timeout and health_check_timeout "
+        description="Optional override timeout in seconds when attaching to an existing "
+        "env_id (OH-46). Bounds the /health wait (strict), the initial identity probe "
+        "(capped at START_PROBE_TIMEOUT), and the session-key check (capped at "
+        "read_timeout); _ensure_working_dir uses 30 s and _check_versions / subsequent "
+        "SDK calls use read_timeout. Leaves create_timeout and health_check_timeout "
         "unchanged for cold creates.",
     )
     probe_on_persistent_5xx: bool = Field(
@@ -1170,9 +1194,22 @@ class AteEnvWorkspace(RemoteWorkspace):
                 else self.health_check_timeout
             )
             self._wait_for_health(timeout=wait_timeout, strict=strict_attach)
-            self._record_initial_identity()
+            probe_timeout = (
+                min(START_PROBE_TIMEOUT, self.attach_health_timeout)
+                if strict_attach and self.attach_health_timeout is not None
+                else START_PROBE_TIMEOUT
+            )
+            self._record_initial_identity(timeout=probe_timeout)
             super().model_post_init(context)
-            self._check_session_key()
+            key_timeout: float | None = None
+            if strict_attach and self.attach_health_timeout is not None:
+                read_t = getattr(self, "read_timeout", None)
+                key_timeout = (
+                    min(self.attach_health_timeout, float(read_t))
+                    if isinstance(read_t, (int, float)) and read_t > 0
+                    else self.attach_health_timeout
+                )
+            self._check_session_key(timeout=key_timeout)
             self._ensure_working_dir()
             self._check_versions()
             self._reset_persistent_5xx()
@@ -1449,7 +1486,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             boot_mismatch = bool(kept_boot and guest_boot_id and guest_boot_id != kept_boot)
             return uid_mismatch, boot_mismatch
 
-    def _record_initial_identity(self) -> None:
+    def _record_initial_identity(self, *, timeout: float = START_PROBE_TIMEOUT) -> None:
         """Probe once after the first health wait to record sandbox identity (OH-29).
 
         A probe failure does not fail workspace start; the first later probe records it.
@@ -1461,12 +1498,12 @@ class AteEnvWorkspace(RemoteWorkspace):
                 self._ate().probe(
                     self.env_id,
                     atespace=self.atespace,
-                    timeout=START_PROBE_TIMEOUT,
+                    timeout=timeout,
                 ),
-                timeout=START_PROBE_TIMEOUT,
+                timeout=timeout,
             )
         except Exception as exc:
-            logger.debug(
+            logger.warning(
                 "initial liveness probe of %s/%s skipped: %s",
                 self.atespace,
                 self.env_id,
@@ -1544,6 +1581,8 @@ class AteEnvWorkspace(RemoteWorkspace):
             if isinstance(transport, _LostSandboxTransport):
                 with transport._state_lock:
                     transport._consecutive_5xx = 0
+                    if transport._final_state == "unreachable":
+                        transport._final_state = None
 
     def assert_alive(
         self,
@@ -2065,7 +2104,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 status="EnvironmentStatus.DELETING",
             )
 
-    def _check_session_key(self) -> None:
+    def _check_session_key(self, *, timeout: float | None = None) -> None:
         """Fail at construction when the agent-server rejects api_key.
 
         /health answers without a key; the command API does not. The SDK turns
@@ -2075,7 +2114,10 @@ class AteEnvWorkspace(RemoteWorkspace):
         serves it behind the session key. Check it again when the pin moves; a
         404 skips the check with a warning instead of failing.
         """
-        resp = self.client.get(f"{self.api_prefix}/bash/bash_events/search", params={"limit": 1})
+        kwargs: dict[str, Any] = {"params": {"limit": 1}}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        resp = self.client.get(f"{self.api_prefix}/bash/bash_events/search", **kwargs)
         if resp.status_code in (401, 403):
             detail = f"HTTP {resp.status_code}: {resp.text.strip()[:200]}"
             if _from_port_proxy(resp):
