@@ -7,6 +7,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/openhands`: added `AteEnvWorkspace.attach_health_timeout` (strict bounded `/health`
+  wait on attach), `HealthTimeoutError(SandboxStartError, RuntimeError)` (health-wait timeouts now
+  raise `HealthTimeoutError` instead of bare `RuntimeError` so `except InfrastructureError` and
+  `classify_fault` match them, chained from `TimeoutError` with `pickle`/`copy` cause preservation),
+  opt-in `AteEnvWorkspace.probe_on_persistent_5xx`, and `assert_alive()` /
+  `ensure_alive_for_grading()` for pre-grading liveness and identity checks (`OH-46` to `OH-49`,
+  #411).
 - `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
   `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
   `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
