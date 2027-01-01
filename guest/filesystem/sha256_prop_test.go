@@ -305,9 +305,10 @@ func TestSH17ChunkingDigestProperty(t *testing.T) {
 // TestSH17SeekOffsetModel checks SH-17 (with SH-6 and SH-9): any sequence of
 // WriteFile calls at offsets around the end of the file leaves the file equal
 // to a byte-slice model. Offset 0 truncates, a positive offset zero-fills past
-// the end, an empty write at a positive offset keeps the length, a mismatching expected_sha256 at offset 0 leaves the file alone,
-// and one at a positive offset returns DATA_LOSS after writing in place. One
-// write in about 30 is 65537 to 70000 bytes, so writes and reads cross 64 KiB.
+// the end, an empty write at a positive offset keeps the length, a mismatching
+// expected_sha256 at offset 0 leaves the file alone, and one at a positive
+// offset returns DATA_LOSS after writing in place. One write in about 30 is
+// 65537 to 70000 bytes, so writes and reads cross 64 KiB.
 func TestSH17SeekOffsetModel(t *testing.T) {
 	base := t.TempDir()
 	rapid.Check(t, func(rt *rapid.T) {
