@@ -160,6 +160,9 @@ START_PROBE_TIMEOUT = 10.0
 ATTACH_POLL_BACKOFF_S: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0)
 # Maximum UTF-8 byte length of the redacted err field in attach trace records (OH-43).
 _ATTACH_TRACE_MAX_ERR_BYTES = 4096
+# Minimum length for substring replacement of explicit secrets so short test keys
+# (e.g. "e") do not mangle diagnostic text like "connection refused".
+_MIN_SECRET_REDACT_LEN = 4
 # Serializes append writes to openhands-attach-<pid>.jsonl across threads in one process.
 _ATTACH_TRACE_LOCK = threading.Lock()
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
@@ -405,7 +408,10 @@ def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str
         if not raw or not raw.strip():
             continue
         for variant in (raw, raw.strip()):
-            if variant and variant not in seen:
+            if (
+                len(variant) >= _MIN_SECRET_REDACT_LEN
+                and variant not in seen
+            ):
                 seen.add(variant)
                 candidates.append(variant)
     candidates.sort(key=len, reverse=True)
@@ -538,7 +544,9 @@ def _is_json_media_type(media_type: str) -> bool:
     return media_type == "application/json" or media_type.endswith("+json")
 
 
-def _response_detail(resp: httpx.Response) -> str:
+def _response_detail(
+    resp: httpx.Response, *, secrets_to_redact: tuple[str, ...] | None = None
+) -> str:
     chunk = b""
     try:
         for part in resp.iter_bytes():
@@ -549,7 +557,12 @@ def _response_detail(resp: httpx.Response) -> str:
         pass
     if not chunk:
         return f"HTTP {resp.status_code}"
-    raw = _redact(chunk.decode("utf-8", errors="replace"))
+    decoded = chunk.decode("utf-8", errors="replace")
+    raw = (
+        _redact_trace_err(decoded, secrets_to_redact)
+        if secrets_to_redact is not None
+        else _redact(decoded)
+    )
     text = _CONTROL_CHARS_RE.sub(" ", raw).strip()[:200]
     return f"HTTP {resp.status_code}: {text}" if text else f"HTTP {resp.status_code}"
 
@@ -1811,10 +1824,13 @@ class AteEnvWorkspace(RemoteWorkspace):
                             "SUBSTRATE_ENV_TLS_CA_FILE, _SERVER_NAME and _CLIENT_CERT"
                         ) from exc
                 else:
+                    pool.cookies.clear()
                     code = resp.status_code
                     if 200 <= code < 300:
                         return
-                    last = _response_detail(resp)
+                    last = _response_detail(
+                        resp, secrets_to_redact=self._secret_values(headers)
+                    )
                     self._raise_if_gone(resp, last)
                     if code in (401, 403):
                         raise PermissionError(

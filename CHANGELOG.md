@@ -12,7 +12,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `(0.05, 0.1, 0.25, 0.5, 1.0)` s (honoring numeric `Retry-After` on `503` up to `1.0` s) over a
   pooled `httpx.Client`, and opt-in fast-attach toggles `skip_ensure_working_dir` and
   `skip_version_check` (`OH-43` to `OH-45`, #410). `_wait_for_health` now reuses one pooled
-  `httpx.Client` (and one TLS context) per health wait rather than reloading TLS files on each poll.
+  `httpx.Client` (and one TLS context) per health wait rather than reloading TLS files on each poll,
+  and a `KeyboardInterrupt` (or other `BaseException`) after environment creation now runs
+  post-create cleanup (deleting the environment unless `delete_on_exit=False`) even when the new
+  options are off.
 - `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
   `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
   `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`

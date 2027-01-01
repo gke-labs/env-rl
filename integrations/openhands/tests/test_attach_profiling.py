@@ -278,8 +278,52 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
         "HTTP 401: Bearer PART1 PART2", secrets_to_redact=("PART1 PART2",)
     )
     assert bearer_spaced == "HTTP 401: Bearer ***"
+    # Short secrets (< _MIN_SECRET_REDACT_LEN) do not mangle diagnostic text, while >= 4 chars redact.
+    assert (
+        wsmod._redact_trace_err(
+            "connection refused", secrets_to_redact=("e", "ab", "con")
+        )
+        == "connection refused"
+    )
+    assert (
+        wsmod._redact_trace_err("bad abcd value", secrets_to_redact=("abcd",))
+        == "bad *** value"
+    )
     surrogate_safe = wsmod._redact_trace_err("diagnostic: \udcff")
     assert surrogate_safe.encode("utf-8") == b"diagnostic: ?"
+
+    # 3b. 502 response body echoing api_key and api_token (including a secret crossing the 200-char
+    #     truncation boundary at index 190) is redacted from RuntimeError before truncation.
+    with serve(FakeAteEnv(api_token="BODY_TOK_502")) as (api_url, state):
+        pad = "p" * 168
+        body_transport = httpx.MockTransport(
+            lambda req: httpx.Response(
+                502,
+                text=f"upstream BODY_TOK_502 {pad}BODY_KEY_502",
+            )
+        )
+        real_httpx_client = httpx.Client
+
+        def _client_with_502(*args, **kwargs):
+            kwargs.pop("verify", None)
+            return real_httpx_client(transport=body_transport)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(wsmod.httpx, "Client", _client_with_502)
+            with pytest.raises(RuntimeError) as body_exc:
+                make(
+                    api_url,
+                    state,
+                    tmp_path,
+                    api_key="BODY_KEY_502",
+                    api_token="BODY_TOK_502",
+                    health_check_timeout=0.1,
+                )
+        assert "BODY_KEY" not in str(body_exc.value)
+        assert "BODY_TOK" not in str(body_exc.value)
+        assert "***" in str(body_exc.value)
+        assert "HTTP 502" in str(body_exc.value)
+        assert state.deletes == [state.creates[0]["id"]]
 
     # 4. Broken api_token_file during failure does not raise in finally and does not leak secret.
     tok_file = tmp_path / "tok.txt"
@@ -328,6 +372,7 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
     assert [r["err"] for r in records] == [
         f"{rec1_type} (wait_for_health)",
         f"{rec2_type} (wait_for_health)",
+        "RuntimeError (wait_for_health)",
         "RuntimeError (wait_for_health)",
         "PermissionError (wait_for_health)",
     ]
@@ -491,6 +536,7 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
         class _RetryAfterClient:
             def __init__(self, *args, **kwargs):
                 self.is_closed = False
+                self.cookies = httpx.Cookies()
 
             def __enter__(self):
                 return self
@@ -576,6 +622,33 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
                 with pytest.raises(RuntimeError, match="did not answer /health"):
                     real_wait(ws, timeout=timeout_s)
             assert clamp_sleeps == [pytest.approx(timeout_s)]
+
+        # Set-Cookie from a 503 poll is cleared and not sent back on subsequent polls.
+        seen_cookie_headers: list[str | None] = []
+        cookie_calls = [0]
+
+        def _cookie_handler(req: httpx.Request) -> httpx.Response:
+            seen_cookie_headers.append(req.headers.get("cookie"))
+            cookie_calls[0] += 1
+            if cookie_calls[0] == 1:
+                return httpx.Response(503, headers={"Set-Cookie": "lb=replica-a; Path=/"})
+            return httpx.Response(200)
+
+        cookie_transport = httpx.MockTransport(_cookie_handler)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                wsmod.httpx,
+                "Client",
+                lambda *a, **kw: real_client(transport=cookie_transport),
+            )
+            mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
+            mp.setattr(
+                wsmod,
+                "time",
+                SimpleNamespace(monotonic=time.monotonic, sleep=lambda _s: None),
+            )
+            real_wait(ws, timeout=30.0)
+        assert seen_cookie_headers == [None, None]
 
     assert sleeps == [0.05, 0.1, 0.25, 0.5, 1.0, 1.0]
     health_clients = [c for c in created_clients if int(c["health_gets"]) > 0]
