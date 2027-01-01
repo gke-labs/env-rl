@@ -121,7 +121,7 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
             def _sleep(sec: float) -> None:
                 clock[0] += sec
 
-            def _fake_httpx_get(url, *, headers, verify, timeout, _mode=mode):
+            def _fake_httpx_get(self_client, url, *, headers=None, timeout=None, _mode=mode, **kwargs):
                 recorded_httpx_timeouts.append(timeout.read)
                 if _mode == "hang":
                     clock[0] += 0.15
@@ -136,7 +136,7 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
             monkeypatch.setattr(
                 ws_mod, "time", SimpleNamespace(monotonic=_monotonic, sleep=_sleep)
             )
-            monkeypatch.setattr(ws_mod.httpx, "get", _fake_httpx_get)
+            monkeypatch.setattr(ws_mod.httpx.Client, "get", _fake_httpx_get)
             monkeypatch.setattr(
                 AteEnvWorkspace, "_raise_if_state_is_final", _fake_state_check
             )
@@ -159,7 +159,7 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
             pre_state_timeouts: list[float] = []
             clock_pre = [150.0]
 
-            def _pre_get(url, *, headers, verify, timeout, _c=pre_code):
+            def _pre_get(self_client, url, *, headers=None, timeout=None, _c=pre_code, **kwargs):
                 clock_pre[0] += 0.03
                 return httpx.Response(_c, text="busy")
 
@@ -172,7 +172,7 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
                 "time",
                 SimpleNamespace(monotonic=lambda: clock_pre[0], sleep=lambda s: None),
             )
-            monkeypatch.setattr(ws_mod.httpx, "get", _pre_get)
+            monkeypatch.setattr(ws_mod.httpx.Client, "get", _pre_get)
             monkeypatch.setattr(
                 AteEnvWorkspace, "_raise_if_state_is_final", _pre_state_check
             )
@@ -191,7 +191,7 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
         # Strict attach rejects HTTP 200 arriving after deadline.
         clock2 = [200.0]
 
-        def _late_200(url, *, headers, verify, timeout):
+        def _late_200(self_client, url, *, headers=None, timeout=None, **kwargs):
             clock2[0] += 0.25
             return httpx.Response(200, json={"status": "ok"})
 
@@ -200,7 +200,7 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
             "time",
             SimpleNamespace(monotonic=lambda: clock2[0], sleep=lambda s: None),
         )
-        monkeypatch.setattr(ws_mod.httpx, "get", _late_200)
+        monkeypatch.setattr(ws_mod.httpx.Client, "get", _late_200)
         monkeypatch.setattr(
             AteEnvWorkspace, "_raise_if_state_is_final", lambda self, last, t: None
         )
@@ -226,18 +226,19 @@ def test_oh46_cold_create_and_resume_preserve_non_strict_wait(
         clock = [300.0]
         seen_budgets: list[float] = []
 
-        def _late_200(url, *, headers, verify, timeout):
+        def _late_200(self_client, url, *, headers=None, timeout=None, **kwargs):
             seen_budgets.append(timeout.read)
             clock[0] += 0.25
             return httpx.Response(200, json={"status": "ok"})
 
-        monkeypatch.setattr(
-            ws_mod,
-            "time",
-            SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None),
-        )
-        monkeypatch.setattr(ws_mod.httpx, "get", _late_200)
-        ws._wait_for_health(timeout=0.15, strict=False)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ws_mod,
+                "time",
+                SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None),
+            )
+            mp.setattr(ws_mod.httpx.Client, "get", _late_200)
+            ws._wait_for_health(timeout=0.15, strict=False)
         assert seen_budgets == [1.0]
 
         # 2. resume() on an attached workspace passes strict=False with health_check_timeout (not attach_health_timeout)
@@ -263,7 +264,7 @@ def test_oh46_cold_create_and_resume_preserve_non_strict_wait(
                     resume_read_timeouts: list[float] = []
 
                     def _503_then_expire(
-                        url, *, headers, verify, timeout, _case=final_case
+                        self_client, url, *, headers=None, timeout=None, _case=final_case, **kwargs
                     ):
                         poll_idx[0] += 1
                         resume_read_timeouts.append(timeout.read)
@@ -294,7 +295,7 @@ def test_oh46_cold_create_and_resume_preserve_non_strict_wait(
                                 ),
                             ),
                         )
-                        mp.setattr(ws_mod.httpx, "get", _503_then_expire)
+                        mp.setattr(ws_mod.httpx.Client, "get", _503_then_expire)
                         with pytest.raises(exc_type) as caught_resume:
                             attached_ws.resume()
                     assert resume_read_timeouts[0] == pytest.approx(1.5)
@@ -310,7 +311,7 @@ def test_oh46_cold_create_and_resume_preserve_non_strict_wait(
                 clock_s = [500.0]
                 poll_s = [0]
 
-                def _strict_503_then_crash(url, *, headers, verify, timeout):
+                def _strict_503_then_crash(self_client, url, *, headers=None, timeout=None, **kwargs):
                     poll_s[0] += 1
                     if poll_s[0] == 1:
                         return httpx.Response(503, text="starting")
@@ -329,7 +330,7 @@ def test_oh46_cold_create_and_resume_preserve_non_strict_wait(
                             sleep=lambda s: clock_s.__setitem__(0, clock_s[0] + 0.1),
                         ),
                     )
-                    mp.setattr(ws_mod.httpx, "get", _strict_503_then_crash)
+                    mp.setattr(ws_mod.httpx.Client, "get", _strict_503_then_crash)
                     with pytest.raises(HealthTimeoutError):
                         attached_ws._wait_for_health(timeout=0.5, strict=True)
             finally:

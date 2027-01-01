@@ -40,9 +40,9 @@ Conventions:
 - Table columns: the top table (`OH-1` to `OH-14`) records live-cluster `Evidence`, while the
   `Lost sandbox` (`OH-15` to `OH-21`), `TLS to the port proxy` (`OH-22` to `OH-27`), `Liveness`
   (`OH-28` to `OH-31`), `Base template setup` (`OH-32` to `OH-36`), `Bearer token files` (`OH-37` to
-  `OH-42`), `Attach profiling and fast-attach controls` (`OH-43` to `OH-45`), and `Bounded attach
-  health timeout, persistent 5xx probing, and pre-grading liveness` (`OH-46` to `OH-49`) tables
-  list hermetic unit `Tests`.
+  `OH-42`), `Attach profiling and fast-attach controls` (`OH-43` to `OH-45`), and
+  `Bounded attach health timeout, persistent 5xx probing, and pre-grading liveness` (`OH-46` to
+  `OH-49`) tables list hermetic unit `Tests`.
 
 | ID    | Criterion                                                                                                         | Status                   | Evidence                                                                                                                                                            |
 | ----- | ----------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

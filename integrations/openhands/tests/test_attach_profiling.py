@@ -211,9 +211,9 @@ def test_oh43_attach_trace_dir_overlap_rejected_before_create(
     monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", "att")
     real_wait = AteEnvWorkspace._wait_for_health
 
-    def chdir_during_wait(self, *, timeout):
+    def chdir_during_wait(self, *, timeout, strict=False):
         os.chdir(sdk_dir)
-        return real_wait(self, timeout=timeout)
+        return real_wait(self, timeout=timeout, strict=strict)
 
     monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", chdir_during_wait)
     with make(api_url, state, tmp_path):
@@ -330,7 +330,7 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
     tok_file.write_text("FILE_SECRET_42\n")
     with serve(FakeAteEnv(api_token="FILE_SECRET_42")) as (api_url, state):
 
-        def _break_file_and_fail(self, *, timeout):
+        def _break_file_and_fail(self, *, timeout, strict=False):
             tok_file.unlink()
             raise RuntimeError("boom with FILE_SECRET_42")
 
@@ -344,7 +344,7 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
     # 5. 401 echoing both configured api_key and api_token never writes either secret to disk.
     with serve(FakeAteEnv(api_token="EXPECTED_TOKEN_77")) as (api_url, state):
 
-        def _echo_both_401(self, *, timeout):
+        def _echo_both_401(self, *, timeout, strict=False):
             raise PermissionError(
                 "HTTP 401: rejected Bearer ECHO_TOK_88 and api_key ECHO_KEY_99"
             )
@@ -372,7 +372,7 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
     assert [r["err"] for r in records] == [
         f"{rec1_type} (wait_for_health)",
         f"{rec2_type} (wait_for_health)",
-        "RuntimeError (wait_for_health)",
+        f"{type(body_exc.value).__name__} (wait_for_health)",
         "RuntimeError (wait_for_health)",
         "PermissionError (wait_for_health)",
     ]
@@ -461,7 +461,7 @@ def test_oh43_attach_trace_records_base_exception(
     trace_dir = tmp_path / "interrupt_traces"
     monkeypatch.setenv("ATE_ENV_ATTACH_TRACE_DIR", str(trace_dir))
 
-    def _interrupt(self, *, timeout):
+    def _interrupt(self, *, timeout, strict=False):
         time.sleep(0.01)
         raise KeyboardInterrupt("user cancel")
 
@@ -489,7 +489,7 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
     sleeps: list[float] = []
     real_wait = AteEnvWorkspace._wait_for_health
 
-    def scoped_wait(self, *, timeout):
+    def scoped_wait(self, *, timeout, strict=False):
         with monkeypatch.context() as mp:
             mp.setattr(
                 wsmod,
@@ -498,7 +498,7 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
                     monotonic=time.monotonic, sleep=lambda s: sleeps.append(s)
                 ),
             )
-            return real_wait(self, timeout=timeout)
+            return real_wait(self, timeout=timeout, strict=strict)
 
     monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", scoped_wait)
 
