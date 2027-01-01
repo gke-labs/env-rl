@@ -200,9 +200,34 @@ func TestFixturesValidateAndRoundTrip(t *testing.T) {
 		}
 		good := load()
 		good.Domains[0].Images[0].UndeletedProbes = []string{"pf-x-0-0-1-0"}
+		good.Domains[0].Images[0].PinnedProbes = map[string]string{good.Domains[0].Images[0].Nodes[0]: "pf-x-0-0-1-1"}
 		good.Domains[0].Images[0].WaitedMS = 5
 		if err := good.Validate(); err != nil {
-			t.Errorf("undeleted_probes and waited_ms: %v", err)
+			t.Errorf("undeleted_probes, pinned_probes and waited_ms: %v", err)
+		}
+		// PW-56: v1 JSON Schema accepts valid pinned_probes and rejects empty keys/values.
+		roundTripJSON(t, "preflight_coverage.schema.json", good)
+		for name, pins := range map[string]map[string]string{
+			"empty node key": {"": "pf-1"},
+			"empty probe id": {good.Domains[0].Images[0].Nodes[0]: ""},
+		} {
+			v := load()
+			v.Domains[0].Images[0].PinnedProbes = pins
+			if err := v.Validate(); err == nil {
+				t.Errorf("pinned_probes %s: Go Validate accepted it", name)
+			}
+			raw, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateAgainstJSONSchema("preflight_coverage.schema.json", raw); err == nil {
+				t.Errorf("pinned_probes %s: JSON Schema accepted it", name)
+			}
+		}
+		badNode := load()
+		badNode.Domains[0].Images[0].PinnedProbes = map[string]string{"node-not-in-nodes": "pf-1"}
+		if err := badNode.Validate(); err == nil || !strings.Contains(err.Error(), "is not in nodes") {
+			t.Errorf("pinned_probes unknown node: err = %v", err)
 		}
 		bad := load()
 		bad.Domains[0].Images[0].UndeletedProbes = []string{""}

@@ -7,6 +7,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `swebench-loader`: add experimental `preflight -pin-local` (retaining one locally suspended probe
+  per `(image, node)` outside `WarmImage` and recording `pinned_probes` in v1
+  `preflight-coverage.json`) and `preflight-reap -coverage <file>` (idempotent, rate-limited,
+  TLS-capable cleanup of recorded probe IDs with per-delete deadlines and cancellation reporting),
+  and fail fast on permanent TLS errors (`x509:`, plaintext-over-TLS, rejected client certs) in
+  `EnvBackend` deletes while continuing to retry transient handshake errors.
+  On `go.ate.dev/substrate` v1.1.0, `SUSPEND_MODE_LOCAL` defers checkpoint upload and does not pin
+  image layers or golden snapshots (`PW-56`, `PW-57`, #14).
 - `integrations/openhands`: added `AteEnvWorkspace.attach_health_timeout` (strict bounded `/health`
   wait on attach), `HealthTimeoutError(SandboxStartError, RuntimeError)` (health-wait timeouts now
   raise `HealthTimeoutError` instead of bare `RuntimeError` so `except InfrastructureError` and
