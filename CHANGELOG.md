@@ -2122,6 +2122,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 - `ate-env-guest`: a `StartProcess` call that fails (missing binary, missing or non-directory `cwd`,
   non-executable file) no longer leaves its two spool files in `TrackerConfig.LogDir` (`WF-29`, Ref
   #415).
+- `guest/process`: a second `Tracker.Close` call, sequential or concurrent, returns without a panic.
+  Before, it panicked with `close of closed channel` (`WF-35`, Ref #415). `Close` still stops only
+  the pruner and leaves running processes running.
 - `ate-env-guest`: a `WriteProcessInput` stream to a process that reads none of its stdin (pipe or
   PTY) now returns within 1 s when its caller cancels or disconnects, also while it waits behind
   another stream, and writes nothing after it returns. Before, the handler held the stdin lock until
