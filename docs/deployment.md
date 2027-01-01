@@ -1016,9 +1016,11 @@ Without an authorization policy, every caller may act in every atespace (within
 principal against a YAML or JSON policy file across gRPC, MCP, and the port proxy.
 
 1. Write the policy file. Each binding lists `members` and `atespaces`. A member is `token:static`,
-   `anonymous`, `mtls:<SPIFFE ID>`, or `oidc:<provider>:<sub>`. An `mtls:` or `oidc:` member may end
-   in `*` after a `:` or `/` to match a prefix. An atespace is a DNS label, or `*` for every
-   atespace. Field names are case-sensitive, and the file holds one YAML document:
+   `anonymous`, `mtls:<SPIFFE ID>`, or `oidc:<provider>:<sub>`. To match a prefix, an `mtls:` member
+   may end in `/*` after its trust domain or a path segment, and an `oidc:` member in `*` after
+   `<provider>:` or a `:` or `/` of the subject. A member that matches no principal, such as
+   `mtls:spiffe://*`, is an error. An atespace is a DNS label, or `*` for every atespace. Field
+   names are case-sensitive, and the file holds one YAML document:
 
    ```yaml
    bindings:
