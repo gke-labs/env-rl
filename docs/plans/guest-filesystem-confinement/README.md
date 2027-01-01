@@ -86,17 +86,18 @@ own.
 ### GC-3 and GC-4: concurrent symlink swaps
 
 The tests use rapid with real goroutines because `synctest` does not treat filesystem syscalls as
-durably blocking. The swap renames the real `d` to `d.real` inside the root, so a file left in it is
-still under the root, where `GC-4` looks. A swap at a chosen message index goes through
+durably blocking. On Linux and macOS the swap exchanges `d` and a `d.real` symlink atomically
+(`RENAME_EXCHANGE` / `RENAME_SWAP`), so `d` is never missing and the real directory stays at
+`d.real` inside the root, where `GC-4` looks. A swap at a chosen message index goes through
 `scriptedWriteStream.onRecv` (`sha256_test.go:365`) and places the swap between any two steps of a
 staged write. The rows leave out final content because concurrent plain writes may interleave.
 `SH-16`, if added, owns staged-write content.
 
-The scripted swap covers every point between two messages. A swap between two path walks inside one
-message (after `MkdirAll` and before the open or temp file creation) comes only from the loop, and
-lands there rarely: a mutant that creates the staged temp file by path survives 100 cases and is
-caught in some runs of 1000. Covering those points deterministically needs a hook in `service.go`
-between the steps. The `GC-4` fix changes those steps and can add it.
+The scripted swap covers every point between two messages. The atomic loop swap catches a
+check-then-use open (checking through `os.Root` and then opening by plain path) at 100 cases with no
+hook in `service.go`. A swap inside one message between `MkdirAll` and creating the staged temp file
+still comes only from the loop, so a mutant that opens the staged temp file by plain path survives
+100 and 1000 cases. Covering that step deterministically needs a follow-up hook in `service.go`.
 
 The `GC-4` fix removes the temp file and the probe file through a handle on the directory that
 created them, so a later swap of the path does not redirect or block the remove. The fix PR also

@@ -711,15 +711,41 @@ func TestGC2ResultMatchesResolverProperty(t *testing.T) {
 	reach.log(t)
 }
 
-// confSwapper performs the swap of the plan: it renames the directory d in the
-// root to d.real, puts a symlink d to outside in its place, and later removes
-// the symlink and renames d.real back.
+// confSwapper swaps the directory d in the root with a symlink to outside.
+// When confSwapAtomic is true, it creates d.real -> outside once and exchanges
+// d and d.real atomically, so d is never missing during a cycle. Otherwise it
+// falls back to renaming d to d.real and creating the symlink.
 type confSwapper struct {
 	d, real, outside string
 	mu               sync.Mutex
+	swapped          bool
 	// moves counts the times d became a symlink or a directory again.
 	moves int
 	err   error
+}
+
+func newConfSwapper(d, outside string) (*confSwapper, error) {
+	realPath := d + ".real"
+	if confSwapAtomic {
+		if err := os.Symlink(outside, realPath); err != nil {
+			return nil, fmt.Errorf("symlink %s: %w", realPath, err)
+		}
+	}
+	return &confSwapper{d: d, real: realPath, outside: outside}, nil
+}
+
+func (s *confSwapper) setAtomic(swapped bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil || s.swapped == swapped {
+		return
+	}
+	if err := exchangePaths(s.d, s.real); err != nil {
+		s.err = fmt.Errorf("exchange %s and %s: %w", s.d, s.real, err)
+		return
+	}
+	s.swapped = swapped
+	s.moves++
 }
 
 func (s *confSwapper) fail(err error) {
@@ -731,6 +757,10 @@ func (s *confSwapper) fail(err error) {
 }
 
 func (s *confSwapper) in() {
+	if confSwapAtomic {
+		s.setAtomic(true)
+		return
+	}
 	if err := os.Rename(s.d, s.real); err != nil {
 		s.fail(fmt.Errorf("rename d to d.real: %w", err))
 		return
@@ -761,6 +791,10 @@ func (s *confSwapper) count() int {
 }
 
 func (s *confSwapper) out() {
+	if confSwapAtomic {
+		s.setAtomic(false)
+		return
+	}
 	for range 1000 {
 		if _, err := os.Lstat(s.real); errors.Is(err, os.ErrNotExist) {
 			return
@@ -791,8 +825,8 @@ var confSwapOps = []confOp{confPlain, confOffset, confStagedMatch, confStagedMis
 // modes) each return within 10 seconds while a swap runs in a loop or at
 // chosen message indexes of the first call, and the outside snapshot is
 // identical before and after. The scripted swap lands between messages. Only
-// the loop swap lands between two path walks inside one message, and it does
-// so rarely. It does not check leftover temporary files (GC-4).
+// the loop swap lands between two path walks inside one message. It does not
+// check leftover temporary files (GC-4).
 func TestGC3SymlinkSwapNeverEscapesProperty(t *testing.T) {
 	parent := t.TempDir()
 	var reach confReach
@@ -862,7 +896,10 @@ func TestGC3SymlinkSwapNeverEscapesProperty(t *testing.T) {
 		if err != nil {
 			rt.Fatalf("snapshot before: %v", err)
 		}
-		sw := &confSwapper{d: d, real: d + ".real", outside: outside}
+		sw, err := newConfSwapper(d, outside)
+		if err != nil {
+			rt.Fatalf("newConfSwapper: %v", err)
+		}
 		svc := NewService(Config{RootDirectory: root})
 		// In a loop the swap holds each state for dwell yields, so that calls
 		// see d as a symlink and as a directory.
