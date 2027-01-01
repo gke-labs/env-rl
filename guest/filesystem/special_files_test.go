@@ -73,6 +73,19 @@ type gcTarget struct {
 
 // makeGCTarget creates a target of kind in ws, reached through an in-root relative symlink when
 // viaLink is set. It skips the test when mknod is not permitted.
+// gcTempDir returns a new directory that is removed at cleanup. It is shorter than
+// t.TempDir, whose path holds the subtest name: a Unix socket path must fit in
+// sun_path (108 bytes on Linux), and CI runs under a long TMPDIR.
+func gcTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func makeGCTarget(t *testing.T, ws string, kind gcKind, viaLink bool) *gcTarget {
 	t.Helper()
 	name := filepath.Join(ws, "target")
@@ -327,7 +340,7 @@ func TestGC5NonRegularTargetFailsFastProperty(t *testing.T) {
 }
 
 func checkGC5(t *testing.T, kind gcKind, viaLink, withRoot bool, op gcOp) {
-	ws := filepath.Join(t.TempDir(), "workspace")
+	ws := filepath.Join(gcTempDir(t), "workspace")
 	if err := os.Mkdir(ws, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +458,7 @@ func TestGC6CanceledStreamEndsHandler(t *testing.T) {
 	// The handler must not rely on Send failing after a cancel. With a stream whose Send keeps
 	// succeeding, a read of a regular file still ends with Canceled instead of reading to EOF.
 	t.Run("send-ignores-cancel", func(t *testing.T) {
-		ws := t.TempDir()
+		ws := gcTempDir(t)
 		tg := makeGCTarget(t, ws, gcRegular, false)
 		svc := NewService(Config{RootDirectory: ws, ReadBufferSize: 4096})
 		ctx, cancel := context.WithCancel(context.Background())
@@ -468,7 +481,7 @@ func TestGC6CanceledStreamEndsHandler(t *testing.T) {
 }
 
 func checkGC6(t *testing.T, kind gcKind, withRoot bool, op gcOp, delay time.Duration) {
-	ws := filepath.Join(t.TempDir(), "workspace")
+	ws := filepath.Join(gcTempDir(t), "workspace")
 	if err := os.Mkdir(ws, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +545,7 @@ func checkGC6(t *testing.T, kind gcKind, withRoot bool, op gcOp, delay time.Dura
 // TestGC5OpenRegularClearsNonblock checks that the O_NONBLOCK that keeps the GC-5 open from blocking
 // is gone from the descriptor that ReadFile and WriteFile then use, with and without a root.
 func TestGC5OpenRegularClearsNonblock(t *testing.T) {
-	ws := t.TempDir()
+	ws := gcTempDir(t)
 	if err := os.WriteFile(filepath.Join(ws, "f"), []byte("x"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +588,7 @@ func TestGC5RegularTargetsStillOpen(t *testing.T) {
 				for _, op := range ops {
 					name := fmt.Sprintf("size=%d/link=%t/root=%t/%s", len(content), viaLink, withRoot, op)
 					t.Run(name, func(t *testing.T) {
-						ws := t.TempDir()
+						ws := gcTempDir(t)
 						if err := os.WriteFile(filepath.Join(ws, "target"), []byte(content), 0644); err != nil {
 							t.Fatal(err)
 						}
@@ -615,7 +628,7 @@ func TestGC5RegularTargetsStillOpen(t *testing.T) {
 		}
 	})
 	t.Run("directory", func(t *testing.T) {
-		_, err := gcReadAll(NewService(Config{}), gcReadRequest(gcRead, t.TempDir()))
+		_, err := gcReadAll(NewService(Config{}), gcReadRequest(gcRead, gcTempDir(t)))
 		if status.Code(err) == codes.FailedPrecondition {
 			t.Errorf("ReadFile(directory) = %v, want any code but FailedPrecondition", err)
 		}
@@ -640,7 +653,7 @@ func TestGC5SwapToFIFOFailsFast(t *testing.T) {
 	for _, withRoot := range []bool{false, true} {
 		for _, op := range []gcOp{gcRead, gcPlainWrite} {
 			t.Run(fmt.Sprintf("root=%t/%s", withRoot, op), func(t *testing.T) {
-				ws := t.TempDir()
+				ws := gcTempDir(t)
 				target := filepath.Join(ws, "target")
 				if err := os.WriteFile(target, []byte("regular"), 0644); err != nil {
 					t.Fatal(err)
