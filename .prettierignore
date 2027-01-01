@@ -23,5 +23,7 @@
 !/proto/ateenv/v1alpha/README.md
 !/clients/python/src/ate_env_rl/_gen/README.md
 !/docs/plans/**/*.md
+# Rendered by hack/verify/plans.py with no table padding; make verify-plans checks it.
+/docs/plans/README.md
 !/clients/go/README.md
 !/proto/testdata/**/*.json
