@@ -582,3 +582,144 @@ func TestGC4SwappedParentWriteLandsInOriginalDirectory(t *testing.T) {
 		}
 	}
 }
+
+// TestGC4FIFOSwapDoesNotBlock checks GC-4: openDirAt and staged WriteFile calls
+// fail fast instead of blocking forever when the parent directory d is a FIFO
+// or is swapped with a FIFO via RENAME_EXCHANGE, both with and without
+// RootDirectory.
+func TestGC4FIFOSwapDoesNotBlock(t *testing.T) {
+	runBounded := func(t *testing.T, timeout time.Duration, fifoPath string, fn func() error) (error, bool) {
+		t.Helper()
+		ch := make(chan error, 1)
+		go func() {
+			ch <- fn()
+		}()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case err := <-ch:
+			return err, true
+		case <-timer.C:
+			// Unblock an open(O_RDONLY) stuck on fifoPath so the goroutine can exit.
+			if fd, err := unix.Open(fifoPath, unix.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+				_ = unix.Close(fd)
+			}
+			return nil, false
+		}
+	}
+
+	for _, withRoot := range []bool{true, false} {
+		name := "without-root"
+		if withRoot {
+			name = "with-root"
+		}
+		t.Run(name+"/direct-fifo", func(t *testing.T) {
+			rootDir := t.TempDir()
+			fifoPath := filepath.Join(rootDir, "d")
+			if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+				t.Fatalf("Mkfifo: %v", err)
+			}
+			var r *os.Root
+			target := fifoPath
+			if withRoot {
+				var err error
+				r, err = os.OpenRoot(rootDir)
+				if err != nil {
+					t.Fatalf("OpenRoot: %v", err)
+				}
+				defer r.Close()
+				target = "d"
+			}
+			err, ok := runBounded(t, time.Second, fifoPath, func() error {
+				dir, openErr := openDirAt(r, target)
+				if dir != nil {
+					_ = dir.Close()
+				}
+				return openErr
+			})
+			if !ok {
+				t.Fatalf("openDirAt(%v, %q) blocked on FIFO", withRoot, target)
+			}
+			if err == nil {
+				t.Fatalf("openDirAt(%v, %q) on FIFO succeeded, want error", withRoot, target)
+			}
+		})
+
+		t.Run(name+"/swap-loop", func(t *testing.T) {
+			rootDir := t.TempDir()
+			dPath := filepath.Join(rootDir, "d")
+			fifoPath := filepath.Join(rootDir, "d.fifo")
+			if err := os.Mkdir(dPath, 0755); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+			if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+				t.Fatalf("Mkfifo: %v", err)
+			}
+
+			var cfg Config
+			reqPath := filepath.Join(dPath, "x")
+			if withRoot {
+				cfg.RootDirectory = rootDir
+				reqPath = "d/x"
+			}
+			svc := NewService(cfg)
+			data := []byte("payload")
+			sum := sha256Hex(data)
+
+			stop := make(chan struct{})
+			swapErrCh := make(chan error, 1)
+			go func() {
+				for {
+					select {
+					case <-stop:
+						swapErrCh <- nil
+						return
+					default:
+					}
+					if err := unix.Renameat2(unix.AT_FDCWD, dPath, unix.AT_FDCWD, fifoPath, unix.RENAME_EXCHANGE); err != nil {
+						swapErrCh <- err
+						return
+					}
+					runtime.Gosched()
+				}
+			}()
+
+			const writes = 500
+			_, ok := runBounded(t, 5*time.Second, dPath, func() error {
+				for range writes {
+					ws := &scriptedWriteStream{
+						ctx: context.Background(),
+						reqs: []*ateenvv1alpha.WriteFileRequest{
+							{Path: reqPath, ExpectedSha256: sum, Chunk: data},
+						},
+					}
+					_ = svc.WriteFile(ws)
+				}
+				return nil
+			})
+			close(stop)
+			if swapErr := <-swapErrCh; swapErr != nil {
+				t.Fatalf("Renameat2 swap loop: %v", swapErr)
+			}
+			if !ok {
+				// Also try unblocking fifoPath in case the swap left the FIFO there.
+				if fd, err := unix.Open(fifoPath, unix.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+					_ = unix.Close(fd)
+				}
+				t.Fatalf("staged WriteFile blocked while swapping d and a FIFO")
+			}
+			info, err := os.Lstat(dPath)
+			if err != nil {
+				t.Fatalf("Lstat(%q): %v", dPath, err)
+			}
+			if !info.IsDir() {
+				if err := unix.Renameat2(unix.AT_FDCWD, dPath, unix.AT_FDCWD, fifoPath, unix.RENAME_EXCHANGE); err != nil {
+					t.Fatalf("restore d directory: %v", err)
+				}
+			}
+			if left := gcTempEntries(t, rootDir); len(left) != 0 {
+				t.Errorf("temp entries left under %s: %v", rootDir, left)
+			}
+		})
+	}
+}

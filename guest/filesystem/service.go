@@ -193,11 +193,19 @@ func lstatAt(root *os.Root, name string) (os.FileInfo, error) {
 }
 
 // openDirAt opens the directory name as an *os.Root, through root when it is non-nil.
+// It appends "/." so root.OpenRoot and os.OpenRoot resolve name as a directory and fail
+// immediately on a FIFO rather than opening it without O_DIRECTORY or O_NONBLOCK and blocking.
 func openDirAt(root *os.Root, name string) (*os.Root, error) {
-	if root != nil {
-		return root.OpenRoot(name)
+	target := name + string(filepath.Separator) + "."
+	if name == "" {
+		target = "." + string(filepath.Separator) + "."
+	} else if os.IsPathSeparator(name[len(name)-1]) {
+		target = name + "."
 	}
-	return os.OpenRoot(name)
+	if root != nil {
+		return root.OpenRoot(target)
+	}
+	return os.OpenRoot(target)
 }
 
 // createTempIn creates a 0600 file named prefix plus a random suffix in dir and
@@ -481,6 +489,8 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 					}
 				}
 
+				// Open tempDir through stagedRoot so RootDirectory confinement
+				// holds if a path component swaps to a symlink before this open.
 				tempDir, err = openDirAt(stagedRoot, dir)
 				if err != nil {
 					if isPathEscape(err) {
