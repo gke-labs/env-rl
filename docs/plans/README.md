@@ -11,6 +11,7 @@ rules for criteria.
 
 | Plan | Title | Owner | Prefixes |
 | --- | --- | --- | --- |
+| [`agent-sandbox-driver`](./agent-sandbox-driver/) | agent-sandbox driver for the fleet SDK | tomergee | `AD` |
 | [`ate-env-api`](./ate-env-api/) | ate-env-api: derived templates and their garbage collection, guest wake, probes, environment metadata, named snapshots | sunnylovestiramisu | `AE`, `WF`, `TS`, `EM`, `TG`, `SN` |
 | [`caller-auth`](./caller-auth/) | TLS, caller authentication and per-caller authorization | sunnylovestiramisu | `CA` |
 | [`e2b-runtime-support`](./e2b-runtime-support/) | E2B runtime support | tomergee | `E2B` |
