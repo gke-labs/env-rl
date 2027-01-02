@@ -214,6 +214,14 @@ func checkPortCapabilityKeyFile(keyFile, authTokenFile, authTokensFile, clientCA
 	return nil
 }
 
+// checkProbeRunningBudget refuses a non-positive -probe-running-budget duration.
+func checkProbeRunningBudget(d time.Duration) error {
+	if d <= 0 {
+		return fmt.Errorf("-probe-running-budget %s: want a positive duration", d)
+	}
+	return nil
+}
+
 // otelServiceName is the OpenTelemetry service.name of the API server's spans.
 const otelServiceName = "ate-env-api"
 
@@ -251,6 +259,7 @@ func main() {
 		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication, as the principal anonymous, on a non-loopback -listen address on purpose; without this flag and without an authenticator (-auth-token-file, -auth-tokens-file, -tls-client-ca-file, -oidc-config-file), such an address ends the process at start. An error with any of the four")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
+		probeBudget       = flag.Duration("probe-running-budget", apiservice.DefaultProbeRunningBudget, "how long ProbeEnvironment waits for a RUNNING guest to answer (including the first attempt, connection setup, and retries on Unavailable) before returning GUEST_PROBE_UNREACHABLE; 0 or less ends the process")
 		wakeStateReadCap  = flag.Duration("wake-state-read-cap", apiservice.DefaultWakeStateReadCap, "how long a control-plane state read may take during a wake before being cut; slower reads leave the state unknown and the wait probes again; 0 or less means the default")
 		warmMaxProbes     = flag.Int("warm-max-probes-per-node", apiservice.DefaultWarmMaxProbesPerNode, "most WarmImage probe environments in flight per node of one worker selector, across calls: a round takes nodes x probes_per_node slots on its selector before it creates its probes and gives them back once they are deleted, so a pre-flight that fans out one WarmImage per image puts at most this many first boots (image unpacks) on a node at once; a request's probes_per_node above it is refused, and a round that waits for slots is logged")
 		derivedTemplates  = flag.Int("derived-templates-per-atespace", 0, "soft limit on derived ActorTemplates (without delete_time) per atespace before CreateEnvironment, EnsureImageTemplate or WarmImage refuses to create a new one with RESOURCE_EXHAUSTED (no ate-env-start-failure trailer). Existing templates and failed-template recreates still succeed. The count from ListActorTemplates is cached for 10 s per atespace and raised by each template this replica creates, so concurrent creates and other replicas can push an atespace past the limit. 0 (the default) sets no limit; a negative value ends the process")
@@ -301,6 +310,9 @@ func main() {
 		log.Fatal(err)
 	}
 	if err := checkPortCapabilityKeyFile(*portCapKeyFile, *authTokenFile, *authTokensFile, *tlsClientCAFile, *oidcConfigFile); err != nil {
+		log.Fatal(err)
+	}
+	if err := checkProbeRunningBudget(*probeBudget); err != nil {
 		log.Fatal(err)
 	}
 	var listenerTLS *tls.Config
@@ -473,6 +485,7 @@ func main() {
 	apisvc := apiservice.New(client, *atenet, *hostSuffix)
 	apisvc.WakeBudget = *wakeBudget
 	apisvc.WakeRunningBudget = *wakeRunningBudget
+	apisvc.ProbeRunningBudget = *probeBudget
 	apisvc.WakeNoCapacityGrace = *wakeNoCapGrace
 	apisvc.WakeStateReadCap = *wakeStateReadCap
 	apisvc.WarmMaxProbesPerNode = *warmMaxProbes

@@ -392,7 +392,8 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   times out at the full `STATE_READ_TIMEOUT` budget, or returns a non-final state (`RUNNING` with a
   reachable guest, or waking), further checks on ambiguous responses are throttled to at most once
   per `STATE_CHECK_INTERVAL` (5 s) so repeated ambiguous responses inside that window pass through
-  without blocking. A request read timeout below `ProbeRunningBudget` (3 s) times out the probe
+  without blocking. A request read timeout below `ProbeRunningBudget` (default 3 s, configured via
+  `-probe-running-budget`) times out the probe
   before the server answers `GUEST_PROBE_UNREACHABLE`, so a dead guest behind a `RUNNING` actor is
   hidden and the response passes through. A timeout under a caller-shortened read timeout
   (`< STATE_READ_TIMEOUT`) does not arm the 5 s throttle, and a concurrent waiter with a larger
