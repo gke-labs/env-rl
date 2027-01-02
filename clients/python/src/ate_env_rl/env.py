@@ -21,7 +21,7 @@ import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import nullcontext
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import grpc
@@ -116,6 +116,7 @@ class Env:
         self._id = id
         self._atespace = atespace
         self._acquired_at = time.monotonic()
+        self._create_time: datetime | None = None
         self._first_command_sent = False
         self._identity_lock = threading.Lock()
         self._uid: str = ""

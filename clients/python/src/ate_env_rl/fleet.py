@@ -29,8 +29,9 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -1723,6 +1724,9 @@ class SandboxFleet:
             _on_release=_on_release,
             _acquire_started_at=acquire_started_at,
             _recyclable=recyclable,
+            _fleet_config=self.config,
+            _recycle_count=raw_inst.recycle_count,
+            _claimed_instance=raw_inst,
             _prepare_snapshot_labels=self._prepare_snapshot_labels,
             _on_snapshot=self._record_snapshot,
             _worker_selector=worker_selector,
@@ -2447,25 +2451,32 @@ class SandboxFleet:
         A handle that is released already, or being released, records no
         phase and no trace event.
         """
-        if h._release_started():
-            return False
-        # Delete instead of pooling after a policy change (FL-28) or sandbox-loss error (FL-58).
-        recycle = recycle and h._can_recycle
-        phase, event = ("recycle", "suspend") if recycle else ("release", "delete")
-        with self._obs.phase(phase, backend=self.backend_label, family=repo_family(h.task)):
-            if not h._release_sync(recycle=recycle):
-                return False
-            if self.backend_label == "mock" and is_trace_mode():
-                record_trace_event(
-                    event,
-                    env=h.sandbox_id,
-                    dur_ms=0.0,
-                    ok=True,
-                    run=self.run_id,
-                    instance=h.task.id if h.task else None,
-                    image=h.task.image if h.task else None,
-                )
-        return True
+        return h._release_sync(recycle=recycle, phase=self._release_phase)
+
+    @contextmanager
+    def _release_phase(self, h: SandboxHandle, recycle: Callable[[], bool]) -> Iterator[None]:
+        """Record the recycle argument sent to the backend. A guest error
+        during the release cannot change an action already in flight."""
+        def action() -> str:
+            return "recycle" if recycle() else "release"
+
+        # Keep phase(name, *, backend, family) compatible with observer wrappers.
+        token = self._obs._recycle_action.set(action if recycle() else None)
+        try:
+            with self._obs.phase(action(), backend=self.backend_label, family=repo_family(h.task)):
+                yield
+                if self.backend_label == "mock" and is_trace_mode():
+                    record_trace_event(
+                        "suspend" if action() == "recycle" else "delete",
+                        env=h.sandbox_id,
+                        dur_ms=0.0,
+                        ok=True,
+                        run=self.run_id,
+                        instance=h.task.id if h.task else None,
+                        image=h.task.image if h.task else None,
+                    )
+        finally:
+            self._obs._recycle_action.reset(token)
 
     def teardown(self, verify: bool = False) -> TeardownReport | None:
         """Teardown all resources provisioned by this fleet's run_id.

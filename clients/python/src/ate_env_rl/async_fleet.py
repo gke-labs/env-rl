@@ -2072,11 +2072,11 @@ class AsyncSandboxFleet:
                             if handle._released:
                                 return
                             releasing = handle._releasing
-                        if releasing:
-                            await asyncio.sleep(0.001)
-                            continue
-                        if await self._release_one(handle, recycle=False):
+                        if not releasing and await self._release_one(handle, recycle=False):
                             return
+                        # A pending background delete can make _release_one
+                        # return False without suspending. Let it finish.
+                        await asyncio.sleep(0.001)
 
                 cleanup = self._track_cleanup_task(_release_setup())
                 try:
@@ -2196,25 +2196,7 @@ class AsyncSandboxFleet:
         A handle that is released already, or being released, records no
         phase and no trace event.
         """
-        if h._release_started():
-            return False
-        # Delete instead of pooling after a policy change (FL-28) or sandbox-loss error (FL-58).
-        recycle = recycle and h._can_recycle
-        phase, event = ("recycle", "suspend") if recycle else ("release", "delete")
-        with self.observer.phase(phase, backend=self._backend_label, family=repo_family(h.task)):
-            if not await h._release_async(recycle=recycle):
-                return False
-            if self._backend_label == "mock" and is_trace_mode():
-                record_trace_event(
-                    event,
-                    env=h.sandbox_id,
-                    dur_ms=0.0,
-                    ok=True,
-                    run=self._fleet.run_id,
-                    instance=h.task.id if h.task else None,
-                    image=h.task.image if h.task else None,
-                )
-        return True
+        return await h._release_async(recycle=recycle, phase=self._fleet._release_phase)
 
     async def teardown(self, verify: bool = False) -> TeardownReport | None:
         """Tear down as SandboxFleet.teardown, with the same ``verify``."""

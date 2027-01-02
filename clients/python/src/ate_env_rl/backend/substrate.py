@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import copy
 import dataclasses
 import logging
 import math
@@ -26,10 +28,10 @@ import time
 import uuid
 import weakref
 import zlib
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
-from datetime import timedelta
-from typing import Any
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta
+from typing import Any, Literal
 
 import grpc
 
@@ -125,6 +127,17 @@ from .base import (
 )
 
 logger = logging.getLogger("ate_env_rl.backend.substrate")
+
+
+@dataclasses.dataclass
+class _ReleaseClaim:
+    """LoopRunner copies the context, sharing this attempt's final ownership check."""
+
+    instance_id: str
+    count: int
+    instance: RawSandboxInstance | None
+    teardowns: int = 0
+    state: Literal["current", "delete_only", "pending", "stale"] = "current"
 
 
 def _is_store_or_feature_error(
@@ -450,6 +463,9 @@ class SubstrateBackendDriver(BackendDriver):
         # (_may_pool).
         self._teardowns = 0
         self._reaping = 0
+        self._release_claim: contextvars.ContextVar[_ReleaseClaim | None] = (
+            contextvars.ContextVar("release_claim", default=None)
+        )
         # Whether close() or close_async() is running. A delete of an unpooled
         # actor, or a reap, that close cancels then starts a background delete
         # per actor, which close joins: no reap follows to delete the actor.
@@ -503,7 +519,9 @@ class SubstrateBackendDriver(BackendDriver):
         self._failed_background_deletes: dict[str, None] = {}
         self._ttl_reap_seq: int = 0
         self._inflight_cold_creates: int = 0
-        self._inflight_releases: int = 0
+        # Actor -> count at pop. A missing owner can also mean a failed reap,
+        # in which case a handle must still be able to retry the delete.
+        self._inflight_releases: dict[str, int] = {}
         self._ttl_needs_lazy_check = self._time_to_live_s is not None
         self._ttl_check_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Lock
@@ -680,7 +698,7 @@ class SubstrateBackendDriver(BackendDriver):
                 bool(self._owned_actors)
                 or any(self._warm_paused_pool.values())
                 or self._inflight_cold_creates > 0
-                or self._inflight_releases > 0
+                or bool(self._inflight_releases)
                 or any(v > 0 for v in self._warm_inflight.values())
             )
             if has_live:
@@ -1732,11 +1750,17 @@ class SubstrateBackendDriver(BackendDriver):
                     run_reaped = False
                     if reaped_since:
                         stale = self._owned_actors.get(actor_id)
-                    elif self._run_reaped_since(run_id, entry_teardowns):
-                        run_reaped = True
-                        self._own_for_any_reap(actor_id, instance)
                     else:
-                        self._owned_actors[actor_id] = instance
+                        # Carry the count before AC-15.10 copies the refilled actor (FL-13).
+                        previous = self._owned_actors.get(actor_id)
+                        if previous is not None:
+                            instance.recycle_count = previous.recycle_count
+                            instance._lifetime.create_time = previous._lifetime.create_time
+                        run_reaped = self._run_reaped_since(run_id, entry_teardowns)
+                        if run_reaped:
+                            self._own_for_any_reap(actor_id, instance)
+                        else:
+                            self._owned_actors[actor_id] = instance
                     if not reaped_since and self._time_to_live_s is not None:
                         owner_run = (
                             None
@@ -1795,11 +1819,12 @@ class SubstrateBackendDriver(BackendDriver):
                     self._inflight_cold_creates += 1
                 cold_counted = True
                 create_started_at = self._ttl.now()
+                created_env = None
                 try:
                     try:
                         for attempt in range(4):
                             try:
-                                await self._client_for(actor_id).create(
+                                created_env = await self._client_for(actor_id).create(
                                     actor_id,
                                     template_name=None if source_snapshot is not None else template_id,
                                     atespace=self.atespace,
@@ -1954,6 +1979,7 @@ class SubstrateBackendDriver(BackendDriver):
                         source_snapshot=source_snapshot,
                         recyclable=False if source_snapshot is not None else None,
                     )
+                    instance._lifetime.create_time = getattr(created_env, "_create_time", None)
                     # The key computed before the create, as for a warm claim (FL-27).
                     instance.egress_policy_key = pool_key[2]
                     instance.metadata["claim_source"] = claim_source
@@ -2161,6 +2187,7 @@ class SubstrateBackendDriver(BackendDriver):
                     recyclable=False,
                     include_labels=False,
                 )
+                inst._lifetime.create_time = getattr(env, "_create_time", None)
                 inst.metadata["claim_source"] = "direct"
                 instances.append(inst)
             with self._lock:
@@ -2359,6 +2386,21 @@ class SubstrateBackendDriver(BackendDriver):
                 raise
 
         entered_suspends: set[str] = set()
+        create_times: dict[str, datetime | None] = {}
+
+        def _warm_instance(actor_id: str, owner: str = WARM_POOL_RUN_ID) -> RawSandboxInstance:
+            # A failed or cancelled suspend can still require a later delete.
+            # Keep the Create response for cleanup as well as successful claims.
+            instance = self._make_instance(
+                actor_id,
+                template_id,
+                run_id=owner,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+                source_snapshot=source_snapshot,
+            )
+            instance._lifetime.create_time = create_times.get(actor_id)
+            return instance
 
         async def _suspend_and_pool(actor_id: str) -> None:
             entered_suspends.add(actor_id)
@@ -2369,16 +2411,7 @@ class SubstrateBackendDriver(BackendDriver):
                 with self._lock:
                     _release_reservation(1)
                     torn_down = not self._may_pool(teardowns)
-                    self._owned_actors.setdefault(
-                        actor_id,
-                        self._make_instance(
-                            actor_id,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        ),
-                    )
+                    self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                 await self._delete_unpooled_after_teardown(
                     actor_id, "after failed warm suspend", torn_down=torn_down
                 )
@@ -2387,16 +2420,7 @@ class SubstrateBackendDriver(BackendDriver):
                 with self._lock:
                     _release_reservation(1)
                     reaped_since = not self._may_pool(teardowns)
-                    self._owned_actors.setdefault(
-                        actor_id,
-                        self._make_instance(
-                            actor_id,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        ),
-                    )
+                    self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                 if reaped_since and _loop_running():
                     self._spawn_background_delete(actor_id, "after a cancelled warm suspend")
                 raise
@@ -2406,14 +2430,7 @@ class SubstrateBackendDriver(BackendDriver):
                 torn_down = not self._may_pool(teardowns)
                 drained = self._pool_gens.get(pool_key, 0) != gen
                 owner = WARM_POOL_RUN_ID if (torn_down or drained) else effective_run_id
-                self._owned_actors[actor_id] = self._make_instance(
-                    actor_id,
-                    template_id,
-                    run_id=owner,
-                    rootfs_image=rootfs_image,
-                    egress_policy=egress_policy,
-                    source_snapshot=source_snapshot,
-                )
+                self._owned_actors[actor_id] = _warm_instance(actor_id, owner)
                 if not (torn_down or drained):
                     self._warm_paused_pool.setdefault(pool_key, []).append(actor_id)
             if torn_down or drained:
@@ -2463,7 +2480,7 @@ class SubstrateBackendDriver(BackendDriver):
                     try:
                         drv_tok = in_driver_span.set(True)
                         try:
-                            await self._client_for(actor_id).create(
+                            created_env = await self._client_for(actor_id).create(
                                 actor_id,
                                 template_name=None if source_snapshot is not None else template_id,
                                 atespace=self.atespace,
@@ -2478,6 +2495,7 @@ class SubstrateBackendDriver(BackendDriver):
                                     else {}
                                 ),
                             )
+                            create_times[actor_id] = getattr(created_env, "_create_time", None)
                         finally:
                             in_driver_span.reset(drv_tok)
                     except FailedPreconditionError as e:
@@ -2578,16 +2596,7 @@ class SubstrateBackendDriver(BackendDriver):
                         logger.warning("Failed to suspend warm actor %s: %s", actor_id, e)
                         with self._lock:
                             torn_down = not self._may_pool(teardowns)
-                            self._owned_actors.setdefault(
-                                actor_id,
-                                self._make_instance(
-                                    actor_id,
-                                    template_id,
-                                    run_id=WARM_POOL_RUN_ID,
-                                    rootfs_image=rootfs_image,
-                                    egress_policy=egress_policy,
-                                ),
-                            )
+                            self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                         await self._delete_unpooled_after_teardown(
                             actor_id, "after failed warm suspend", torn_down=torn_down
                         )
@@ -2614,16 +2623,7 @@ class SubstrateBackendDriver(BackendDriver):
                 _release_reservation()
                 reaped_since = not self._may_pool(teardowns)
                 for aid in started:
-                    self._owned_actors.setdefault(
-                        aid,
-                        self._make_instance(
-                            aid,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        ),
-                    )
+                    self._owned_actors.setdefault(aid, _warm_instance(aid))
             if reaped_since and _loop_running():
                 # A reap ran or is running and may have taken its snapshot
                 # before this handler, and a fleet reaps its run once; or
@@ -2645,13 +2645,7 @@ class SubstrateBackendDriver(BackendDriver):
                 if torn_down or drained:
                     _release_reservation(len(created))
                     for aid in created:
-                        self._owned_actors[aid] = self._make_instance(
-                            aid,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        )
+                        self._owned_actors[aid] = _warm_instance(aid)
             if torn_down or drained:
                 await _delete_abandoned(created, torn_down)
             else:
@@ -2667,16 +2661,7 @@ class SubstrateBackendDriver(BackendDriver):
                             if cancelled_early:
                                 _release_reservation(1)
                                 reaped_since = not self._may_pool(teardowns)
-                                self._owned_actors.setdefault(
-                                    actor_id,
-                                    self._make_instance(
-                                        actor_id,
-                                        template_id,
-                                        run_id=WARM_POOL_RUN_ID,
-                                        rootfs_image=rootfs_image,
-                                        egress_policy=egress_policy,
-                                    ),
-                                )
+                                self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                             else:
                                 reaped_since = False
                         if cancelled_early and reaped_since and _loop_running():
@@ -2700,14 +2685,7 @@ class SubstrateBackendDriver(BackendDriver):
                 # (AC-15.9).
                 owner = WARM_POOL_RUN_ID if (torn_down or drained) else effective_run_id
                 for aid in created:
-                    self._owned_actors[aid] = self._make_instance(
-                        aid,
-                        template_id,
-                        run_id=owner,
-                        rootfs_image=rootfs_image,
-                        egress_policy=egress_policy,
-                        source_snapshot=source_snapshot,
-                    )
+                    self._owned_actors[aid] = _warm_instance(aid, owner)
                     if not (torn_down or drained):
                         self._warm_paused_pool.setdefault(pool_key, []).append(aid)
             if torn_down or drained:
@@ -2926,6 +2904,7 @@ class SubstrateBackendDriver(BackendDriver):
         it is one itself (``background``).
         """
         with self._lock:
+            owner = self._owned_actors.get(actor_id)
             delete_teardowns = self._teardowns
             delete_seq = self._ttl_reap_seq
             can_restore_on_cancel = (
@@ -2942,7 +2921,7 @@ class SubstrateBackendDriver(BackendDriver):
                 restore_on_cancel=can_restore_on_cancel,
                 teardown_gen=delete_seq,
             )
-            await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
+            await self._delete_owned(actor_id, owner)
         except NotFoundError:
             pass
         except Exception as e:
@@ -2967,10 +2946,46 @@ class SubstrateBackendDriver(BackendDriver):
                 )
             raise
         with self._lock:
-            self._owned_actors.pop(actor_id, None)
+            self._record_delete_locked(actor_id, owner)
         return True
 
-    def _return_popped(self, actor_id: str, instance: RawSandboxInstance, teardowns: int) -> bool:
+    async def _delete_owned(self, actor_id: str, owner: RawSandboxInstance | None) -> None:
+        """A lost reply may mean the name now belongs to another actor.
+
+        Get and Delete are separate RPCs. This detects observed replacements,
+        not a replacement racing the final RPC. No extra call on first delete.
+        """
+        client = self._client_for(actor_id)
+        if owner is not None:
+            lifetime = owner._lifetime
+            if lifetime.delete_attempted and (
+                lifetime.create_time is not None or isinstance(client, Client)
+            ):
+                info = await client.get(actor_id, atespace=self.atespace)
+                if lifetime.create_time is None or info.create_time is None:
+                    raise InfrastructureError(f"Cannot verify creation time for {actor_id}")
+                if lifetime.create_time != info.create_time:
+                    raise NotFoundError(f"Original environment {actor_id} was replaced")
+            with self._lock:
+                current = self._owned_actors.get(actor_id)
+                if lifetime.deleted or (current is not None and current._lifetime is not lifetime):
+                    raise NotFoundError(f"Original environment {actor_id} is no longer owned")
+                lifetime.delete_attempted = True
+                lifetime.delete_only = True
+        await client.delete(actor_id, atespace=self.atespace)
+
+    def _record_delete_locked(self, actor_id: str, owner: RawSandboxInstance | None) -> None:
+        """Retire this claim and its cleanup copies, never a new fork with the same ID."""
+        if owner is None:
+            return
+        owner._lifetime.deleted = True
+        current = self._owned_actors.get(actor_id)
+        if current is not None and current._lifetime is owner._lifetime:
+            self._owned_actors.pop(actor_id, None)
+
+    def _return_popped(
+        self, actor_id: str, instance: RawSandboxInstance, teardowns: int | None
+    ) -> bool:
         """Own again an actor that release popped and did not delete.
 
         With no teardown since the pop (one read ``teardowns``), under its
@@ -2981,12 +2996,17 @@ class SubstrateBackendDriver(BackendDriver):
         acquire does (_own_abandoned_create); the reap that is running, or
         close, joins it. A delete that fails or never runs leaves the actor
         for any later reap (AC-15.9). The check and the update share one lock
-        hold, so a reap that starts in between cannot miss the actor. A copy,
+        hold, so a reap that starts in between cannot miss the actor.
+        None means the reap already dropped the actor before this call. A copy,
         so the caller's handle keeps its run_id. Returns ``torn_down`` so
         callers do not re-read teardown state under a second lock hold.
         """
         with self._lock:
-            torn_down = self._closing or not self._may_pool(teardowns)
+            current = self._owned_actors.get(actor_id)
+            if current is not None and current._lifetime is not instance._lifetime:
+                instance._lifetime.deleted = True
+                return False
+            torn_down = teardowns is None or self._closing or not self._may_pool(teardowns)
             if torn_down:
                 self._own_for_any_reap(actor_id, instance)
             else:
@@ -3312,6 +3332,51 @@ class SubstrateBackendDriver(BackendDriver):
             )
         )
 
+    def _handle_instance(self, instance_id: str, runtime: Any) -> RawSandboxInstance | None:
+        """Bind a directly constructed handle once, before any release retries."""
+        instance = getattr(runtime, "_claimed_instance", None)
+        if isinstance(instance, RawSandboxInstance) and instance.instance_id == instance_id:
+            return instance
+        # A custom guest hook has no driver snapshot. Capture ownership now.
+        return self._owned_actors.get(instance_id)
+
+    def _check_release_claim(self, claim: _ReleaseClaim) -> None:
+        """Read the claim before guest work and recheck under the pop lock."""
+        instance = self._owned_actors.get(claim.instance_id)
+        if claim.instance is not None and claim.instance._lifetime.deleted:
+            claim.state = "stale"
+        elif instance is not None:
+            # A fork may reuse a deleted actor's ID, including count zero.
+            same = (
+                claim.instance is not None
+                and instance._lifetime is claim.instance._lifetime
+                and instance.recycle_count == claim.count
+            )
+            if not same:
+                claim.state = "stale"
+            elif instance._lifetime.reaping or instance._lifetime.delete_only:
+                claim.state = "delete_only"
+            else:
+                claim.state = "current"
+        elif (count := self._inflight_releases.get(claim.instance_id)) is not None:
+            claim.state = "pending" if count == claim.count else "stale"
+        else:
+            claim.state = "delete_only"
+
+    @contextmanager
+    def _handle_release(self, claim: _ReleaseClaim) -> Iterator[_ReleaseClaim]:
+        """Bind the claim and teardown generation before the first guest command."""
+        # A signal here can synchronously reap on LoopRunner, which needs
+        # self._lock. This first read is advisory. A gap between pop and
+        # registration can only skip commands. The driver checks again.
+        claim.teardowns = self._teardowns
+        self._check_release_claim(claim)
+        token = self._release_claim.set(claim)
+        try:
+            yield claim
+        finally:
+            self._release_claim.reset(token)
+
     async def release_async(self, instance_id: str, recycle: bool = False) -> None:
         """Release actor: deletes environment, or suspends if recycling.
 
@@ -3347,12 +3412,38 @@ class SubstrateBackendDriver(BackendDriver):
 
     async def _release_internal(self, instance_id: str, recycle: bool) -> None:
         """Suspend into the warm pool or delete; raises when the delete fails."""
+        claim = self._release_claim.get()
         with self._lock:
-            instance = self._owned_actors.pop(instance_id, None)
             teardowns = self._teardowns
+            if claim is not None and claim.instance_id == instance_id:
+                # An interrupted sync release can start after its retry checks
+                # ownership. Tell the retry to keep the slot while it runs.
+                self._check_release_claim(claim)
+                if claim.state in ("pending", "stale"):
+                    return
+                # A delete may have landed before its response. Never send
+                # another RPC by ID while the reap owns this claim.
+                if claim.instance is not None and claim.instance._lifetime.reaping:
+                    claim.instance._lifetime.release_deferred = True
+                    claim.state = "pending"
+                    return
+                if self._has_pending_background_delete_locked(instance_id):
+                    claim.state = "pending"
+                    return
+                teardowns = claim.teardowns
+                recycle = (
+                    recycle and claim.state == "current" and self._may_pool(teardowns)
+                    and instance_id not in self._failed_background_deletes
+                )
+            instance = self._owned_actors.pop(instance_id, None)
             delete_seq = self._ttl_reap_seq
-            if instance is not None:
-                self._inflight_releases += 1
+            # A failed reap can drop the actor before a handle retries
+            # deletion. An interrupted wait still has a delete in flight.
+            released_count = instance.recycle_count if instance is not None else None
+            if released_count is None and claim is not None and claim.instance_id == instance_id:
+                released_count = claim.count
+            if released_count is not None:
+                self._inflight_releases[instance_id] = released_count
 
         try:
             if recycle and instance and instance.metadata.get("recyclable", True):
@@ -3377,8 +3468,11 @@ class SubstrateBackendDriver(BackendDriver):
                         if pooled:
                             if self._time_to_live_s is not None:
                                 self._ttl.set_state_nowait(instance_id, "pooled")
+                            # Keep the old claim's count and the original egress key (FL-27).
+                            pooled_instance = copy.copy(instance)
+                            pooled_instance.recycle_count += 1
                             self._warm_paused_pool.setdefault(pool_key, []).append(instance_id)
-                            self._owned_actors[instance_id] = instance
+                            self._owned_actors[instance_id] = pooled_instance
                     if pooled:
                         self._observe("warm_add", 1)
                         logger.info("Recycled actor %s to paused warm pool", instance_id)
@@ -3417,16 +3511,23 @@ class SubstrateBackendDriver(BackendDriver):
                     restore_on_cancel=can_restore_on_cancel,
                     teardown_gen=delete_seq,
                 )
-                await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
+                owner = instance
+                if owner is None and claim is not None and claim.instance_id == instance_id:
+                    owner = claim.instance
+                await self._delete_owned(instance_id, owner)
             except NotFoundError:
                 logger.info("Environment %s was already deleted", instance_id)
-                return
             except BaseException as exc:
                 # Own it again, so the run's reap retries the delete. After a
                 # teardown since the pop (the recycle saw it, or it ran during
                 # this delete) no reap of the run follows: a background delete
                 # retries it, and the actor stays owned for any reap.
-                if instance is not None:
+                if instance is None and claim is not None and claim.instance_id == instance_id:
+                    # A reap dropped ownership even though its delete failed.
+                    # Restore the handle's instance for cleanup only (AC-15.5).
+                    if claim.instance is not None and claim.instance.recycle_count == claim.count:
+                        self._return_popped(instance_id, claim.instance, None)
+                elif instance is not None:
                     torn_down = self._return_popped(instance_id, instance, teardowns)
                     if removed_ttl is not None and not torn_down:
                         if isinstance(exc, Exception):
@@ -3446,11 +3547,16 @@ class SubstrateBackendDriver(BackendDriver):
                                 check_teardowns=False,
                             )
                 raise
+            if instance is not None:
+                instance._lifetime.deleted = True
+            elif claim is not None and claim.instance_id == instance_id and claim.instance is not None:
+                claim.instance._lifetime.deleted = True
             logger.info("Deleted environment %s", instance_id)
         finally:
-            if instance is not None:
+            if released_count is not None:
                 with self._lock:
-                    self._inflight_releases -= 1
+                    if self._inflight_releases.get(instance_id) == released_count:
+                        del self._inflight_releases[instance_id]
 
     def release(self, instance_id: str, recycle: bool = False) -> None:
         self._sync(self.release_async(instance_id, recycle=recycle))
@@ -3504,10 +3610,14 @@ class SubstrateBackendDriver(BackendDriver):
                 for aid, inst in self._owned_actors.items()
                 if inst.run_id == run_id or aid in warm_actors or inst.run_id == WARM_POOL_RUN_ID
             ]
-            to_reap = list(dict.fromkeys(to_reap + warm_actors))
+            owners = {aid: self._owned_actors.get(aid) for aid in to_reap + warm_actors}
+            to_reap = list(owners)
             record_reap_targets(self._reap_targets, run_id, to_reap)
             self._ttl_reap_seq += 1
             reap_seq = self._ttl_reap_seq
+            for owner in owners.values():
+                if owner is not None:
+                    owner._lifetime.reaping += 1
         # The pool is empty now; the gauge follows, so a direct reap (not
         # through a fleet, which also resets it) keeps the two equal (P-9).
         if warm_actors:
@@ -3526,23 +3636,38 @@ class SubstrateBackendDriver(BackendDriver):
                     # itself: its delete goes to the background as theirs do
                     # (the handler below), where close joins it.
                     self._stop_if_closing()
+                    failed = False
                     try:
-                        await self._client_for(aid).delete(aid, atespace=self.atespace)
+                        await self._delete_owned(aid, owners[aid])
                         async with reap_lock:
                             reaped_count += 1
                     except NotFoundError:
                         pass  # already gone (e.g. a release that timed out after the delete landed)
                     except Exception as e:
                         logger.warning("Failed deleting actor %s during reap: %s", aid, e)
+                        failed = True
                         async with reap_lock:
                             failed_actors.append(aid)
                     with self._lock:
-                        self._owned_actors.pop(aid, None)
+                        owner = owners[aid]
+                        if not failed:
+                            self._record_delete_locked(aid, owner)
+                        elif owner is not None and self._owned_actors.get(aid) is owner:
+                            if owner._lifetime.release_deferred:
+                                # A concurrent release deferred to us. Keep
+                                # its failed delete retryable by any reap.
+                                self._own_for_any_reap(aid, owner)
+                            else:
+                                self._owned_actors.pop(aid, None)
             except BaseException:
                 # Cancelled in delete(), or while it waited for the semaphore.
                 # By close(): no reap follows, so delete the actor in the
                 # background, before the channels close. By anything else:
-                # the actor stays owned as it was, for the next reap.
+                # the actor stays owned for cleanup. A cancelled delete
+                # may have landed. Do not issue further guest commands.
+                owner = owners[aid]
+                if owner is not None:
+                    owner._lifetime.delete_only = True
                 self._delete_unreaped_in_close(aid)
                 raise
 
@@ -3557,6 +3682,11 @@ class SubstrateBackendDriver(BackendDriver):
             for aid in to_reap:
                 self._delete_unreaped_in_close(aid)
             raise
+        finally:
+            with self._lock:
+                for owner in owners.values():
+                    if owner is not None:
+                        owner._lifetime.reaping -= 1
         # A background delete that failed since the last join, or that still
         # runs at the deadline, has the same outcome for the caller as a
         # failed reap delete: the actor may be alive after teardown. Name it
@@ -3719,13 +3849,15 @@ class SubstrateBackendDriver(BackendDriver):
         from ..runtime.substrate_env_client import SubstrateEnvClientRuntime
 
         ep = instance.data_planes.get(data_plane) or instance.data_planes.get("ate_env")
-        return SubstrateEnvClientRuntime(
+        runtime = SubstrateEnvClientRuntime(
             env_id=instance.instance_id,
             endpoint=ep.address if ep else instance.endpoint,
             atespace=self.atespace,
             client=self._client_for(instance.instance_id),
             loop_runner=self._get_loop_runner(),
-        ), ep
+        )
+        runtime._claimed_instance = instance
+        return runtime, ep
 
 
 def preflight_batch_size(domains: int, run_id_len: int = 9) -> int:

@@ -133,6 +133,20 @@ class ValidationError(ValueError):
     """Configuration validation error."""
 
 
+def _recycle_value_repr(value: object) -> str:
+    """Keep a rejected value's repr from masking the validation error."""
+    # 256 bits fit in 78 decimal digits. Avoid converting larger integers
+    # even when Python's decimal digit limit is disabled.
+    if issubclass(type(value), int) and int.bit_length(value) > 256:
+        return "<large integer>"
+    try:
+        # A custom repr can return a str subclass with its own formatting.
+        text = str.__str__(repr(value))
+    except Exception:
+        return "<unprintable>"
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def validate_time_to_live_s(value: Any, *, allow_none: bool = True) -> float | None:
     """Validate an environment time to live in seconds against [MIN_TIME_TO_LIVE_S, MAX_TIME_TO_LIVE_S]."""
     if value is None:
@@ -434,6 +448,12 @@ class FleetConfig:
     # Warm creates in flight at once across all images (FL-16); None leaves
     # each warm_pool call's own limit alone.
     warm_create_budget: int | None = None
+    # Optional guest commands run in order before returning a sandbox to
+    # the pool. A failed command or the max_reuses-th recycle retires it.
+    recycle_reset: str | list[str] | None = None
+    recycle_verify: str | list[str] | None = None
+    recycle_timeout_s: float = 120.0
+    max_reuses: int | None = None
     # gRPC connections to ate-env-api. Each HTTP/2 connection carries a
     # bounded number of concurrent calls (the server's MaxConcurrentStreams,
     # 250 on a Go server without an HTTP/2 config), and a Service spreads
@@ -646,6 +666,30 @@ class FleetConfig:
             or self.warm_create_budget < 1
         ):
             raise ValidationError(f"warm_create_budget must be >= 1, got {self.warm_create_budget}")
+
+        for name in ("recycle_reset", "recycle_verify"):
+            cmd = getattr(self, name)
+            if cmd is None or (isinstance(cmd, str) and cmd.strip()):
+                continue
+            if (isinstance(cmd, list) and cmd and all(isinstance(s, str) for s in cmd)
+                    and cmd[0].strip()):
+                object.__setattr__(self, name, list(cmd))
+                continue
+            raise ValidationError(f"{name} must be a non-empty shell command or argv list")
+
+        # StartProcess encodes its deadline through a timedelta (whole microseconds).
+        timeout = self.recycle_timeout_s
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not WARM_MIN_PROBE_TIMEOUT_S <= timeout <= WARM_MAX_PROBE_TIMEOUT_S):
+            raise ValidationError(
+                f"recycle_timeout_s must be a number between {WARM_MIN_PROBE_TIMEOUT_S:g} and "
+                f"{WARM_MAX_PROBE_TIMEOUT_S} seconds, got {_recycle_value_repr(timeout)}"
+            )
+        object.__setattr__(self, "recycle_timeout_s", float(timeout))
+        if self.max_reuses is not None and (
+            not isinstance(self.max_reuses, int) or isinstance(self.max_reuses, bool) or self.max_reuses < 1
+        ):
+            raise ValidationError(f"max_reuses must be an integer >= 1, got {_recycle_value_repr(self.max_reuses)}")
 
         if self.connections is not None and (
             not isinstance(self.connections, int) or isinstance(self.connections, bool) or self.connections < 1

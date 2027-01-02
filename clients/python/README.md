@@ -460,12 +460,64 @@ reading a directory or a failed open), `SandboxStartError` (including
 `RpcError` (`NOT_FOUND`, `UNAVAILABLE`, `INTERNAL`, `ABORTED`, `UNKNOWN`, or
 no status code; `DEADLINE_EXCEEDED` is excluded). The lost state is sticky for
 the lifetime of the handle: a later successful call or a later `is_alive`
-returning `True` does not clear it. `CommandStartError`,
+returning `True` does not clear it. During an episode, `CommandStartError`,
 `SandboxProtocolError`, missing guest files (`FileNotFoundError`), command
-timeouts, and cancellations still allow pooling; call `release()` to discard a
+timeouts, and cancellations still allow pooling. Call `release()` to discard a
 sandbox after those outcomes. Deleting a sandbox on recycle does not
 automatically refill the warm pool (call `set_pool_replicas` to restore target
 replicas), and a failed delete keeps the actor owned for teardown reap.
+
+#### Reset a sandbox before reuse
+
+By default, `recycle()` preserves files and running processes. A later
+episode can pick up a previous episode's work. If the image provides its own
+cleanup and check scripts, configure either or both on the fleet.
+
+```python
+config = FleetConfig(
+    recycle_reset=["/opt/episode/reset"],
+    recycle_verify=["/opt/episode/check-clean"],
+    recycle_timeout_s=30,
+    max_reuses=10,
+)
+```
+
+Both fleets and their handles run the reset first, then the check, inside the
+guest. This includes sandboxes claimed from a snapshot warm pool. A successful
+recycle returns them to that same pool. Cold snapshot-seeded sandboxes and
+forks skip both commands and are deleted.
+
+A string runs through the guest shell and an argv list runs directly.
+Each command gets its own guest timeout (120 seconds by default). A nonzero
+exit, timeout or failure to run stops the sequence and deletes the sandbox.
+If cancellation interrupts a command, retrying the recycle deletes it.
+On Substrate, cancelling during suspend after a successful reset closes the
+runtime. Retrying the recycle then deletes the sandbox as well.
+
+Wait for cleanup to finish before reusing an explicit fork ID. After an
+uncertain delete, the Substrate client checks the server creation time
+before retrying. A different creation time means the old actor is gone.
+If the creation time cannot be verified, cleanup reports a failure.
+The check and the delete are separate requests, so reusing the ID during
+cleanup can still race a retry.
+
+On a stalled guest, the Substrate client allows five extra seconds for a
+response. For an argv command it can then wait up to 30 seconds for the kill
+request. Budget for both waits when setting a wall-clock deadline.
+
+Only use these checks with trusted workloads. A guest that can modify the
+scripts or their binaries can fake a successful exit. Discard untrusted
+sandboxes with `handle.release()` or `await handle.release_async()`.
+
+Before recycling, wait for guest calls to finish and stop background writers.
+A late write can undo the reset after verification passes. If writers may still
+be running, discard the sandbox with `handle.release()` or
+`await handle.release_async()`.
+
+With `max_reuses=10`, the tenth recycle of the same sandbox deletes it without
+running the commands. Warming a sandbox does not count. The default has no
+limit. Custom drivers that pool sandboxes must carry the number of completed
+recycles in `RawSandboxInstance.recycle_count` across claims.
 
 #### Check sandbox liveness
 
@@ -1611,7 +1663,8 @@ with SandboxFleet(cfg) as fleet:
   `max_running_per_pool`. Calling `recycle` on a cold snapshot-seeded handle
   deletes it and records a `release` phase. A handle claimed from a
   snapshot-keyed warm pool returns to that snapshot pool unless
-  `set_egress_policy` ran or the handle was marked lost.
+  a recycle check failed or was interrupted, the reuse limit was reached,
+  `set_egress_policy` ran, or the handle was marked lost.
 - **Forking (`fork` / `fork_with_snapshot`):** Both accept a live
   `SandboxHandle` or a `source_snapshot` string, plus `count=0` (inferred from
   `ids` when given), `ids`, `id_prefix`, `snapshot_id`,

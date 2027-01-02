@@ -689,6 +689,13 @@ class _TapSpan:
         self._start_mono = time.perf_counter()
         self.status: Any = None
 
+    def update_name(self, name: str) -> None:
+        """Keep the local trace and the wrapped OTel span in sync."""
+        self.name = name
+        if self._otel_span is not None:
+            with contextlib.suppress(Exception):
+                self._otel_span.update_name(name)
+
     def set_attribute(self, key: str, value: Any) -> None:
         """Record an OTel attribute on both the local view and any wrapped OTel span."""
         self.attributes[key] = value

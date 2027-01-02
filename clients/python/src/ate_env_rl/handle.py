@@ -15,17 +15,19 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 import time
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, NoReturn
 
 from .backend.base import BackendDriver
-from .config import ValidationError
+from .backend.substrate import SubstrateBackendDriver, _ReleaseClaim
+from .config import FleetConfig, ValidationError
 from .errors import (
     CommandExecutionError,
     CommandTimeoutError,
@@ -56,6 +58,7 @@ from .types import (
     EgressPolicy,
     EgressPolicyUpdate,
     ExecResult,
+    RawSandboxInstance,
     SnapshotInfo,
     Task,
 )
@@ -168,6 +171,17 @@ class SandboxHandle:
     # string match also counts an agent's own test run as grading.
     DEFAULT_GRADE_COMMAND_MARKERS: tuple[str, ...] = ()
 
+    _fleet_config: FleetConfig | None = field(default=None, repr=False, compare=False)
+    _recycle_count: int = field(default=0, repr=False, compare=False)
+    _claimed_instance: RawSandboxInstance | None = field(default=None, repr=False, compare=False)
+    _reset_failed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._claimed_instance is None and issubclass(type(self.backend), SubstrateBackendDriver):
+            self._claimed_instance = self.backend._handle_instance(self.sandbox_id, self.runtime)
+            if self._claimed_instance is not None:
+                self._recycle_count = self._claimed_instance.recycle_count
+
     @classmethod
     def _is_grade_command(cls, command: str | list[str]) -> bool:
         parts = [command] if isinstance(command, str) else [str(c) for c in command]
@@ -185,7 +199,10 @@ class SandboxHandle:
 
     @property
     def _can_recycle(self) -> bool:
-        return self._recyclable and not self._egress_policy_changed and not self._sandbox_lost
+        if not self._recyclable or self._egress_policy_changed or self._sandbox_lost or self._reset_failed:
+            return False
+        limit = self._fleet_config.max_reuses if self._fleet_config else None
+        return limit is None or self._recycle_count + 1 < limit
 
     def _span_ids(self) -> dict[str, Any]:
         return {
@@ -1163,50 +1180,131 @@ class SandboxHandle:
         with self._release_lock:
             return self._released or self._releasing
 
-    def _release_sync(self, recycle: bool) -> bool:
-        """Release or recycle once; returns whether this call did it."""
-        if not self._begin_release():
-            return False
-        recycle = recycle and self._can_recycle
-        ok = False
-        try:
-            try:
-                runner = self._sync_loop_runner
-                release_async = (
-                    getattr(self.backend, "release_async", None) if runner is not None else None
-                )
-                if runner is not None and release_async is not None:
-                    runner.run(release_async(self.sandbox_id, recycle=recycle))
-                else:
-                    self.backend.release(self.sandbox_id, recycle=recycle)
-                ok = True
-            finally:
-                self.runtime.close()
-        finally:
-            self._end_release(ok)
-        return True
+    def _recycle_commands(self, claim: _ReleaseClaim) -> Iterator[tuple[str, str | list[str], float]]:
+        config = self._fleet_config
+        if config is None:
+            return
+        for name in ("recycle_reset", "recycle_verify"):
+            if not self._can_recycle:
+                return
+            cmd = getattr(config, name)
+            if cmd is not None:
+                if isinstance(self.backend, SubstrateBackendDriver):
+                    self.backend._check_release_claim(claim)
+                    if claim.state != "current":
+                        return
+                yield name, cmd, config.recycle_timeout_s
 
-    async def _release_async(self, recycle: bool) -> bool:
+    @contextmanager
+    def _recycle_step(self, name: str) -> Iterator[None]:
+        # A cancellation propagates. A retry must delete the sandbox even
+        # if the command was still running when the caller cancelled.
+        self._reset_failed = True
+        # As with a readiness probe, an internal command must not count
+        # as the first command of an episode.
+        token = in_handle_span.set(True)
+        try:
+            yield
+        except concurrent.futures.CancelledError:
+            # LoopRunner raises the futures variant on the sync path.
+            raise
+        except Exception as exc:
+            logger.warning("%s raised %s for %s, deleting", name, type(exc).__name__, self.sandbox_id)
+        finally:
+            in_handle_span.reset(token)
+
+    def _check_recycle_result(self, name: str, result: ExecResult) -> None:
+        self._reset_failed = not result.ok
+        if self._reset_failed:
+            reason = "timed_out" if result.timed_out else f"exit_code={result.exit_code}"
+            logger.warning("%s failed for %s (%s), deleting", name, self.sandbox_id, reason)
+
+    def _release_claim(self) -> AbstractContextManager[_ReleaseClaim]:
+        claim = _ReleaseClaim(self.sandbox_id, self._recycle_count, self._claimed_instance)
+        if isinstance(self.backend, SubstrateBackendDriver):
+            return self.backend._handle_release(claim)
+        return nullcontext(claim)
+
+    def _release_sync(
+        self, recycle: bool,
+        phase: Callable[[SandboxHandle, Callable[[], bool]], AbstractContextManager[None]] | None = None,
+    ) -> bool:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
-        recycle = recycle and self._can_recycle
         ok = False
         try:
-            try:
-                if hasattr(self.backend, "release_async"):
-                    await self.backend.release_async(self.sandbox_id, recycle=recycle)
-                else:
-                    self.backend.release(self.sandbox_id, recycle=recycle)
-                ok = True
-            finally:
-                if hasattr(self.runtime, "close_async"):
-                    await self.runtime.close_async()
-                else:
+            recycle = recycle and self._can_recycle
+            with (
+                self._release_claim() as claim,
+                phase(self, lambda: recycle and claim.state == "current")
+                if phase and claim.state in ("current", "delete_only") else nullcontext(),
+            ):
+                try:
+                    if claim.state in ("pending", "stale"):
+                        ok = claim.state == "stale"
+                        return False
+                    recycle = recycle and claim.state == "current"
+                    if recycle:
+                        for name, cmd, timeout in self._recycle_commands(claim):
+                            with self._recycle_step(name):
+                                result = self.runtime.exec(cmd, timeout_s=timeout)
+                                self._check_recycle_result(name, result)
+                    recycle = recycle and self._can_recycle
+                    runner = self._sync_loop_runner
+                    release_async = (
+                        getattr(self.backend, "release_async", None) if runner is not None else None
+                    )
+                    if runner is not None and release_async is not None:
+                        runner.run(release_async(self.sandbox_id, recycle=recycle))
+                    else:
+                        self.backend.release(self.sandbox_id, recycle=recycle)
+                    ok = claim.state != "pending"
+                finally:
                     self.runtime.close()
         finally:
             self._end_release(ok)
-        return True
+        return ok and claim.state != "stale"
+
+    async def _release_async(
+        self, recycle: bool,
+        phase: Callable[[SandboxHandle, Callable[[], bool]], AbstractContextManager[None]] | None = None,
+    ) -> bool:
+        """Release or recycle once; returns whether this call did it."""
+        if not self._begin_release():
+            return False
+        ok = False
+        try:
+            recycle = recycle and self._can_recycle
+            with (
+                self._release_claim() as claim,
+                phase(self, lambda: recycle and claim.state == "current")
+                if phase and claim.state in ("current", "delete_only") else nullcontext(),
+            ):
+                try:
+                    if claim.state in ("pending", "stale"):
+                        ok = claim.state == "stale"
+                        return False
+                    recycle = recycle and claim.state == "current"
+                    if recycle:
+                        for name, cmd, timeout in self._recycle_commands(claim):
+                            with self._recycle_step(name):
+                                result = await self.runtime.exec_async(cmd, timeout_s=timeout)
+                                self._check_recycle_result(name, result)
+                    recycle = recycle and self._can_recycle
+                    if hasattr(self.backend, "release_async"):
+                        await self.backend.release_async(self.sandbox_id, recycle=recycle)
+                    else:
+                        self.backend.release(self.sandbox_id, recycle=recycle)
+                    ok = claim.state != "pending"
+                finally:
+                    if hasattr(self.runtime, "close_async"):
+                        await self.runtime.close_async()
+                    else:
+                        self.runtime.close()
+        finally:
+            self._end_release(ok)
+        return ok and claim.state != "stale"
 
     def release(self) -> None:
         """Release this sandbox back to the backend or terminate it.
@@ -1225,9 +1323,9 @@ class SandboxHandle:
     def recycle(self) -> None:
         """Return sandbox to warm pool.
 
-        Note: This suspends the actor and places it back in the pool without
-        resetting filesystem or process state. The next claim will receive
-        the actor in the state left by the previous workload.
+        By default the next claim receives the previous workload's state.
+        With a fleet reset or verification command, only success returns the
+        sandbox to the pool. The max_reuses-th recycle deletes it (FL-10 to FL-13).
 
         The pool is the one of the policy the sandbox was created with
         (FL-27). After ``set_egress_policy`` on this handle (FL-28),
@@ -1240,12 +1338,12 @@ class SandboxHandle:
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
         handle: a later successful call or a later ``is_alive`` returning True
-        does not clear it. Command timeouts, cancellations, missing guest
-        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
-        so callers that want to discard a sandbox after those outcomes should
-        call ``release()``. Cold snapshot-seeded handles and forked handles are
-        also deleted instead of pooled (FL-81, FL-82). A handle claimed from a
-        snapshot-keyed warm pool returns to that snapshot pool.
+        does not clear it. During an episode, command timeouts, cancellations,
+        missing guest files, ``CommandStartError``, and ``SandboxProtocolError``
+        still allow pooling. Call ``release()`` to discard the sandbox after
+        those outcomes. A failed or interrupted recycle command prevents pooling.
+        Cold snapshot-seeded handles and forked handles are deleted (FL-81, FL-82).
+        Warm snapshot claims return to their snapshot pool only if eligible.
 
         Runs once per handle, as ``release`` does.
         """
@@ -1254,9 +1352,9 @@ class SandboxHandle:
     async def recycle_async(self) -> None:
         """Asynchronously return sandbox to warm pool.
 
-        Note: This suspends the actor and places it back in the pool without
-        resetting filesystem or process state. The next claim will receive
-        the actor in the state left by the previous workload.
+        By default the next claim receives the previous workload's state.
+        With a fleet reset or verification command, only success returns the
+        sandbox to the pool. The max_reuses-th recycle deletes it (FL-10 to FL-13).
 
         The pool is the one of the policy the sandbox was created with
         (FL-27). After ``set_egress_policy`` on this handle (FL-28),
@@ -1269,12 +1367,12 @@ class SandboxHandle:
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
         handle: a later successful call or a later ``is_alive`` returning True
-        does not clear it. Command timeouts, cancellations, missing guest
-        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
-        so callers that want to discard a sandbox after those outcomes should
-        call ``release()``. Cold snapshot-seeded handles and forked handles are
-        also deleted instead of pooled (FL-81, FL-82). A handle claimed from a
-        snapshot-keyed warm pool returns to that snapshot pool.
+        does not clear it. During an episode, command timeouts, cancellations,
+        missing guest files, ``CommandStartError``, and ``SandboxProtocolError``
+        still allow pooling. Call ``release_async()`` to discard the sandbox after
+        those outcomes. A failed or interrupted recycle command prevents pooling.
+        Cold snapshot-seeded handles and forked handles are deleted (FL-81, FL-82).
+        Warm snapshot claims return to their snapshot pool only if eligible.
 
         Runs once per handle, as ``release`` does.
         """

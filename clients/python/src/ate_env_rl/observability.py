@@ -39,6 +39,7 @@ commands, paths and image tags never become labels.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import datetime
 import json
 import logging
@@ -48,7 +49,7 @@ import re
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -631,6 +632,9 @@ class Observer:
         self._strategy = "-"
         self._lock = threading.Lock()
         self._warm: dict[str, int] = {}
+        self._recycle_action: contextvars.ContextVar[Callable[[], str] | None] = (
+            contextvars.ContextVar("recycle_action", default=None)
+        )
 
     _PHASE_FAULT_SCOPE: dict[str, str] = {
         "acquire": FAULT_PHASE_BEFORE_EPISODE,
@@ -654,6 +658,10 @@ class Observer:
         it is cancelled (``asyncio.CancelledError``) or interrupted
         (``KeyboardInterrupt``).
         """
+        # Consume the callback before starting any nested phases or tasks.
+        final_name = self._recycle_action.get() if name == "recycle" else None
+        if final_name is not None:
+            self._recycle_action.set(None)
         start = time.monotonic()
         status = "ok"
         fault_phase = self._PHASE_FAULT_SCOPE.get(name)
@@ -680,6 +688,15 @@ class Observer:
                         )
                 raise
             finally:
+                # A failed reset turns recycle into release. Keep the entire
+                # operation in the phase, including the reset and runtime close.
+                if final_name is not None and (actual := final_name()) != name:
+                    name = actual
+                    if span is not None:
+                        try:
+                            span.update_name(f"{FLEET_SPAN_PREFIX}.{name}")
+                        except Exception:
+                            logger.debug("Failed to update phase span name", exc_info=True)
                 self.record_phase(
                     name, time.monotonic() - start, backend=backend, family=family, status=status
                 )

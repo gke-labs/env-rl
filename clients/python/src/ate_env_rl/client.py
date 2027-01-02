@@ -28,7 +28,7 @@ import ssl
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import Any
 
 import grpc
@@ -1099,8 +1099,14 @@ class Client:
                     )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
-        created = resp.environment
-        return self.env(created.id, atespace=created.atespace)
+        return self._created_env(resp.environment)
+
+    def _created_env(self, created: env_pb2.Environment) -> Env:
+        """Keep the server's creation time for ambiguous fleet delete retries."""
+        env = self.env(created.id, atespace=created.atespace)
+        if created.HasField("create_time"):
+            env._create_time = created.create_time.ToDatetime(tzinfo=timezone.utc)
+        return env
 
     async def get(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> EnvironmentInfo:
         """Retrieve the status, crash_reason, and configuration of an environment."""
@@ -1428,7 +1434,7 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
         return ForkResult(
-            environments=[self.env(e.id, atespace=e.atespace) for e in resp.environments],
+            environments=[self._created_env(e) for e in resp.environments],
             source_tag=resp.source_tag,
         )
 

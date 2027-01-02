@@ -56,6 +56,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   consecutive reopens that forward no non-empty output or `exit`, never reopening after `exit` or
   on `follow=false` EOF, and ending with `Canceled` or `DeadlineExceeded` and zero further guest
   calls when the caller context ends.
+- `clients/python`: both fleets can run `FleetConfig.recycle_reset` and `recycle_verify` in the
+  guest before pooling a sandbox. A failed command or a timeout (`recycle_timeout_s` per command)
+  retires the sandbox. Set `max_reuses` to retire it on a specific recycle. With no configuration,
+  recycling runs no command and has no limit (FL-10 to FL-13, Ref #9).
 - `ate-env`: `ate-env manifest` now supports `--api-oidc-config-file` together with
   `--network-policy` (`CA-17`, `MH-6`, `MH-10`, `MH-17`, #377, #387). Cluster-issuer OIDC providers
   (`discoveryTokenFile: /var/run/secrets/ate-env-oidc/token`) reuse `--network-policy-kube-api`
