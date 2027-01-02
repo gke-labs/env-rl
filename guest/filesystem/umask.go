@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 )
 
@@ -42,26 +41,19 @@ func parseProcStatusUmask(data []byte) (os.FileMode, bool) {
 
 // probeModeWithUmask determines the effective permission bits for requested
 // under the current process umask without mutating process-wide umask state.
-// When root is non-nil, the empty O_EXCL probe file is created and removed
-// through root so confinement holds even when /proc/self/status omits Umask
-// (for example on gVisor).
-func probeModeWithUmask(root *os.Root, dir string, requested os.FileMode) (os.FileMode, error) {
+// It creates and removes the empty O_EXCL probe file through dir, a handle on
+// the directory, so a swap of a path component for a symlink neither
+// redirects nor blocks them. applyProcessUmask calls it off Linux and when
+// /proc/self/status omits Umask (for example on gVisor).
+func probeModeWithUmask(dir *os.Root, requested os.FileMode) (os.FileMode, error) {
 	perm := requested & 0o777
 	var randBuf [8]byte
 	for range 16 {
 		if _, err := rand.Read(randBuf[:]); err != nil {
 			return 0, fmt.Errorf("generate mode probe name: %w", err)
 		}
-		probePath := filepath.Join(dir, ".sha256-mode-"+hex.EncodeToString(randBuf[:]))
-		var (
-			f   *os.File
-			err error
-		)
-		if root != nil {
-			f, err = root.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		} else {
-			f, err = os.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		}
+		probeName := ".sha256-mode-" + hex.EncodeToString(randBuf[:])
+		f, err := dir.OpenFile(probeName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
@@ -70,7 +62,7 @@ func probeModeWithUmask(root *os.Root, dir string, requested os.FileMode) (os.Fi
 		}
 		info, statErr := f.Stat()
 		_ = f.Close()
-		_ = removeAt(root, probePath)
+		_ = dir.Remove(probeName)
 		if statErr != nil {
 			return 0, statErr
 		}

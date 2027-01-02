@@ -2125,6 +2125,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-guest`: a verified `WriteFile` (`seek_offset == 0` with `expected_sha256`) whose parent
+  directory agent code swaps for a symlink during the write no longer leaves its `.sha256-*` or
+  `.sha256-mode-*` temporary file in the real directory (`GC-4`, Ref #415). The guest now opens the
+  parent once and creates, renames, and removes both files through that handle, so the write lands
+  in the directory that was there when it began. Without `-workspace`, the verified write now needs
+  read permission on the parent directory, as it already did with one.
 - `ate-env-api`: `-authz-policy-file` refuses a member that names no principal an authenticator
   returns (`CA-81`, Ref #415). `mtls:spiffe://*` matched every mTLS principal of every trust domain,
   and `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper-case trust domain),

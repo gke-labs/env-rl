@@ -175,7 +175,8 @@ _MISSING_FILE_NOT_FOUND_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found\Z')
 # Guest ReadFile and WriteFile filesystem INTERNAL formats from guest/filesystem/service.go.
 _GUEST_FS_INTERNAL_RE = re.compile(
     r'^failed to (?:open file|read file|create parent directories for|'
-    r'create file|seek in file|write to file|close file|stat file|chmod file|rename file) '
+    r'create file|seek in file|write to file|close file|stat file|chmod file|rename file|'
+    r'open parent directory of) '
     r'"(?:[^"\\]|\\.)*": '
 )
 # Guest Tracker.Start command-start failure formats from guest/process/tracker.go and service.go.
