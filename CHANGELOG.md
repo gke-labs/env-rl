@@ -14,6 +14,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   or `integrations/` imports, routing deny-all specs to `EgressPolicy()` (merging into one
   `"shared"` warmer when the effective rollout policy is also deny-all per `FL-33`) and ordering
   rollout handle release ahead of deny-all clean-copy grading acquisition.
+- `ate-env-api`: added `-probe-running-budget` (default `3s`, `0` or less ends the process at start)
+  to configure `Server.ProbeRunningBudget` server-wide (`AE-51`, Ref #429). Values `<= 200ms` run
+  one guest probe attempt with no retry and no `AE-31` `GetActor` re-read; DNS, TCP, TLS, and
+  HTTP/2 setup count against the budget while the initial `GetActor` is excluded.
 - `integrations/openhands`: added `AteEnvWorkspace.attach_health_timeout` (strict bounded `/health`
   wait on attach), `HealthTimeoutError(SandboxStartError, RuntimeError)` (health-wait timeouts now
   raise `HealthTimeoutError` instead of bare `RuntimeError` so `except InfrastructureError` and
