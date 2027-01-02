@@ -463,7 +463,8 @@ class SubstrateSandboxProvider:
         self._shared_deny_all_pool = effective_rollout_policy == _DENY_ALL_POLICY
         self._keep_finished = keep_finished
         self._warmer_cls = warmer_cls
-        # Lock order: always acquire _warmer_lock -> _close_lock -> _state_lock.
+        # Lock order: always acquire sandbox._lock -> _close_lock -> _state_lock
+        # and _warmer_lock -> _close_lock -> _state_lock.
         # _close_lock serializes post-close warmer/handle cleanup and
         # self._fleet.close() calls without holding _close_lock across
         # _acquire_cv.wait(). _state_lock is a brief RLock never held across
@@ -636,7 +637,7 @@ class SubstrateSandboxProvider:
                                     "Failed to re-close fleet after failed late acquire",
                                     exc_info=True,
                                 )
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    if not isinstance(exc, Exception):
                         raise
                     raise RuntimeError("SubstrateSandboxProvider is closed") from exc
                 raise
@@ -692,9 +693,14 @@ class SubstrateSandboxProvider:
             if sandbox._closed:
                 return
             with self._state_lock:
+                closed_now = self._closed
                 self._inflight_releases[tid] = self._inflight_releases.get(tid, 0) + 1
             try:
-                self._fleet.release(sandbox.handle)
+                if closed_now:
+                    with self._close_lock:
+                        self._fleet.release(sandbox.handle)
+                else:
+                    self._fleet.release(sandbox.handle)
                 sandbox._closed = True
             finally:
                 reclose_now = False

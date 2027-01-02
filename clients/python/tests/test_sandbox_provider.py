@@ -2108,7 +2108,7 @@ def test_tx38_warmer_rollback_finish_consistency_and_shutdown_interrupts(caplog)
 
 @pytest.mark.asyncio
 async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner(
-    fake_stack,
+    fake_stack, caplog
 ):
     """TX-38: close() racing with warm_step, finish_step, slow acquire, two late acquires, and close_warmers on SubstrateBackendDriver."""
     from ate_env_rl.backend.substrate import SubstrateBackendDriver
@@ -2125,56 +2125,68 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
         )
         return SubstrateSandboxProvider(fleet), drv
 
-    # (a) close() during warm_step()
+    # (a) close() during warm_step() overlapping an actual in-flight CreateEnvironment RPC
     def _case_warm_step() -> None:
         p, drv = _make_provider()
-        entered = threading.Event()
-        release_gate = threading.Event()
-        orig_resize = drv.resize_pool
+        in_rpc = threading.Event()
+        release_rpc = asyncio.Event()
+        orig_check_auth = fakes.environments._check_auth
+        stalled_once = [False]
 
-        def _slow_resize(*args: Any, **kwargs: Any) -> Any:
-            if not entered.is_set():
-                entered.set()
-                release_gate.wait(timeout=5.0)
-            return orig_resize(*args, **kwargs)
+        async def _stalled_check_auth(context: Any) -> Any:
+            if not stalled_once[0]:
+                stalled_once[0] = True
+                in_rpc.set()
+                try:
+                    await asyncio.wait_for(release_rpc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+            return await orig_check_auth(context)
 
-        drv.resize_pool = _slow_resize  # type: ignore[method-assign]
+        fakes.environments._check_auth = _stalled_check_auth  # type: ignore[method-assign]
         errs: list[BaseException] = []
 
         def _worker() -> None:
             try:
-                p.warm_step(0, [_spec("sw0", IMG_A, "public")], wait=False)
+                p.warm_step(0, [_spec("sw0", IMG_A, "public")], wait=True)
             except BaseException as exc:
                 errs.append(exc)
 
-        th = threading.Thread(target=_worker)
+        th = threading.Thread(target=_worker, daemon=True)
         th.start()
         try:
-            assert entered.wait(timeout=5.0)
+            assert in_rpc.wait(timeout=5.0)
             p.close()
         finally:
-            release_gate.set()
+            test_loop.call_soon_threadsafe(release_rpc.set)
+            fakes.environments._check_auth = orig_check_auth  # type: ignore[method-assign]
             th.join(timeout=5.0)
         assert not th.is_alive()
+        assert stalled_once[0] is True
         assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
         assert "closed" in str(errs[0])
         assert drv._loop_runner is None
 
-    # (b) close() during finish_step()
+    # (b) close() during finish_step() overlapping an actual in-flight DeleteEnvironment RPC
     def _case_finish_step() -> None:
         p, drv = _make_provider()
         p.warm_step(0, [_spec("sf0", IMG_A, "public")], wait=True)
-        entered = threading.Event()
-        release_gate = threading.Event()
-        orig_unwarm = drv.unwarm_pool
+        in_rpc = threading.Event()
+        release_rpc = asyncio.Event()
+        orig_check_auth = fakes.environments._check_auth
+        stalled_once = [False]
 
-        def _slow_unwarm(*args: Any, **kwargs: Any) -> Any:
-            if not entered.is_set():
-                entered.set()
-                release_gate.wait(timeout=5.0)
-            return orig_unwarm(*args, **kwargs)
+        async def _stalled_check_auth(context: Any) -> Any:
+            if not stalled_once[0]:
+                stalled_once[0] = True
+                in_rpc.set()
+                try:
+                    await asyncio.wait_for(release_rpc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+            return await orig_check_auth(context)
 
-        drv.unwarm_pool = _slow_unwarm  # type: ignore[method-assign]
+        fakes.environments._check_auth = _stalled_check_auth  # type: ignore[method-assign]
         errs: list[BaseException] = []
 
         def _worker() -> None:
@@ -2183,15 +2195,17 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 errs.append(exc)
 
-        th = threading.Thread(target=_worker)
+        th = threading.Thread(target=_worker, daemon=True)
         th.start()
         try:
-            assert entered.wait(timeout=5.0)
+            assert in_rpc.wait(timeout=5.0)
             p.close()
         finally:
-            release_gate.set()
+            test_loop.call_soon_threadsafe(release_rpc.set)
+            fakes.environments._check_auth = orig_check_auth  # type: ignore[method-assign]
             th.join(timeout=5.0)
         assert not th.is_alive()
+        assert stalled_once[0] is True
         assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
         assert "closed" in str(errs[0])
         assert drv._loop_runner is None
@@ -2230,18 +2244,22 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 close_errs.append(exc)
 
-        th = threading.Thread(target=_acq)
+        th = threading.Thread(target=_acq, daemon=True)
         th.start()
+        close_elapsed = 0.0
         try:
             assert in_create.wait(timeout=5.0)
-            close_th = threading.Thread(target=_do_close)
+            t0 = time.monotonic()
+            close_th = threading.Thread(target=_do_close, daemon=True)
             close_th.start()
             close_th.join(timeout=10.0)
+            close_elapsed = time.monotonic() - t0
             assert not close_th.is_alive()
         finally:
             test_loop.call_soon_threadsafe(release_create.set)
             fakes.environments._check_auth = orig_check_auth  # type: ignore[method-assign]
             th.join(timeout=5.0)
+        assert close_elapsed < 4.5, f"close() stalled for {close_elapsed:.2f}s"
         assert not th.is_alive()
         assert close_errs == []
         assert len(acq_errs) == 1
@@ -2274,7 +2292,7 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 acq_errs.append(exc)
 
-        th = threading.Thread(target=_acq)
+        th = threading.Thread(target=_acq, daemon=True)
         th.start()
         try:
             assert in_acq.wait(timeout=5.0)
@@ -2314,7 +2332,7 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 rel_errs.append(exc)
 
-        th_rel = threading.Thread(target=_do_rel)
+        th_rel = threading.Thread(target=_do_rel, daemon=True)
         th_rel.start()
         try:
             assert in_rel.wait(timeout=5.0)
@@ -2371,8 +2389,8 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 rel_errs.append(exc)
 
-        t1 = threading.Thread(target=_do_rel, args=(sbx1,))
-        t2 = threading.Thread(target=_do_rel, args=(sbx2,))
+        t1 = threading.Thread(target=_do_rel, args=(sbx1,), daemon=True)
+        t2 = threading.Thread(target=_do_rel, args=(sbx2,), daemon=True)
         t1.start()
         t2.start()
         try:
@@ -2427,7 +2445,7 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 rel_errs.append(exc)
 
-        th_rel = threading.Thread(target=_do_rel)
+        th_rel = threading.Thread(target=_do_rel, daemon=True)
         th_rel.start()
         try:
             assert in_rel.wait(timeout=5.0)
@@ -2473,11 +2491,38 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             return handle
 
         def _tracking_fleet_close() -> None:
-            orig_fleet_close()
-            first_close_done.set()
+            with overlap_lock:
+                in_close[0] += 1
+                if in_release[0] > 0:
+                    overlaps.append("close_during_release")
+            try:
+                first_close_done.set()
+                time.sleep(0.03)
+                orig_fleet_close()
+            finally:
+                with overlap_lock:
+                    in_close[0] -= 1
+
+        orig_fleet_release = p._fleet.release
+        overlap_lock = threading.Lock()
+        in_close = [0]
+        in_release = [0]
+        overlaps: list[str] = []
+
+        def _tracking_fleet_release(*args: Any, **kwargs: Any) -> Any:
+            with overlap_lock:
+                in_release[0] += 1
+                if in_close[0] > 0:
+                    overlaps.append("release_during_close")
+            try:
+                return orig_fleet_release(*args, **kwargs)
+            finally:
+                with overlap_lock:
+                    in_release[0] -= 1
 
         p._fleet.acquire = _late_fleet_acquire  # type: ignore[method-assign]
         p._fleet.close = _tracking_fleet_close  # type: ignore[method-assign]
+        p._fleet.release = _tracking_fleet_release  # type: ignore[method-assign]
         errs: list[BaseException] = []
         close_errs: list[BaseException] = []
 
@@ -2493,14 +2538,14 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 close_errs.append(exc)
 
-        t1 = threading.Thread(target=_acq, args=(1,))
-        t2 = threading.Thread(target=_acq, args=(2,))
+        t1 = threading.Thread(target=_acq, args=(1,), daemon=True)
+        t2 = threading.Thread(target=_acq, args=(2,), daemon=True)
         t1.start()
         t2.start()
         try:
             assert acquired_1.wait(timeout=5.0)
             assert acquired_2.wait(timeout=5.0)
-            close_th = threading.Thread(target=_do_close)
+            close_th = threading.Thread(target=_do_close, daemon=True)
             close_th.start()
             close_th.join(timeout=10.0)
             assert not close_th.is_alive()
@@ -2510,19 +2555,33 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             t2.join(timeout=5.0)
         assert not t1.is_alive() and not t2.is_alive()
         assert close_errs == []
+        assert overlaps == []
         assert len(errs) == 2
         assert all(
             isinstance(e, RuntimeError) and "closed" in str(e) for e in errs
         ), errs
         assert drv._loop_runner is None
 
-    # (e) close() racing with close_warmers()
+    # (e) close() racing with close_warmers() with both warmers active and deterministic
+    #     non-overlap between second warmer.close() and fleet.close()
     def _case_close_warmers() -> None:
         p, drv = _make_provider()
-        p.warm_step(0, [_spec("cw0", IMG_A, "public")], wait=True)
+        p.warm_step(
+            0,
+            [_spec("cw0", IMG_A, "public")],
+            include_grading_pool=True,
+            wait=True,
+        )
+        assert p._rollout_warmer is not None and p._grading_warmer is not None
         entered = threading.Event()
         release_gate = threading.Event()
         orig_unwarm = drv.unwarm_pool
+        orig_fleet_close = p._fleet.close
+        orig_grading_close = p._grading_warmer.close
+        overlap_lock = threading.Lock()
+        in_fleet_close = [0]
+        in_second_warmer_close = [0]
+        warmer_overlaps: list[str] = []
 
         def _slow_unwarm(*args: Any, **kwargs: Any) -> Any:
             if not entered.is_set():
@@ -2530,7 +2589,33 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
                 release_gate.wait(timeout=5.0)
             return orig_unwarm(*args, **kwargs)
 
+        def _tracked_fleet_close() -> None:
+            with overlap_lock:
+                in_fleet_close[0] += 1
+                if in_second_warmer_close[0] > 0:
+                    warmer_overlaps.append("fleet_close_during_warmer_close")
+            try:
+                release_gate.set()
+                time.sleep(0.03)
+                orig_fleet_close()
+            finally:
+                with overlap_lock:
+                    in_fleet_close[0] -= 1
+
+        def _tracked_grading_close() -> Any:
+            with overlap_lock:
+                in_second_warmer_close[0] += 1
+                if in_fleet_close[0] > 0:
+                    warmer_overlaps.append("warmer_close_during_fleet_close")
+            try:
+                return orig_grading_close()
+            finally:
+                with overlap_lock:
+                    in_second_warmer_close[0] -= 1
+
         drv.unwarm_pool = _slow_unwarm  # type: ignore[method-assign]
+        p._fleet.close = _tracked_fleet_close  # type: ignore[method-assign]
+        p._grading_warmer.close = _tracked_grading_close  # type: ignore[method-assign]
         cw_errs: list[BaseException] = []
 
         def _worker() -> None:
@@ -2539,7 +2624,7 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             except BaseException as exc:
                 cw_errs.append(exc)
 
-        th = threading.Thread(target=_worker)
+        th = threading.Thread(target=_worker, daemon=True)
         th.start()
         try:
             assert entered.wait(timeout=5.0)
@@ -2549,18 +2634,191 @@ async def test_tx38_substrate_driver_close_races_do_not_hang_or_leak_loop_runner
             th.join(timeout=5.0)
         assert not th.is_alive()
         assert cw_errs == []
+        assert warmer_overlaps == []
         assert p._deferred_warmer_close is False
         assert drv._loop_runner is None
 
-    for case in (
-        _case_warm_step,
-        _case_finish_step,
-        _case_slow_create_environment,
-        _case_failed_late_acquire,
-        _case_two_late_acquires,
-        _case_close_warmers,
-        _case_late_release,
-        _case_two_late_releases,
-        _case_late_release_exception,
-    ):
-        await asyncio.to_thread(case)
+    # (g) Post-close release(sbx2) starting as release(sbx1) enters fleet.close() after
+    #     provider.close() is serialized under _close_lock with zero overlap and no error.
+    def _case_post_close_release_serialized_against_reclose() -> None:
+        p, drv = _make_provider()
+        sbx1 = p.acquire(_spec("pc-rel1", IMG_A, "public"))
+        sbx2 = p.acquire(_spec("pc-rel2", IMG_A, "public"))
+        p.close()
+        assert p._fleet_closed is True
+        assert drv._loop_runner is None
+
+        in_reclose = threading.Event()
+        orig_fleet_close = p._fleet.close
+        orig_fleet_release = p._fleet.release
+        overlap_lock = threading.Lock()
+        in_close = [0]
+        in_rel = [0]
+        overlaps: list[str] = []
+
+        def _tracked_close() -> None:
+            with overlap_lock:
+                in_close[0] += 1
+                if in_rel[0] > 0:
+                    overlaps.append("close_during_release")
+            try:
+                in_reclose.set()
+                time.sleep(0.05)
+                orig_fleet_close()
+            finally:
+                with overlap_lock:
+                    in_close[0] -= 1
+
+        def _tracked_release(*args: Any, **kwargs: Any) -> Any:
+            with overlap_lock:
+                in_rel[0] += 1
+                if in_close[0] > 0:
+                    overlaps.append("release_during_close")
+            try:
+                return orig_fleet_release(*args, **kwargs)
+            finally:
+                with overlap_lock:
+                    in_rel[0] -= 1
+
+        p._fleet.close = _tracked_close  # type: ignore[method-assign]
+        p._fleet.release = _tracked_release  # type: ignore[method-assign]
+        errs: list[BaseException] = []
+
+        def _rel1() -> None:
+            try:
+                p.release(sbx1)
+            except BaseException as exc:
+                errs.append(exc)
+
+        def _rel2() -> None:
+            try:
+                p.release(sbx2)
+            except BaseException as exc:
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_rel1, daemon=True)
+        t2 = threading.Thread(target=_rel2, daemon=True)
+        t1.start()
+        try:
+            assert in_reclose.wait(timeout=5.0)
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        finally:
+            if t1.is_alive():
+                t1.join(timeout=2.0)
+            if t2.is_alive():
+                t2.join(timeout=2.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert errs == []
+        assert overlaps == []
+        assert sbx1._closed is True and sbx2._closed is True
+        assert drv._loop_runner is None
+
+    # (h) Open-provider acquire failure, BaseException propagation during closed acquire,
+    #     and acquire/release ending with _closed=True and _fleet_closed=False.
+    def _case_acquire_and_release_edge_branches() -> None:
+        # 1. Open-provider acquire() failure propagates original exception unchanged.
+        p_open, drv_open = _make_provider()
+        try:
+            def _boom_open(*args: Any, **kwargs: Any) -> Any:
+                raise ValueError("open acquire boom")
+
+            p_open._fleet.acquire = _boom_open  # type: ignore[method-assign]
+            with pytest.raises(ValueError, match="open acquire boom"):
+                p_open.acquire(_spec("open-fail", IMG_A, "public"))
+        finally:
+            p_open.close()
+        assert drv_open._loop_runner is None
+
+        # 2. KeyboardInterrupt, SystemExit, and GeneratorExit during closed acquire propagate
+        #    unchanged (not wrapped in RuntimeError) and still re-close the fleet.
+        for base_exc_cls in (KeyboardInterrupt, SystemExit, GeneratorExit):
+            p_be, drv_be = _make_provider()
+            in_acq = threading.Event()
+            go_acq = threading.Event()
+            orig_acq = drv_be.acquire
+
+            def _raise_base(*args: Any, _cls: type[BaseException] = base_exc_cls, **kwargs: Any) -> Any:
+                in_acq.set()
+                assert go_acq.wait(timeout=5.0)
+                try:
+                    orig_acq(*args, **kwargs)
+                except Exception:
+                    pass
+                raise _cls("base exc")
+
+            drv_be.acquire = _raise_base  # type: ignore[method-assign]
+            be_errs: list[BaseException] = []
+
+            def _run_be() -> None:
+                try:
+                    p_be.acquire(_spec("be-fail", IMG_A, "public"))
+                except BaseException as exc:
+                    be_errs.append(exc)
+
+            th_be = threading.Thread(target=_run_be, daemon=True)
+            th_be.start()
+            try:
+                assert in_acq.wait(timeout=5.0)
+                p_be.close()
+            finally:
+                go_acq.set()
+                th_be.join(timeout=5.0)
+            assert not th_be.is_alive()
+            assert len(be_errs) == 1 and type(be_errs[0]) is base_exc_cls
+            assert drv_be._loop_runner is None
+
+        # 3. acquire() failing and release() ending while _closed=True and _fleet_closed=False
+        #    both set _reclose_needed=True so close() performs the final re-close pass.
+        p_mid, drv_mid = _make_provider()
+        sbx_mid = p_mid.acquire(_spec("mid-rel", IMG_A, "public"))
+        with p_mid._state_lock:
+            p_mid._closed = True
+            p_mid._fleet_closed = False
+            p_mid._reclose_needed = False
+
+        # (3a) release() ending with _closed=True, _fleet_closed=False sets _reclose_needed=True.
+        p_mid.release(sbx_mid)
+        assert p_mid._reclose_needed is True
+
+        # (3b) acquire() failing with _closed=True, _fleet_closed=False sets _reclose_needed=True.
+        with p_mid._state_lock:
+            p_mid._closed = False
+            p_mid._reclose_needed = False
+
+        def _close_mid_and_fail(*args: Any, **kwargs: Any) -> Any:
+            with p_mid._state_lock:
+                p_mid._closed = True
+                p_mid._fleet_closed = False
+            raise RuntimeError("mid-close acquire fail")
+
+        p_mid._fleet.acquire = _close_mid_and_fail  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="SubstrateSandboxProvider is closed"):
+            p_mid.acquire(_spec("mid-acq", IMG_A, "public"))
+        assert p_mid._reclose_needed is True
+        p_mid.close()
+        assert p_mid._reclose_needed is False
+        assert drv_mid._loop_runner is None
+
+    with caplog.at_level(logging.WARNING, logger=sp_mod.__name__):
+        for case in (
+            _case_warm_step,
+            _case_finish_step,
+            _case_slow_create_environment,
+            _case_failed_late_acquire,
+            _case_two_late_acquires,
+            _case_close_warmers,
+            _case_late_release,
+            _case_two_late_releases,
+            _case_late_release_exception,
+            _case_post_close_release_serialized_against_reclose,
+            _case_acquire_and_release_edge_branches,
+        ):
+            await asyncio.to_thread(case)
+    sp_warnings = [
+        r
+        for r in caplog.records
+        if r.name == sp_mod.__name__ and r.levelno >= logging.WARNING
+    ]
+    assert sp_warnings == [], sp_warnings
