@@ -46,7 +46,7 @@ clients/
   python/                # Python SDK: distribution package ate-env-rl, import name ate_env_rl
     src/ate_env_rl/      # Core library: Client, Env, Process, SandboxFleet, AsyncSandboxFleet, config.py, sources.py
     src/ate_env_rl/_gen/ # [generated] Python protobuf and gRPC stubs; never hand-edit
-    src/ate_env_rl/adapters/ # Benchmark task converters and evaluation adapters (SweBenchAdapter, r2egym)
+    src/ate_env_rl/adapters/ # Benchmark task converters, evaluation adapters, and sandbox provider (SweBenchAdapter, r2egym, sandbox_provider)
     src/ate_env_rl/backend/ # Fleet drivers: SubstrateBackendDriver, MockBackendDriver
     src/ate_env_rl/runtime/ # Guest hooks: SubstrateEnvClientRuntime, MockRuntimeHook
     src/ate_env_rl/telemetry/ # Telemetry: Prometheus metric collectors and OpenTelemetry tracer
@@ -94,8 +94,8 @@ Put low-level gRPC wrappers in `clients/python/src/ate_env_rl/{client,env,handle
 scheduling, warm pools, and rollout drivers in `ate_env_rl/{fleet,async_fleet,strategies}.py` (sync
 methods must run via `LoopRunner.run()` for HTTP/2 channels). Put task converters and handle-bound
 evaluation adapters without third-party SDK deps in `clients/python/src/ate_env_rl/adapters/`
-(`swebench.py`; `r2egym.py`, re-exported by `ate_env_openhands.r2egym`), and packages that pin
-external agent frameworks or ship runtime layers under `integrations/`.
+(`swebench.py`; `sandbox_provider.py`; `r2egym.py`, re-exported by `ate_env_openhands.r2egym`), and
+packages that pin external agent frameworks or ship runtime layers under `integrations/`.
 
 ### Benchmarking, integrations, and examples
 

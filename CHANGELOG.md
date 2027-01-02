@@ -7,6 +7,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `clients/python`: added `ate_env_rl.adapters.sandbox_provider` (`ContainerSpec`, `SandboxSpec`,
+  `Sandbox`, `SandboxProvider`, `WarmupController`, `SubstrateSandbox`, `SubstrateSandboxProvider`,
+  `CleanGradeTransition`, and `release_rollout_before_grade`; `TX-35` to `TX-42`, #414). Adapts
+  `SandboxFleet` and `LookaheadWarmer` to a backend-agnostic provider interface with no third-party
+  or `integrations/` imports, routing deny-all specs to `EgressPolicy()` (merging into one
+  `"shared"` warmer when the effective rollout policy is also deny-all per `FL-33`) and ordering
+  rollout handle release ahead of deny-all clean-copy grading acquisition.
 - `ate-env-api`: added `-probe-running-budget` (default `3s`, `0` or less ends the process at start)
   to configure `Server.ProbeRunningBudget` server-wide (`AE-51`, Ref #429). Values `<= 200ms` run
   one guest probe attempt with no retry and no `AE-31` `GetActor` re-read; DNS, TCP, TLS, and

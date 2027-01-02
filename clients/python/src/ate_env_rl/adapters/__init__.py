@@ -12,16 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark task converters and in-sandbox reward evaluation adapters."""
+"""Benchmark task converters, evaluation adapters, and sandbox provider interfaces."""
 
-from . import r2egym
+from . import r2egym, sandbox_provider
 from .base import BenchmarkAdapter, EvalResult
+from .sandbox_provider import (
+    CleanGradeTransition,
+    ContainerSpec,
+    Sandbox,
+    SandboxProvider,
+    SandboxSpec,
+    SubstrateSandbox,
+    SubstrateSandboxProvider,
+    WarmupController,
+    release_rollout_before_grade,
+)
 from .swebench import EvalSetupError, SweBenchAdapter
 
 __all__ = [
     "BenchmarkAdapter",
+    "CleanGradeTransition",
+    "ContainerSpec",
     "EvalResult",
     "EvalSetupError",
+    "Sandbox",
+    "SandboxProvider",
+    "SandboxSpec",
+    "SubstrateSandbox",
+    "SubstrateSandboxProvider",
     "SweBenchAdapter",
+    "WarmupController",
     "r2egym",
+    "release_rollout_before_grade",
+    "sandbox_provider",
 ]

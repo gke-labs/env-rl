@@ -12,10 +12,12 @@ sandbox backend by config. Its harness, datasets and grading stay the same. The 
 DeepSWE examples: the one on R2E-Gym, which the Tunix team wants to publish as a Tunix and TPU
 recipe, and the distributed one on OpenHands, which the MLPerf recipe uses.
 
-Tunix has no sandbox provider interface. Its sandbox code lives in the example itself, in two files:
-the sandbox utilities, which own the fleet, and the environment class, which owns one episode. The
-adapter code therefore lives in Tunix, and this repository owns the SDK surface that it calls. This
-plan records that surface, so that a change here does not break Tunix without a failing criterion.
+Tunix has no built-in sandbox provider entry point. Its sandbox code lives in the example itself, in
+two files: the sandbox utilities, which own the fleet, and the environment class, which owns one
+episode. This repository owns the SDK surface that Tunix calls, including the backend-agnostic
+`ate_env_rl.adapters.sandbox_provider` adapter (`TX-35` to `TX-42`) over `SandboxFleet` and
+`LookaheadWarmer`. This plan records that surface, so that a change here does not break Tunix
+without a failing criterion.
 
 Currently, Tunix `main` supports agent-sandbox only. The Substrate backend is a pending change to
 the DeepSWE examples, and it is not public yet. This means that the Substrate side of section 2 (the
@@ -153,15 +155,15 @@ points at those.
 
 ## 4. What it does not cover, and why
 
-| Item                                                | Decision                                                                                                                        |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| An `integrations/tunix` package                     | Not planned. Tunix has no provider entry point, and the R2E-Gym adapter is already in the Python client.                        |
-| What Tunix does with a lost rollout                 | Left to Tunix. The SDK raises the error (#139, on `main`), and the recipe will retry the rollout or leave it out of the update. |
-| The process that runs the reap after a worker dies  | Left to Tunix. The SDK will give the call and a command-line entry point (#137).                                                |
-| The provider behavior that Harbor tasks need        | Owned by the Harbor plan. This plan lists the asks in section 2.4.                                                              |
-| The OpenHands workspace, its layer and its template | Owned by the OpenHands plan. This plan lists what Tunix needs in section 2.3.                                                   |
-| Task setup repeated in every rollout                | Not planned here. It needs a snapshot after task setup, which is on the roadmap.                                                |
-| Sandboxes on the TPU hosts                          | Not planned. The recipe runs its sandboxes on a CPU node pool.                                                                  |
+| Item                                                | Decision                                                                                                                               |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| An `integrations/tunix` package                     | Not planned. Tunix has no provider entry point, and both the R2E-Gym adapter and `sandbox_provider` adapter live in the Python client. |
+| What Tunix does with a lost rollout                 | Left to Tunix. The SDK raises the error (#139, on `main`), and the recipe will retry the rollout or leave it out of the update.        |
+| The process that runs the reap after a worker dies  | Left to Tunix. The SDK will give the call and a command-line entry point (#137).                                                       |
+| The provider behavior that Harbor tasks need        | Owned by the Harbor plan. This plan lists the asks in section 2.4.                                                                     |
+| The OpenHands workspace, its layer and its template | Owned by the OpenHands plan. This plan lists what Tunix needs in section 2.3.                                                          |
+| Task setup repeated in every rollout                | Not planned here. It needs a snapshot after task setup, which is on the roadmap.                                                       |
+| Sandboxes on the TPU hosts                          | Not planned. The recipe runs its sandboxes on a CPU node pool.                                                                         |
 
 ## 5. Drift check for a new Tunix commit
 
