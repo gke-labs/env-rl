@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -275,7 +276,7 @@ func TestStreamProcessOutputResumesMidStream(t *testing.T) {
 					},
 				},
 			}
-			envCtx := registerScriptedGuest(t, te, "rs33-"+code.String(), guest)
+			envCtx := registerScriptedGuest(t, te, "rs33-"+strings.ToLower(code.String()), guest)
 			stream, err := te.procClient.StreamProcessOutput(envCtx, &ateenvv1alpha.StreamProcessOutputRequest{
 				ProcessId:    "p1",
 				StdoutOffset: 10,
@@ -539,7 +540,7 @@ func TestStreamProcessOutputMidStreamNonResumable(t *testing.T) {
 					{msgs: []*ateenvv1alpha.ProcessOutput{exitMsg(0)}},
 				},
 			}
-			envCtx := registerScriptedGuest(t, te, "rs34-"+code.String(), guest)
+			envCtx := registerScriptedGuest(t, te, "rs34-"+strings.ToLower(code.String()), guest)
 			stream, err := te.procClient.StreamProcessOutput(envCtx, &ateenvv1alpha.StreamProcessOutputRequest{
 				ProcessId: "p1", Follow: true,
 			})
@@ -702,16 +703,16 @@ func TestStreamProcessOutputMidStreamReactiveWake(t *testing.T) {
 					},
 				},
 			}
-			envCtx := registerScriptedGuest(t, te, "rs35-"+name, guest)
+			envCtx := registerScriptedGuest(t, te, "rs35-"+strings.ToLower(name), guest)
 			if reactive {
 				// Prime the awake cache with a GetProcess call.
 				_, _ = te.procClient.GetProcess(envCtx, &ateenvv1alpha.GetProcessRequest{ProcessId: "prime"})
-				if !te.srv.IsAwakeCached("ate-env/rs35-" + name) {
+				if !te.srv.IsAwakeCached("ate-env/rs35-" + strings.ToLower(name)) {
 					t.Fatal("expected environment to be cached awake before StreamProcessOutput")
 				}
 				probesBeforeReopen = guest.probeCalls.Load()
 				guest.probeHook = func(_ context.Context) error {
-					if !te.srv.IsAwakeCached("ate-env/rs35-" + name) {
+					if !te.srv.IsAwakeCached("ate-env/rs35-" + strings.ToLower(name)) {
 						cacheEvictedBeforeWake.Store(true)
 					}
 					return nil

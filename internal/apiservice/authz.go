@@ -597,12 +597,11 @@ func (a *Authorizer) check(ctx context.Context, method string, rule authzRule, r
 	}
 	var atespace string
 	if rule.guest {
-		id, space, err := envFromContext(ctx)
+		// envFromContext rejects an id or atespace that is not a DNS label
+		// (AE-47).
+		_, space, err := envFromContext(ctx)
 		if err != nil {
 			return err
-		}
-		if !portproxy.IsDNSLabel(id) {
-			return status.Errorf(codes.InvalidArgument, "environment id %q is not a DNS label", id)
 		}
 		atespace = space
 	} else {

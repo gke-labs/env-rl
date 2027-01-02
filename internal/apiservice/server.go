@@ -32,6 +32,7 @@ import (
 
 	"github.com/gke-labs/env-rl/internal/ate"
 	"github.com/gke-labs/env-rl/internal/envstore"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 	"github.com/gke-labs/env-rl/internal/routertls"
 	"github.com/gke-labs/env-rl/internal/snapstore"
 	"github.com/gke-labs/env-rl/internal/telemetry"
@@ -1913,7 +1914,10 @@ func (s *Server) WriteFile(stream grpc.ClientStreamingServer[ateenvv1alpha.Write
 
 // envFromContext returns the environment id and atespace of a guest call,
 // from its x-env-id and x-env-atespace metadata, and stamps them on the
-// call's server span.
+// call's server span. A repeated header, or an id or atespace that is not a
+// DNS label, gets InvalidArgument (AE-47): the two make the router's
+// ate-target-actor, <atespace>/<id>, and must not change which actor it
+// names.
 func envFromContext(ctx context.Context) (string, string, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
@@ -1924,9 +1928,18 @@ func envFromContext(ctx context.Context) (string, string, error) {
 		return "", "", status.Error(codes.InvalidArgument, "x-env-id header is required")
 	}
 	atespaces := md.Get("x-env-atespace")
+	if len(ids) > 1 || len(atespaces) > 1 {
+		return "", "", status.Error(codes.InvalidArgument, "x-env-id and x-env-atespace may appear at most once")
+	}
 	atespace := DefaultAtespace
-	if len(atespaces) > 0 && atespaces[0] != "" {
+	if len(atespaces) == 1 && atespaces[0] != "" {
 		atespace = atespaces[0]
+	}
+	if !portproxy.IsDNSLabel(ids[0]) {
+		return "", "", status.Errorf(codes.InvalidArgument, "environment id %q is not a DNS label", ids[0])
+	}
+	if !portproxy.IsDNSLabel(atespace) {
+		return "", "", status.Errorf(codes.InvalidArgument, "atespace %q is not a DNS label", atespace)
 	}
 	setSpanEnvAttributes(ctx, atespace, ids[0])
 	return ids[0], atespace, nil

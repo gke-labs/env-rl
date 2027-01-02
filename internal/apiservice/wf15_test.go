@@ -130,7 +130,7 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			},
 		},
 		{
-			name:   "StartProcess_OldGuest",
+			name:   "StartProcess-OldGuest",
 			modern: false,
 			invoke: func(te *testEnv, envCtx context.Context, trailer *metadata.MD) error {
 				_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{
@@ -155,7 +155,7 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 					t.Fatalf("healthy SignalProcess code = %v (%v), want guest NotFound", status.Code(err), err)
 				}
 			} else if err != nil {
-				t.Fatalf("healthy StartProcess_OldGuest = %v", err)
+				t.Fatalf("healthy StartProcess-OldGuest = %v", err)
 			}
 			if got := startFailure(trailer); got != "" {
 				t.Errorf("trailer = %q, want empty", got)
