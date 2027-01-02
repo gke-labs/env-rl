@@ -108,8 +108,11 @@ server (EM-F, below).
   (`DeleteOptions.uid` of Substrate's `DeleteActorRequest`, which the pin has). A suspended
   environment is deleted too, also one that is `PAUSED`. An actor with another uid is a new
   environment with the same id: Substrate refuses the delete with `Aborted`, the actor stays, and
-  the object is an orphan. Today `internal/ate.Client.Delete` sends no precondition; a caller's
-  `DeleteEnvironment` stays that way.
+  the object is an orphan. Attempt 1 of an explicit caller `DeleteEnvironment` still sends no
+  precondition (`uid == ""`) so a stale informer record never blocks a first-try delete; only when
+  attempt 1 fails with a transient `Aborted` lease conflict (`another operation is in progress`) and
+  a readable informer record carries a non-empty UID does `DeleteEnvironment` retry with
+  `DeleteOptions.uid` pinned to that UID (`AE-52`).
 - For each orphan object: delete the object.
 
 A delete can fail for good. `WarmImage` records one case: a probe that is `CRASHED` after a resume

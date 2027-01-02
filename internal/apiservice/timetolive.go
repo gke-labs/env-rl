@@ -306,7 +306,7 @@ func (s *Server) setDeadline(ctx context.Context, actor *ateapipb.Actor, existin
 const (
 	// Bounded exponential backoff for transient DeleteActor Aborted lease
 	// conflicts on explicit caller DeleteEnvironment calls when a stored UID
-	// precondition is available (AE-47). Five attempts give 7.5 s cumulative
+	// precondition is available (AE-52). Five attempts give 7.5 s cumulative
 	// backoff sleep (500ms, 1s, 2s, 4s) for short transient conflicts without
 	// acting as a wall-clock deadline.
 	deleteLeaseRetryAttempts = 5
@@ -314,15 +314,25 @@ const (
 	deleteLeaseRetryMax      = 4 * time.Second
 )
 
-// isDeleteLeaseConflict reports whether err is a transient Substrate
-// DeleteActor gRPC Aborted lease-conflict error (never a UID mismatch).
+type grpcStatusError interface {
+	GRPCStatus() *status.Status
+}
+
+// isDeleteLeaseConflict reports whether err wraps a transient Substrate
+// DeleteActor gRPC Aborted lease-conflict status ("another operation is in
+// progress" on Substrate v1.1.0), inspecting the inner gRPC status message
+// rather than outer error wrappers so synthetic wrappers or UID mismatches
+// never trigger retries.
 func isDeleteLeaseConflict(err error) bool {
-	if status.Code(err) != codes.Aborted {
+	var se grpcStatusError
+	if !errors.As(err, &se) {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "lease conflict") ||
-		strings.Contains(msg, "another operation is in progress")
+	st := se.GRPCStatus()
+	if st == nil || st.Code() != codes.Aborted {
+		return false
+	}
+	return strings.Contains(strings.ToLower(st.Message()), "another operation is in progress")
 }
 
 // deleteEnvironment performs one DeleteWithUID call and local cleanup.
@@ -343,7 +353,7 @@ func (s *Server) deleteEnvironment(ctx context.Context, atespace, id, uid string
 }
 
 // deleteEnvironmentWithLeaseRetry handles explicit caller DeleteEnvironment
-// (AE-47): attempt 1 preserves the existing name-only contract (uid == "") so
+// (AE-52): attempt 1 preserves the existing name-only contract (uid == "") so
 // a stale informer record never blocks a first-try delete. Only when attempt 1
 // fails with a transient Aborted lease conflict AND a pre-read stored UID is
 // available (retryUID != "") does it retry with DeleteWithUID pinned to
@@ -361,23 +371,30 @@ func (s *Server) deleteEnvironmentWithLeaseRetry(ctx context.Context, atespace, 
 		}
 		err := s.deleteEnvironment(ctx, atespace, id, uid, record, hasRecord)
 		if err == nil {
+			if attempt > 0 {
+				log.Printf("apiservice: DeleteEnvironment %s/%s: retried %d time(s) on transient lease conflict (err=<nil>)", atespace, id, attempt)
+			}
 			return nil
 		}
-		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
+		if cerr := callerContextErr(ctx); cerr != nil {
+			if attempt > 0 {
+				log.Printf("apiservice: DeleteEnvironment %s/%s: caller context ended after %d lease-conflict retry attempt(s): %v", atespace, id, attempt, cerr)
+			}
+			return cerr
 		}
 		if attempt+1 >= maxAttempts || !isDeleteLeaseConflict(err) {
-			return err
+			if attempt > 0 {
+				log.Printf("apiservice: DeleteEnvironment %s/%s: retried %d time(s) on transient lease conflict (err=%v)", atespace, id, attempt, err)
+			}
+			return withAttempts(err, attempt+1)
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return status.FromContextError(ctx.Err()).Err()
-		case <-timer.C:
+		if waitErr := waitWithContext(ctx, delay); waitErr != nil {
+			log.Printf("apiservice: DeleteEnvironment %s/%s: canceled during lease-conflict retry backoff after %d retry attempt(s): %v", atespace, id, attempt, waitErr)
+			return waitErr
 		}
-		if ctx.Err() != nil {
-			return status.FromContextError(ctx.Err()).Err()
+		if cerr := callerContextErr(ctx); cerr != nil {
+			log.Printf("apiservice: DeleteEnvironment %s/%s: canceled during lease-conflict retry backoff after %d retry attempt(s): %v", atespace, id, attempt, cerr)
+			return cerr
 		}
 		delay = min(delay*2, deleteLeaseRetryMax)
 	}

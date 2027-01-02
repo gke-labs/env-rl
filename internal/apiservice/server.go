@@ -1334,7 +1334,7 @@ func (s *Server) DeleteEnvironment(ctx context.Context, req *ateenvv1alpha.Delet
 		}
 	}
 
-	// AE-47: attempt 1 preserves the existing name-only delete contract; only
+	// AE-52: attempt 1 preserves the existing name-only delete contract; only
 	// retries on transient Aborted lease conflicts are pinned to the pre-read
 	// stored UID (falling back to 1 attempt when no UID is stored).
 	retryUID := ""

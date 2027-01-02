@@ -7,6 +7,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: added bounded UID-pinned retries on explicit `DeleteEnvironment` calls when
+  Substrate `DeleteActor` returns a transient `Aborted` lease conflict (`another operation is in
+  progress`, `AE-52`, Ref #440). Attempt 1 remains name-only (`uid == ""`); when
+  `--environment-store=configmaps` is enabled and the informer holds a readable record with a
+  non-empty UID (labeled or TTL environments), retries pin `DeleteWithUID` to that UID across up to
+  5 attempts (`500ms`, `1s`, `2s`, `4s` sleep, 7.5 s sleep-only bound; shorter caller deadlines
+  return `DeadlineExceeded`, stale records fail with `Aborted` UID mismatch on retry, and deadline
+  sweeps and environments without a readable stored UID remain single-attempt).
 - `ate-env-api`: added `-probe-running-budget` (default `3s`, `0` or less ends the process at start)
   to configure `Server.ProbeRunningBudget` server-wide (`AE-51`, Ref #429). Values `<= 200ms` run
   one guest probe attempt with no retry and no `AE-31` `GetActor` re-read; DNS, TCP, TLS, and
