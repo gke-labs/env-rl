@@ -182,6 +182,11 @@ type Server struct {
 	tagLists         int
 	tagDeletes       int
 	deleteTagReqs    []*ateapipb.DeleteTagRequest
+
+	// calls records the request messages of the gRPC server of Serve
+	// (record.go).
+	callsMu sync.Mutex
+	calls   []Call
 }
 
 // FailCreateTags makes the next n CreateTag calls fail with code. With
@@ -873,7 +878,8 @@ func (s *Server) DeleteActorTemplate(ctx context.Context, req *ateapipb.DeleteAc
 
 // Serve starts the fake on a random localhost port and returns its
 // address and a shutdown function. Like the real ateapi, it serves TLS
-// with a certificate no client can verify (clients set SkipVerify).
+// with a certificate no client can verify (clients set SkipVerify). Calls
+// returns each request message it received.
 func (s *Server) Serve() (addr string, stop func(), err error) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -886,7 +892,7 @@ func (s *Server) Serve() (addr string, stop func(), err error) {
 	}
 	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
 		Certificates: []tls.Certificate{cert},
-	})))
+	})), grpc.ChainUnaryInterceptor(s.recordUnary), grpc.ChainStreamInterceptor(s.recordStream))
 	ateapipb.RegisterControlServer(grpcServer, s)
 	go grpcServer.Serve(lis)
 	return lis.Addr().String(), grpcServer.Stop, nil

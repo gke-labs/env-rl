@@ -37,6 +37,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,8 +82,30 @@ type Router struct {
 	// open and total count the requests forwarded to guest handlers, by
 	// URL path (the gRPC method): in flight, and since New.
 	open, total map[string]int
+	// requests logs each request that ServeHTTP received (Requests).
+	requests []Request
 
 	acceptedConns atomic.Int64
+}
+
+// Request is one request that the router received, before it routes it.
+type Request struct {
+	// Method is the HTTP method, such as POST for gRPC or CONNECT.
+	Method string
+	// Path is the URL path: the gRPC method of a gRPC request.
+	Path string
+	// TargetActor holds each value of the ate-target-actor header, which
+	// names the actor as "<atespace>/<id>".
+	TargetActor []string
+}
+
+// Requests returns each request that the router received, in order of
+// arrival, including the ones it refused. A request inside a CONNECT tunnel
+// is not logged: the CONNECT is.
+func (r *Router) Requests() []Request {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.requests)
 }
 
 type portKey struct {
@@ -142,6 +165,13 @@ func (r *Router) Register(id string, h http.Handler) {
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	r.requests = append(r.requests, Request{
+		Method:      req.Method,
+		Path:        req.URL.Path,
+		TargetActor: slices.Clone(req.Header.Values(ate.TargetActorHeader)),
+	})
+	r.mu.Unlock()
 	id, ok := actorID(req)
 	if req.Method == http.MethodConnect {
 		r.serveConnect(w, req, id, ok)
