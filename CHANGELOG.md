@@ -646,9 +646,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 - `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and renders `ate-env-api`'s
   `-router-pool-size` and `-reactive-wake` from them. A deployment from the manifest can now pool
   its router connections and skip the wake probe on environments cached as awake, with no edit of
-  the Deployment. Without the two flags the manifest is unchanged, and both settings stay off
-  (#142). With `--api-replicas` above 1, read the limits of `-reactive-wake` for an environment that
-  another replica suspends or recreates (docs/security/threat-model.md).
+  the Deployment. Without the two flags the manifest is unchanged, leaving the server's defaults
+  (`-router-pool-size=4`, `-reactive-wake=false`; Ref #142). With `--api-replicas` above 1, read
+  the limits of `-reactive-wake` for an environment that another replica suspends or recreates
+  (docs/security/threat-model.md).
 - OpenHands: `AteEnvWorkspace` reaches the port proxy over TLS for an `https://` `api_url` or
   `proxy_url`, with the `SUBSTRATE_ENV_TLS_*` variables. Without the variables, the health wait,
   `alive` and the SDK's REST client verify against Python's default system roots instead of the
@@ -955,6 +956,21 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `ate-env-api`: `-router-pool-size` now defaults to `4` (was `0`), pooling persistent
+  `round_robin` gRPC connections to the `atenet` router by default (`WF-9`, Ref #142).
+  `-reactive-wake` stays `false` by default (opt-in; see `docs/deployment.md` and
+  `docs/security/threat-model.md` for multi-replica caveats). Operators who prefer one connection
+  per guest call can opt out with `-router-pool-size=0` (or `ATE_ENV_ROUTER_POOL_SIZE=0`, or
+  `ate-env manifest --router-pool-size=0`); operators running more than 4 `atenet-router` replicas
+  behind `ClusterIP` should size `-router-pool-size` to at least their router replica count (see
+  `docs/deployment.md`).
+- `ate-env-api`: with `-router-pool-size` above `0`, a pooled router connection that cannot
+  reconnect gets no guest call while another one is usable. Before, each call that came to it in the
+  rotation waited or failed with `Unavailable`, and `ProbeEnvironment` could report a healthy guest
+  as unreachable (`WF-9`, Ref #142).
+- `ate-env-api` exits at start on an argument that is not a flag. Before, `-reactive-wake false`
+  turned the setting on and dropped each flag after it, `-authz-policy-file` included. Write
+  `-reactive-wake=false`.
 - `ate-env-api`: during a rolling upgrade, an older replica no longer deletes the snapshot records
   of a newer release. `snapstore.Store.SweepOrphans` leaves a record with a tag `uid` and an
   `ate-env.dev/snapshot-state` or `origin` value it does not know in place, whatever its tag, so
@@ -1498,10 +1514,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   them with `--enable-tracing`, `--otlp-endpoint`, `--otlp-insecure` (both refused without
   `--enable-tracing`) and `--metrics-port`, and `--pod-monitoring` adds a `PodMonitoring` that
   scrapes the reporter every 5 s. `docs/metrics.md` has an `ate-env-reporter` section.
-- `ate-env-api` takes `-router-pool-size` (`ATE_ENV_ROUTER_POOL_SIZE`, default `0`) to pool
-  persistent `round_robin` gRPC connections to the `atenet` router instead of opening one connection
-  per guest call, and `-reactive-wake` (`ATE_ENV_REACTIVE_WAKE`, default `false`) to skip the
-  pre-flight `ensureAwake` probe for environments cached as awake. `StartProcessRequest` gains an
+- `ate-env-api` takes `-router-pool-size` (`ATE_ENV_ROUTER_POOL_SIZE`, default `4`, `0` for one
+  connection per guest call) to pool persistent `round_robin` gRPC connections to the `atenet`
+  router instead of opening one connection per guest call, and `-reactive-wake`
+  (`ATE_ENV_REACTIVE_WAKE`, default `false`) to skip the pre-flight `ensureAwake` probe for
+  environments cached as awake. `StartProcessRequest` gains an
   optional `request_id` field deduplicated in `ate-env-guest` (`16,384` entries, `15m` TTL, up to
   `128` printable ASCII bytes, SHA-256 request fingerprinting). When an environment cached as awake
   is suspended outside the server under `-reactive-wake`, idempotent calls and `StartProcess` to a

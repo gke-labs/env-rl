@@ -40,6 +40,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -1946,6 +1947,13 @@ func (s *Server) dialEphemeralRouterConn(targetActor string) (*grpc.ClientConn, 
 
 func noopClose() {}
 
+// pickPooledRouterConn returns the pooled connection for the next guest call,
+// and opens the pool on the first call. From the next index of the rotation it
+// takes the first connection that is Ready or Idle: an Idle connection dials
+// on its first call, so the rotation warms the pool. Without one it takes a
+// Connecting connection, and otherwise the one at the rotation index. A
+// connection in TransientFailure fails a call at once until its own backoff
+// (up to about 120 s) ends, and it reconnects without a call.
 func (s *Server) pickPooledRouterConn() (*grpc.ClientConn, error) {
 	s.routerPoolMu.Lock()
 	if s.routerClosed {
@@ -1982,8 +1990,24 @@ func (s *Server) pickPooledRouterConn() (*grpc.ClientConn, error) {
 	}
 	conns := s.routerConns
 	s.routerPoolMu.Unlock()
-	idx := (s.routerConnSeq.Add(1) - 1) % uint64(len(conns))
-	return conns[idx], nil
+	n := uint64(len(conns))
+	start := (s.routerConnSeq.Add(1) - 1) % n
+	var connecting *grpc.ClientConn
+	for i := range n {
+		c := conns[(start+i)%n]
+		switch c.GetState() {
+		case connectivity.Ready, connectivity.Idle:
+			return c, nil
+		case connectivity.Connecting:
+			if connecting == nil {
+				connecting = c
+			}
+		}
+	}
+	if connecting != nil {
+		return connecting, nil
+	}
+	return conns[start], nil
 }
 
 // guestSession prepares a router gRPC connection and outgoing context for an

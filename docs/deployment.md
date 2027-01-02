@@ -265,19 +265,62 @@ be longer than the image pull plus the template's wakeup-probe timeout (`ate-env
 default covers the 120 s timeout of a `--sidecar-readyz` template plus three minutes for the pull;
 raise it if you set a longer `--wakeup-timeout`. Otherwise the first guest call after a slow wake
 fails with `Unavailable`, and a retry succeeds once the environment is up. A deleted environment
-fails a guest call at once with `NotFound`. To pool router gRPC connections and skip that pre-flight
-wake probe on environments cached as awake, set `-router-pool-size` and `-reactive-wake`:
-`ate-env manifest --router-pool-size` and `--reactive-wake` render them, and
-`ATE_ENV_ROUTER_POOL_SIZE` and `ATE_ENV_REACTIVE_WAKE` in the Deployment environment set them when
-the server flags are absent. With `-reactive-wake`, if an environment fails on a
+fails a guest call at once with `NotFound`.
+
+By default, `ate-env-api` pools 4 persistent `round_robin` gRPC connections to the `atenet` router
+(`-router-pool-size=4`, `WF-9`). Set another size with `ate-env manifest --router-pool-size=N`, or
+with `ATE_ENV_ROUTER_POOL_SIZE=N` when the server flag is absent. `0` opens one connection per guest
+call. The `atenet-router` Service is `ClusterIP`, thus kube-proxy pins each pooled connection to one
+router pod until the connection breaks or is idle for 30 m:
+
+- **Router replicas**: one `ate-env-api` replica sends guest calls to at most `N` router pods. With
+  more than 4 router replicas, set `N` to at least the replica count. kube-proxy selects the pods at
+  random, thus two connections can share a pod, and a larger `N` spreads the load better.
+- **Router scale-out**: a new router pod gets no calls from an `ate-env-api` replica until that
+  replica reconnects. Restart `ate-env-api` to spread its connections again.
+- **Router rollout**: a pooled connection can stay on a draining pod for the 13 s `--drain-delay`
+  and the drain after it, and the exit of the pod cuts the streams on it. The SDKs resume a cut
+  output stream, except in Go `Process.Output` and Python `Process.output()`, which return the
+  failure.
+- **Failed connection**: a connection that cannot reconnect gets no calls while another connection
+  is usable. It reconnects by itself, with a backoff of up to about 120 s.
+- **Calls in flight**: all guest calls and open streams of a replica share the `N` connections. Each
+  one holds an HTTP/2 stream, and Envoy allows 1,024 streams per connection by default, which
+  Substrate `v1.1.0` does not change. Calls above the limit wait for a free stream. The pool rotates
+  by call and does not count the open streams, thus long streams can fill one connection before the
+  others. Set `N` well above the expected calls in flight divided by 1,024. The measurement below
+  covers 64 execs at once only.
+- **Certificates**: the 24 h `podidentity` client certificate and the `servicedns` CA reload at a
+  handshake only (see [docs/security/threat-model.md](security/threat-model.md)).
+
+`-reactive-wake` is off by default. On an `ate-env-api` with one replica, turn it on with
+`ate-env manifest --reactive-wake` (or `ATE_ENV_REACTIVE_WAKE=true`) to skip the wake probe before
+most calls to an environment cached as awake (`WriteFile` and `WriteProcessInput` still send it).
+Keep it off when `--api-replicas` is above 1: each replica keeps its own 10 m `boundedAwakeCache` (see [docs/security/threat-model.md](security/threat-model.md) for the
+`SignalProcess` and older-guest replay limits). With `-reactive-wake`, if an environment fails on a
 cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
 read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
 (`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
-Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and
-retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
-replaying. If the control plane is slow or hangs, that state check can add up to
-`--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
-`Unavailable` proceeds to wake or returns `Unavailable`. For raw `StreamProcessOutput` callers or
+Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and retry,
+while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without replaying.
+The retry of a `StreamProcessOutput` that broke before its first message (`WF-11`) stays inside the
+same call: it does not run caller authentication or atespace authorization again, and
+`ate_env.output_resumes` does not count that cut. If the control plane is slow or hangs, that state
+check can add up to `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a
+fast-path `Unavailable` proceeds to wake or returns `Unavailable`.
+
+Measured in-cluster on GKE (`env-rl` `9357884d`, Substrate `e25999d93`, 2x `n2-standard-4` worker
+nodes, 1 `ate-env-api` replica, Go client with 4 connections, 8 warm actors, 64 `Env.Shell("true")`
+execs per batch over 6 rounds plus 30 sequential execs, 0 failures; 16 concurrent actors exceeded
+the 2-node cluster's worker capacity):
+
+| `ate-env-api` setting | seq p50 | batch(64) exec p50 / p95 | batch(64) wall p50 / p95 | throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `-router-pool-size=0 -reactive-wake=false` | 59.3 ms | 264.9 ms / 425.4 ms | 2249.4 ms / 2336.7 ms | 28.5 exec/s |
+| `-router-pool-size=4 -reactive-wake=false` | 37.6 ms | 169.4 ms / 277.2 ms | 1540.0 ms / 1558.7 ms | 41.6 exec/s |
+| `-router-pool-size=4 -reactive-wake=true` | 21.3 ms | 103.0 ms / 194.2 ms | 911.0 ms / 945.3 ms | 70.2 exec/s |
+
+For raw `StreamProcessOutput` callers or
 older SDKs that do not implement client-side resume, opt-in `-stream-output-resume` (or
 `ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `ate-env manifest` does not render this flag)
 reopens broken guest output streams mid-stream after the first forwarded message from

@@ -1473,20 +1473,30 @@ def router_route_timeout(target: KindTarget, timeout: str):
     restore replaces its pod."""
     kctl = ["kubectl", f"--context={target.context}", "-n", ROUTER_NS]
 
-    def patch(args: list[str]) -> None:
+    def patch(args: list[str], strict: bool = True) -> list[str]:
+        """Sets the args and returns the router pods from before the patch.
+        Unless strict, a failed pod list returns none and the patch still runs."""
         deploy = json.loads(lib.run(*kctl, "get", "deploy", ROUTER, "-o", "json").stdout)
+        labels = deploy.get("spec", {}).get("selector", {}).get("matchLabels") or {"app": ROUTER}
+        selector = ",".join(f"{k}={v}" for k, v in sorted(labels.items()))
+        old_pods = lib.run(*kctl, "get", "pods", "-l", selector, "-o", "jsonpath={.items[*].metadata.name}", check=strict).stdout.split()
         lib.run(*kctl, "patch", "deploy", ROUTER, "--type=json", "-p", json.dumps(router_args_patch(deploy, args)))
+        return old_pods
 
-    def rollout() -> None:
+    def rollout(old_pods: list[str]) -> None:
         lib.run(*kctl, "rollout", "status", f"deploy/{ROUTER}", "--timeout=300s", capture=False)
+        if old_pods:
+            # With -router-pool-size > 0, wait for draining router pods to exit
+            # so pooled connections do not stay pinned to a terminating pod.
+            lib.run(*kctl, "wait", "--for=delete", "--timeout=120s", *[f"pod/{p}" for p in old_pods], capture=False)
 
     original = router_args(json.loads(lib.run(*kctl, "get", "deploy", ROUTER, "-o", "json").stdout))[1]
     if any(a == "--route-timeout" or a.startswith("--route-timeout=") for a in original):
         raise RuntimeError(f"RS-32: deploy/{ROUTER} already sets --route-timeout ({original}); restore its args first")
     lib.step(f"RS-32: setting --route-timeout={timeout} on deploy/{ROUTER}...")
-    patch([*original, f"--route-timeout={timeout}"])
+    old_pods = patch([*original, f"--route-timeout={timeout}"])
     try:
-        rollout()
+        rollout(old_pods)
         yield
     except BaseException:
         lib.step(f"RS-32: the logs of deploy/{ROUTER} after the failure:")
@@ -1494,8 +1504,9 @@ def router_route_timeout(target: KindTarget, timeout: str):
         raise
     finally:
         lib.step(f"RS-32: restoring the args of deploy/{ROUTER}...")
-        patch(original)
-        rollout()
+        # After a failed rollout the original pods still run, and the restore
+        # keeps them: wait for the deletion of the patched pods only.
+        rollout([p for p in patch(original, strict=False) if p not in old_pods])
 
 
 def check_rs_resumable_exec(

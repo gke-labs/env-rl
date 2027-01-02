@@ -277,11 +277,16 @@ func main() {
 		templateGCFailed  = flag.Duration("template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "with --template-gc-idle, idle threshold for derived ActorTemplates whose golden snapshot failed or is still baking (also requiring create_time older than this duration). Must be at least 20m when --template-gc-idle is set. Ignored when --template-gc-idle is 0")
 		templateGCDryRun  = flag.Bool("template-gc-dry-run", false, "with --template-gc-idle, log and count each derived ActorTemplate the sweep would delete (dry_run=\"true\"), clear its marks, and delete no template and no record. Ignored when --template-gc-idle is 0")
 		environmentsTTL   = flag.Duration("metrics-environments-ttl", telemetry.DefaultEnvironmentsCacheTTL, "how long ate_env_api_environments serves one read of the control plane (a ListActors per atespace) before a scrape reads it again")
-		routerPoolSize    = flag.Int("router-pool-size", 0, "number of persistent round_robin gRPC connections pooled to the atenet router; 0 opens one connection per guest call (defaults to ATE_ENV_ROUTER_POOL_SIZE when the flag is not set)")
-		reactiveWake      = flag.Bool("reactive-wake", false, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable (except StartProcess on pre-guest AssignWorker prerequisite errors, which wake and retry)")
+		routerPoolSize    = flag.Int("router-pool-size", defaultRouterPoolSize, "number of persistent round_robin gRPC connections pooled to the atenet router; 0 opens one connection per guest call (defaults to ATE_ENV_ROUTER_POOL_SIZE when the flag is not set, else 4)")
+		reactiveWake      = flag.Bool("reactive-wake", defaultReactiveWake, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set, else false); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable (except StartProcess on pre-guest AssignWorker prerequisite errors, which wake and retry)")
 		streamResume      = flag.Bool("stream-output-resume", false, "reopen broken StreamProcessOutput guest streams server-side after at least one message has been forwarded (defaults to ATE_ENV_STREAM_OUTPUT_RESUME when the flag is not set; off by default to avoid multiplying retry budgets with resuming SDKs and to keep per-reopen caller authentication and atespace authorization)")
 	)
 	flag.Parse()
+	// The flag package stops at the first argument that is not a flag, and
+	// reads "-flag false" as -flag=true: each later flag would be dropped.
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected argument %q: write the value of a boolean flag as -flag=false", flag.Arg(0))
+	}
 
 	// exitErr, when set, ends the process with status 1 after every other
 	// deferred function (OTel shutdown, client and service Close) has run:
@@ -1010,6 +1015,11 @@ func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerA
 	}
 	return base
 }
+
+const (
+	defaultRouterPoolSize = 4
+	defaultReactiveWake   = false
+)
 
 // resolveGuestRPCOptions resolves -router-pool-size and -reactive-wake, giving
 // explicit CLI flags priority over ATE_ENV_ROUTER_POOL_SIZE and

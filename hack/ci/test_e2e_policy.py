@@ -1223,7 +1223,12 @@ def test_ca19_roots_and_bundle_keeps_system_roots(monkeypatch, tmp_path):
 
 
 def _router_deploy(args: list[str]) -> dict:
-    return {"spec": {"template": {"spec": {"containers": [{"name": "envoy", "args": ["-c", "x"]}, {"name": "atenet-router", "args": list(args)}]}}}}
+    return {
+        "spec": {
+            "selector": {"matchLabels": {"tier": "ingress", "app": "router-label"}},
+            "template": {"spec": {"containers": [{"name": "envoy", "args": ["-c", "x"]}, {"name": "atenet-router", "args": list(args)}]}},
+        }
+    }
 
 
 def test_rs32_router_args_patch_tests_and_sets_the_router_container():
@@ -1243,14 +1248,22 @@ class _RSKubectl:
     """Scripted lib.run for check_rs_resumable_exec: the router Deployment
     with args that patches change, the test runs, and the logs. The first
     command that contains fail fails. A pytest run writes a JUnit report with
-    one test, skipped when skip names it."""
+    one test, skipped when skip names it. Each pod list takes the next entry of
+    router_pods, and None fails it."""
 
-    def __init__(self, fail: str | None = None, args: list[str] | None = None, skip: str | None = None):
+    def __init__(
+        self,
+        fail: str | None = None,
+        args: list[str] | None = None,
+        skip: str | None = None,
+        router_pods: list[list[str] | None] | None = None,
+    ):
         self.args = args or ["router", "--mode=ingress"]
         self.patched: list[list[str]] = []
         self.calls: list[tuple[list[str], dict | None]] = []
         self.fail = fail
         self.skip = skip
+        self.router_pods = list(router_pods or [])
 
     def __call__(self, *argv, env=None, check=True, **_kw):
         argv = [str(a) for a in argv]
@@ -1258,6 +1271,13 @@ class _RSKubectl:
         out = ""
         if argv[:1] == ["kubectl"] and "get" in argv and "deploy" in argv:
             out = json.dumps(_router_deploy(self.args))
+        elif argv[:1] == ["kubectl"] and "get" in argv and "pods" in argv:
+            pods = self.router_pods.pop(0) if self.router_pods else []
+            if pods is None:
+                if check:
+                    raise RuntimeError(f"Command failed: {' '.join(argv)}")
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+            out = " ".join(pods)
         elif argv[:1] == ["kubectl"] and "patch" in argv:
             test, add = json.loads(argv[argv.index("-p") + 1])
             assert test["value"] == self.args
@@ -1382,6 +1402,52 @@ def test_rs32_refuses_a_router_that_sets_a_route_timeout(monkeypatch, tmp_path):
     phase, since restoring those args would keep the lowered timeout."""
     kubectl = _RSKubectl(args=["router", "--route-timeout=30s"])
     with pytest.raises(RuntimeError, match="already sets --route-timeout"):
+        _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    assert not kubectl.runs("--type=json")
+
+
+def test_rs32_waits_for_old_router_pods_to_delete_on_patch_and_restore(monkeypatch, tmp_path):
+    """RS-32: waits for pre-rollout router pods to delete after rollout status
+    on both patch and restore so pooled connections do not stay on draining pods."""
+    kubectl = _RSKubectl(router_pods=[["atenet-router-old-1"], ["atenet-router-patched-1"]])
+    _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    waits = kubectl.runs("--for=delete")
+    assert len(waits) == 2
+    assert "pod/atenet-router-old-1" in waits[0][0]
+    assert "pod/atenet-router-patched-1" in waits[1][0]
+    names = [a for a, _ in kubectl.calls]
+    rollouts = kubectl.runs("rollout")
+    tests = [(a, e) for a, e in kubectl.calls if e is not None]
+    assert names.index(rollouts[0][0]) < names.index(waits[0][0]) < names.index(tests[2][0])
+    # The two rollout commands are equal, thus index() finds the first only.
+    rollout_idx = [i for i, a in enumerate(names) if "rollout" in a]
+    assert len(rollout_idx) == len(rollouts) == 2
+    assert rollout_idx[1] < names.index(waits[1][0])
+    pod_lists = [a for a in names if "get" in a and "pods" in a]
+    assert [a[a.index("-l") + 1] for a in pod_lists] == ["app=router-label,tier=ingress"] * 2
+
+
+def test_rs32_restore_waits_for_the_patched_pods_only_after_a_failed_rollout(monkeypatch, tmp_path):
+    """RS-32: after a failed rollout the original pod still runs and the
+    restore keeps it, thus the restore waits for the patched pod only."""
+    kubectl = _RSKubectl(fail="rollout", router_pods=[["old-1"], ["old-1", "patched-1"]])
+    with pytest.raises(RuntimeError, match="rollout"):
+        _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    assert kubectl.args == ["router", "--mode=ingress"]
+    (wait,) = kubectl.runs("--for=delete")
+    assert [a for a in wait[0] if a.startswith("pod/")] == ["pod/patched-1"]
+
+
+def test_rs32_restores_the_router_when_the_pod_list_fails(monkeypatch, tmp_path):
+    """RS-32: a failed pod list on the restore does not keep the lowered
+    route timeout, and a failed one before the first patch ends the phase."""
+    kubectl = _RSKubectl(router_pods=[["old-1"], None])
+    _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    assert kubectl.args == ["router", "--mode=ingress"]
+    assert len(kubectl.runs("--for=delete")) == 1
+
+    kubectl = _RSKubectl(router_pods=[None])
+    with pytest.raises(RuntimeError, match="pods"):
         _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
     assert not kubectl.runs("--type=json")
 

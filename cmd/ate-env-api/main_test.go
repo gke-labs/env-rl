@@ -322,6 +322,15 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 	}{
 		{
 			name:         "defaults when unset",
+			wantPoolSize: 4,
+			wantReactive: false,
+		},
+		{
+			name: "environment variables opt out when flags are omitted",
+			env: map[string]string{
+				"ATE_ENV_ROUTER_POOL_SIZE": "0",
+				"ATE_ENV_REACTIVE_WAKE":    "false",
+			},
 			wantPoolSize: 0,
 			wantReactive: false,
 		},
@@ -380,8 +389,8 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs := flag.NewFlagSet("test", flag.ContinueOnError)
 			fs.SetOutput(io.Discard)
-			poolFlag := fs.Int("router-pool-size", 0, "")
-			reactiveFlag := fs.Bool("reactive-wake", false, "")
+			poolFlag := fs.Int("router-pool-size", defaultRouterPoolSize, "")
+			reactiveFlag := fs.Bool("reactive-wake", defaultReactiveWake, "")
 			if err := fs.Parse(tc.args); err != nil {
 				t.Fatalf("fs.Parse(%v): %v", tc.args, err)
 			}
@@ -491,7 +500,7 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 		"ate-env-api",
 		"-listen=127.0.0.1:0",
 		"-ateapi=" + lis.Addr().String(),
-		"-skip-tls-verify=true",
+		"-skip-verify=true",
 		"-router-pool-size=-1",
 	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainExitsOnBadRouterPoolSizeBeforeControlPlane$")
@@ -506,11 +515,75 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 	if err == nil {
 		t.Fatalf("main exited 0 with -router-pool-size=-1; output:\n%s", out)
 	}
-	if !strings.Contains(string(out), "-router-pool-size") {
-		t.Fatalf("expected -router-pool-size error in output, got:\n%s", out)
+	if !strings.Contains(string(out), "-router-pool-size must be >= 0") {
+		t.Fatalf("expected -router-pool-size range error in output, got:\n%s", out)
 	}
 	if got := accepted.Load(); got != 0 {
 		t.Fatalf("control-plane listener accepted %d connection(s) before -router-pool-size was rejected, want 0", got)
+	}
+}
+
+// TestMainDefaultGuestRPCOptions checks WF-9 through main(): the options that
+// main starts with when -router-pool-size, -reactive-wake and their
+// environment variables are unset or blank, and with each opt-out and opt-in.
+func TestMainDefaultGuestRPCOptions(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		pool     string
+		reactive string
+		want     string
+	}{
+		{name: "unset", want: "router_pool_size=4 reactive_wake=false"},
+		{name: "blank variables", pool: "  ", reactive: "\t", want: "router_pool_size=4 reactive_wake=false"},
+		{name: "variables", pool: "0", reactive: "true", want: "router_pool_size=0 reactive_wake=true"},
+		{
+			name: "flags override variables", pool: "8", reactive: "true",
+			args: []string{"-router-pool-size=3", "-reactive-wake=false"},
+			want: "router_pool_size=3 reactive_wake=false",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// An empty variable reads as unset.
+			t.Setenv("ATE_ENV_ROUTER_POOL_SIZE", tc.pool)
+			t.Setenv("ATE_ENV_REACTIVE_WAKE", tc.reactive)
+			p := startMain(t, append([]string{"-listen=127.0.0.1:0", "-ateapi=" + startControl(t)}, tc.args...)...)
+			if out := p.logs(); !strings.Contains(out, tc.want) {
+				t.Fatalf("startup log has no %q:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+// TestMainRefusesBadReactiveWakeVariable checks WF-9 through main(): an
+// ATE_ENV_REACTIVE_WAKE that is not a boolean ends main before it dials the
+// control plane.
+func TestMainRefusesBadReactiveWakeVariable(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	t.Setenv("ATE_ENV_REACTIVE_WAKE", "not-a-bool")
+	if out := exitMain(t, "-listen=127.0.0.1:0"); !strings.Contains(out, `ATE_ENV_REACTIVE_WAKE="not-a-bool"`) {
+		t.Fatalf("output does not name the variable:\n%s", out)
+	}
+}
+
+// TestMainRefusesPositionalArguments checks WF-9 through main(): main ends
+// before it dials the control plane when an argument is not a flag. The flag package stops
+// at such an argument, so "-reactive-wake false" would turn the setting on
+// and drop each flag after it, -authz-policy-file included.
+func TestMainRefusesPositionalArguments(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	out := exitMain(t, "-listen=127.0.0.1:0", "-reactive-wake", "false", "-authz-policy-file=/does-not-exist.yaml")
+	if !strings.Contains(out, `unexpected argument "false"`) || !strings.Contains(out, "-flag=false") {
+		t.Fatalf("output does not name the argument and the -flag=false form:\n%s", out)
 	}
 }
 
