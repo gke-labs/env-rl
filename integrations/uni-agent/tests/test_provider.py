@@ -927,6 +927,7 @@ async def test_ua2_file_ops_map_lost_sandbox_via_guest_infra_error(fake_stack, t
         InvalidArgumentError("expected_sha256 must be 64 lowercase hexadecimal characters"),
         InvalidArgumentError("cannot overwrite sandbox root directory"),
         InvalidArgumentError("target path is a directory"),
+        FailedPreconditionError("target path is not a regular file or directory"),
     ):
         async def fail_guest_fs_exc(*_a, _exc=guest_exc, **_kw):
             raise _exc
@@ -940,7 +941,11 @@ async def test_ua2_file_ops_map_lost_sandbox_via_guest_infra_error(fake_stack, t
             await sb.write_file("/x", "data")
         assert not isinstance(w_raw.value, InfrastructureError)
 
-    for proto_exc in (PermissionDeniedError("token rejected"), InvalidArgumentError("bad env id")):
+    for proto_exc in (
+        PermissionDeniedError("token rejected"),
+        InvalidArgumentError("bad env id"),
+        FailedPreconditionError("wrong state"),
+    ):
         async def fail_proto_exc(*_a, _exc=proto_exc, **_kw):
             raise _exc
 
@@ -1325,6 +1330,7 @@ _UA5_OP_FAULT_PAIRS = [
         "guest_fs_internal",
         "guest_fs_perm_denied",
         "guest_fs_invalid_arg",
+        "guest_fs_failed_precond",
         "non_env_not_found",
         "process_exited",
     )),
@@ -1336,6 +1342,7 @@ _UA5_OP_FAULT_PAIRS = [
         "guest_fs_internal",
         "guest_fs_perm_denied",
         "guest_fs_invalid_arg",
+        "guest_fs_failed_precond",
         "non_env_not_found",
         "process_exited",
     )),
@@ -1456,6 +1463,8 @@ def test_ua5_prop_error_classification_invariants(
                     )
                 if fault_kind == "guest_fs_invalid_arg":
                     return InvalidArgumentError("file path cannot be empty")
+                if fault_kind == "guest_fs_failed_precond":
+                    return FailedPreconditionError("target path is not a regular file or directory")
                 if fault_kind == "guest_proc_start_internal":
                     return RpcError("starting process: chdir /missing: no such file or directory", grpc.StatusCode.INTERNAL)
                 if fault_kind == "guest_proc_cap":
@@ -1479,6 +1488,7 @@ def test_ua5_prop_error_classification_invariants(
                     "guest_fs_internal",
                     "guest_fs_perm_denied",
                     "guest_fs_invalid_arg",
+                    "guest_fs_failed_precond",
                     "process_exited",
                     "nonzero_exit",
                     "timeout",
@@ -1598,6 +1608,10 @@ def test_ua5_prop_error_classification_invariants(
                 with pytest.raises(InvalidArgumentError) as exc_info:
                     await _invoke()
                 assert not isinstance(exc_info.value, InfrastructureError)
+            elif fault_kind == "guest_fs_failed_precond":
+                with pytest.raises(FailedPreconditionError) as exc_info:
+                    await _invoke()
+                assert not isinstance(exc_info.value, InfrastructureError)
             elif fault_kind in ("guest_proc_start_internal", "guest_proc_cap"):
                 needle = "starting process:" if fault_kind == "guest_proc_start_internal" else "maximum concurrent processes limit reached"
                 if op == "exec":
@@ -1672,6 +1686,15 @@ def test_ua2_guest_filesystem_regexes_match_service_go():
     assert invalid_fmts, "expected codes.InvalidArgument formats in guest/filesystem/service.go"
     for fmt in invalid_fmts:
         assert prov._GUEST_FS_INVALID_ARG_RE.match(fmt), f"unmatched InvalidArgument format: {fmt!r}"
+
+    failed_precond_fmts = re.findall(r'status\.Errorf?\(codes\.FailedPrecondition,\s*"([^"]+)"', src)
+    assert failed_precond_fmts, "expected codes.FailedPrecondition formats in guest/filesystem/service.go"
+    for fmt in failed_precond_fmts:
+        assert prov._GUEST_FS_FAILED_PRECONDITION_RE.match(fmt), f"unmatched FailedPrecondition format: {fmt!r}"
+        assert not prov._GUEST_FS_FAILED_PRECONDITION_RE.match(fmt + "\n"), (
+            f"trailing newline should not match FailedPrecondition format: {fmt!r}"
+        )
+    assert not prov._GUEST_FS_FAILED_PRECONDITION_RE.match("bad state")
 
 
 def test_ua1_guest_process_start_regex_matches_tracker_go():

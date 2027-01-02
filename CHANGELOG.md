@@ -2125,6 +2125,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-guest`: `ReadFile` and plain and offset `WriteFile` on a FIFO, Unix socket, or device,
+  reached directly or through a symlink, now return `FailedPrecondition` at once and keep no
+  descriptor (`GC-5`, `GC-6`, Ref #415). Before, the open of a FIFO with no peer blocked forever, the
+  read of a FIFO whose peer held it open blocked, and a client cancel ended neither. Without a root,
+  device paths such as `/dev/null` now return `FailedPrecondition` too. `/proc` and `/sys` files are
+  regular files and keep working. A `ReadFile` whose client cancels now stops before its next chunk.
 - `ate-env-api`: `-authz-policy-file` refuses a member that names no principal an authenticator
   returns (`CA-81`, Ref #415). `mtls:spiffe://*` matched every mTLS principal of every trust domain,
   and `mtls:spiffe://td` (no path), `mtls:spiffe://TD/a` (upper-case trust domain),

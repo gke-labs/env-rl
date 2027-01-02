@@ -391,7 +391,7 @@ infrastructure error subclasses:
 | --- | --- | --- |
 | `SandboxStartError` | `true` | The environment crashed (`reason == "crashed"` from `ate-env-start-failure: crashed` or control-plane state `CRASHED`) or failed to start. `exec` sends one call with zero retries on `SandboxStartError(reason="crashed")`. |
 | `SandboxUnavailableError` | `true` | The environment or actor is missing (`NOT_FOUND` naming the environment or actor), being deleted (`DELETING`), or unreachable (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`; during `start` create, also `UNKNOWN` and `CANCELLED`). |
-| `SandboxProtocolError` | `false` | After create (during readiness wait, `exec`, and file operations), the server rejected the request (`InvalidArgumentError` and `PermissionDeniedError` except guest filesystem rejections on file operations, non-exit `FailedPreconditionError`, or another non-retryable gRPC status such as `UNAUTHENTICATED` or non-guest `RESOURCE_EXHAUSTED`). |
+| `SandboxProtocolError` | `false` | After create (during readiness wait, `exec`, and file operations), the server rejected the request (`InvalidArgumentError`, `PermissionDeniedError`, and non-exit `FailedPreconditionError` except guest filesystem rejections on file operations, or another non-retryable gRPC status such as `UNAUTHENTICATED` or non-guest `RESOURCE_EXHAUSTED`). |
 | `CommandStartError` | `false` | A command or file call returned a `NotFoundError` other than `ProcessLostError` that neither names the environment/actor nor matches the guest missing-file format, or a command call returned a guest process-start `INTERNAL` error (`starting process: ...`, such as a missing working directory or executable). |
 | `ProcessLostError` | `true` | `exec` followed a command whose process the guest no longer has (`NOT_FOUND` such as `process "<id>" not found`, after a cold boot on resume or after the retention of exited processes ran out). The exit status is unknown. |
 
@@ -417,10 +417,11 @@ Non-infrastructure outcomes stay unchanged:
   the path contains `actor` or `environment` (such as `/testbed/factory.py`).
 - Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only filesystem
   or opening a directory) stay `RpcError`, guest filesystem permission errors (path outside the
-  sandbox root or permission denied reading or opening a file) stay `PermissionDeniedError`, and
-  guest filesystem argument rejections (empty path, negative `seek_offset`, empty write stream,
+  sandbox root or permission denied reading or opening a file) stay `PermissionDeniedError`, guest
+  filesystem argument rejections (empty path, negative `seek_offset`, empty write stream,
   malformed `expected_sha256`, sandbox root overwrite, or directory target) stay
-  `InvalidArgumentError`.
+  `InvalidArgumentError`, and guest filesystem special-file rejections (target path is not a
+  regular file or directory) stay `FailedPreconditionError`.
 - Guest concurrent-process limit rejections (`RESOURCE_EXHAUSTED` matching
   `maximum concurrent processes limit reached (...)`) on command calls stay `RpcError` instead of
   mapping to `SandboxProtocolError`.

@@ -179,6 +179,9 @@ _GUEST_FS_INVALID_ARG_RE = re.compile(
     r"expected_sha256 must be 64 lowercase hexadecimal characters|"
     r"cannot overwrite sandbox root directory|target path is a directory)\Z"
 )
+_GUEST_FS_FAILED_PRECONDITION_RE = re.compile(
+    r"^target path is not a regular file or directory\Z"
+)
 # Guest Tracker.Start command-start INTERNAL format from guest/process/tracker.go.
 # Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
 # other Tracker.Start errors (log creation, PTY allocation, output and stdin pipes) are guest
@@ -1167,8 +1170,9 @@ class AteEnvEnvironment(BaseEnvironment):
 
         ``ProcessExitedError`` stays excluded from lost-sandbox mapping. On file
         operations, guest missing-file ``NotFoundError`` and guest ReadFile/WriteFile
-        ``INTERNAL``, ``PermissionDeniedError``, and ``InvalidArgumentError``
-        failures stay unmapped without running the lost-sandbox heuristic. On
+        ``INTERNAL``, ``PermissionDeniedError``, ``InvalidArgumentError``, and
+        ``FailedPreconditionError`` failures stay unmapped without running the
+        lost-sandbox heuristic. On
         command calls, a guest ``Tracker.Start`` ``starting process: `` ``INTERNAL``
         failure maps to non-retryable ``CommandStartError`` and a guest
         concurrent-process cap ``RESOURCE_EXHAUSTED`` failure stays unmapped.
@@ -1192,6 +1196,11 @@ class AteEnvEnvironment(BaseEnvironment):
             if (
                 isinstance(exc, InvalidArgumentError)
                 and _GUEST_FS_INVALID_ARG_RE.match(str(exc))
+            ):
+                return exc
+            if (
+                isinstance(exc, FailedPreconditionError)
+                and _GUEST_FS_FAILED_PRECONDITION_RE.match(str(exc))
             ):
                 return exc
         elif isinstance(exc, RpcError):

@@ -108,7 +108,8 @@ reads `RUNNING`:
   error. When the probe shows the sandbox alive, fails, or the server answers `Unimplemented`,
   `SandboxUnavailableError` is raised unchanged.
 - `SandboxProtocolError` (`retryable=False`) on `InvalidArgumentError`, `PermissionDeniedError`,
-  non-exit `FailedPreconditionError`, or other gRPC errors.
+  non-exit `FailedPreconditionError` (except guest filesystem rejections on file calls), or other
+  gRPC errors.
 - `CommandStartError` (`retryable=False`) on non-environment `NotFoundError` from a command or
   file call (for example, `process "<id>" not found`). When the output stream of a started process
   answers `NotFound` and a single probe confirms the sandbox is lost (such as a cold-boot restart),
@@ -122,7 +123,8 @@ directory or executable) and guest concurrent-process cap rejections (`RESOURCE_
 public `exec` and `AteEnvShell.run` when the sandbox is alive and raise when it is dead. Guest
 missing-file `NotFoundError` messages matching `file "<path>" not found`, guest filesystem
 `INTERNAL` errors from `ReadFile` and `WriteFile` (such as reading a directory or a read-only
-filesystem), path `PermissionDeniedError` rejections, and path `InvalidArgumentError` rejections
+filesystem), path `PermissionDeniedError` rejections, path `InvalidArgumentError` rejections, and
+special-file `FailedPreconditionError` rejections (`target path is not a regular file or directory`)
 stay raw non-infrastructure exceptions. `ProcessExitedError` stays excluded from lost-sandbox
 mapping.
 

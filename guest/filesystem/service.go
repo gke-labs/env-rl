@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc/codes"
@@ -169,10 +170,59 @@ func isPathEscape(err error) bool {
 
 func openFileAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
 	if root != nil {
-		defer root.Close()
 		return root.OpenFile(name, flag, perm)
 	}
 	return os.OpenFile(name, flag, perm)
+}
+
+func statAt(root *os.Root, name string) (os.FileInfo, error) {
+	if root != nil {
+		return root.Stat(name)
+	}
+	return os.Stat(name)
+}
+
+// errNotRegular is returned by openRegularAt for a target that is not a regular file or directory.
+var errNotRegular = errors.New("not a regular file or directory")
+
+// openRegularAt opens name like openFileAt and closes root before returning, failing with
+// errNotRegular, without blocking and without keeping a descriptor, when name is a FIFO,
+// socket, or device (GC-5). It stats name first so existing non-regular targets fail without an
+// open (which would wake a FIFO peer or open a terminal device), then opens with O_NONBLOCK so a
+// target swapped in before the open cannot block, checks the open file's type, and clears
+// O_NONBLOCK before returning.
+func openRegularAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
+	defer closeRoot(root)
+	if info, err := statAt(root, name); err == nil {
+		if !info.Mode().IsRegular() && !info.IsDir() {
+			return nil, errNotRegular
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	f, err := openFileAt(root, name, flag|openSpecialFlags, perm)
+	if errors.Is(err, syscall.ENXIO) {
+		return nil, errNotRegular
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() && !info.IsDir() {
+		err = errNotRegular
+	}
+	if err == nil {
+		err = clearNonblock(f)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (s *Service) notRegular() error {
+	return status.Error(codes.FailedPrecondition, "target path is not a regular file or directory")
 }
 
 func mkdirAllAt(root *os.Root, name string, perm os.FileMode) error {
@@ -271,10 +321,13 @@ func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1al
 		}
 	}
 
-	f, err := openFileAt(root, filePath, flags, mode)
+	f, err := openRegularAt(root, filePath, flags, mode)
 	if err != nil {
 		if isPathEscape(err) {
 			return s.deniedPath(reqPath)
+		}
+		if errors.Is(err, errNotRegular) {
+			return s.notRegular()
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			return status.Errorf(codes.NotFound, "file %q not found", reqPath)
@@ -289,6 +342,10 @@ func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1al
 	h := sha256.New()
 	buf := make([]byte, s.readBufferSize)
 	for {
+		// A canceled client ends the read even when Send would still succeed (GC-6).
+		if err := stream.Context().Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
 		n, readErr := f.Read(buf)
 		if n > 0 {
 			_, _ = h.Write(buf[:n])
@@ -536,10 +593,13 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 					mode = os.FileMode(reqMode).Perm()
 				}
 
-				f, err = openFileAt(root, filePath, flags, mode)
+				f, err = openRegularAt(root, filePath, flags, mode)
 				if err != nil {
 					if isPathEscape(err) {
 						return s.deniedPath(reqPath)
+					}
+					if errors.Is(err, errNotRegular) {
+						return s.notRegular()
 					}
 					if errors.Is(err, os.ErrPermission) {
 						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
