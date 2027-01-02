@@ -69,7 +69,7 @@ def agent_server(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _no_ambient_tls_and_auth_env():
-    """SUBSTRATE_ENV_TLS_* and SUBSTRATE_ENV_AUTH_TOKEN* exported in the shell must not reach tests."""
+    """Ambient TLS, auth, and trace env vars exported in the shell must not reach tests."""
     with pytest.MonkeyPatch.context() as mp:
         for var in (
             "SUBSTRATE_ENV_TLS_CA_FILE",
@@ -77,6 +77,10 @@ def _no_ambient_tls_and_auth_env():
             "SUBSTRATE_ENV_TLS_CLIENT_CERT",
             "SUBSTRATE_ENV_AUTH_TOKEN",
             "SUBSTRATE_ENV_AUTH_TOKEN_FILE",
+            "ATE_ENV_ATTACH_TRACE_DIR",
+            "ATE_ENV_TRACE_DIR",
+            "ATE_BENCH_RUN_ID",
+            "ATE_BENCH_JOB_NAME",
         ):
             mp.delenv(var, raising=False)
         yield

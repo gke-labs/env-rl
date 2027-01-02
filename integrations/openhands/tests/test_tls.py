@@ -114,18 +114,27 @@ def tls_env(pki, monkeypatch):
 def test_oh22_https_port_proxy(agent_server, pki, tls_env, tmp_path, monkeypatch):
     """OH-22: with https:// URLs, the health wait, alive and the SDK's REST client use TLS
     with the SUBSTRATE_ENV_TLS_* roots and server name, with a fresh context per httpx client."""
+    import ssl
+
     import httpx
 
     import ate_env_openhands.workspace as wsmod
 
     seen_verifies: list[object] = []
     real_get = httpx.get
+    real_client = httpx.Client
 
     def recording_get(url, **kw):
         seen_verifies.append(kw.get("verify"))
         return real_get(url, **kw)
 
+    class _RecordingClient(real_client):
+        def __init__(self, *args, **kw):
+            seen_verifies.append(kw.get("verify"))
+            super().__init__(*args, **kw)
+
     monkeypatch.setattr(wsmod.httpx, "get", recording_get)
+    monkeypatch.setattr(wsmod.httpx, "Client", _RecordingClient)
     state = FakeAteEnv(upstreams={8000: agent_server}, api_token="tok", unhealthy_polls=2)
     with serve(state, tls=pki["server"]) as (api_url, state):
         assert api_url.startswith("https://") and state.proxy_url.startswith("https://")
@@ -137,8 +146,12 @@ def test_oh22_https_port_proxy(agent_server, pki, tls_env, tmp_path, monkeypatch
             # A copy opens its own client, with the same TLS; a deep copy works too.
             assert ws.model_copy().execute_command("echo copy", timeout=30).stdout.strip() == "copy"
             assert ws.model_copy(deep=True).execute_command("echo deep", timeout=30).stdout.strip() == "deep"
-        assert len(seen_verifies) == 4  # 2x 503 + 1x 200 during wait + 1x ws.alive
-        assert len({id(v) for v in seen_verifies}) == 4
+        # 1 pooled health-wait Client + 1 ws.alive httpx.get + 3 SDK REST Clients (ws, copy, deep copy).
+        # httpx.get instantiates httpx._api.Client (imported directly in httpx._api), so it is not
+        # double-counted by wsmod.httpx.Client.
+        assert len(seen_verifies) == 5
+        assert all(isinstance(v, ssl.SSLContext) for v in seen_verifies)
+        assert len({id(v) for v in seen_verifies}) == len(seen_verifies)
         assert state.deletes == [ws.env_id]
         # The proxy got the token over TLS; the agent-server never saw it.
         assert all("X-Env-Authorization" not in r["headers"] for r in state.proxied)

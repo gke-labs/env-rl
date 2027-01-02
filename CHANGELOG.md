@@ -7,6 +7,15 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/openhands`: added attach sub-phase profiling (`AteEnvWorkspace.attach_timings` and
+  opt-in `ATE_ENV_ATTACH_TRACE_DIR` JSONL sidecar), adaptive `/health` polling backoff
+  `(0.05, 0.1, 0.25, 0.5, 1.0)` s (honoring numeric `Retry-After` on `503` up to `1.0` s) over a
+  pooled `httpx.Client`, and opt-in fast-attach toggles `skip_ensure_working_dir` and
+  `skip_version_check` (`OH-43` to `OH-45`, #410). `_wait_for_health` now reuses one pooled
+  `httpx.Client` (and one TLS context) per health wait rather than reloading TLS files on each poll,
+  and a `KeyboardInterrupt` (or other `BaseException`) after environment creation now runs
+  post-create cleanup (deleting the environment unless `delete_on_exit=False`) even when the new
+  options are off.
 - `ate-env-api`: added `-probe-running-budget` (default `3s`, `0` or less ends the process at start)
   to configure `Server.ProbeRunningBudget` server-wide (`AE-51`, Ref #429). Values `<= 200ms` run
   one guest probe attempt with no retry and no `AE-31` `GetActor` re-read; DNS, TCP, TLS, and

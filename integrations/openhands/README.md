@@ -208,7 +208,8 @@ them by name. This also holds for a base without `--rootfs-image` that has the k
 ## 4. Use `AteEnvWorkspace`
 
 `AteEnvWorkspace(template=..., image=...)` creates an environment, waits until the agent-server
-answers `/health` through the proxy, checks the session key, creates `working_dir`, and deletes the
+answers `/health` through the proxy, checks the session key, creates `working_dir` (unless
+`skip_ensure_working_dir=True`), and deletes the
 environment on exit. `AteEnvWorkspace(env_id=...)` attaches to an existing environment and leaves
 it in place. Any failure after the create deletes the environment before the error reaches the
 caller, unless `delete_on_exit=False`: then the environment stays, and the caller deletes it.
@@ -226,13 +227,15 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 | `ws_capability_ttl` | `86400` | seconds the port capability in `host` stays valid, at most `604500` (seven days less five minutes); a server that mints capabilities gets it rounded up to whole seconds and refuses `59` or less | none |
 | `env_id` | generated | attach to this environment instead of creating one | none |
 | `server_port` | `8000` | agent-server port | `server_port` |
-| `working_dir` | `/workspace` (created) | where commands run; `/testbed` on SWE-bench images | `working_dir` |
+| `working_dir` | `/workspace` (created unless `skip_ensure_working_dir=True`) | where commands run; `/testbed` on SWE-bench images | `working_dir` |
 | `api_key` | none | the agent-server's session key | `api_key` |
 | `create_timeout` | `600` | seconds for the create (a new image pulls and snapshots) | `sandbox_ready_timeout` |
 | `health_check_timeout` | `600` | seconds for `/health`; the first use of a task image on a cluster bakes its golden snapshot and pulls the image (minutes for a large image), later uses take seconds | `health_check_timeout` |
 | `attach_health_timeout` | none | optional per-step timeout override in seconds when attaching to an existing `env_id` (`OH-46`; not a single shared total timeout across steps); strict mode bounds `/health` (dropping the 1 s floor, rejecting late 200s past the deadline, and omitting the post-deadline 5 s state read), caps the initial identity probe, and bounds `_check_session_key()` (capped at `read_timeout`; `_ensure_working_dir()` uses 30 s and `_check_versions()` / later SDK calls use `read_timeout`; `resume()` still uses `health_check_timeout` with the final state read) | none |
 | `probe_on_persistent_5xx` | `False` | opt-in strict mode: probe `ProbeEnvironment` on the second consecutive HTTP `500`/`502`/`503`/`504` response (including non-empty JSON 500s) to classify crashed, deleting, deleted, unreachable, replaced, or restarted sandboxes (`OH-48`); transient `unreachable` results are not permanently cached on this path (and are cleared on `< 500` or `resume()`); does not read the task rootfs | none |
 | `delete_on_exit` | created: yes, attached: no | delete in `cleanup()` | always deletes the claim |
+| `skip_ensure_working_dir` | `False` | skip the startup `mkdir -p <working_dir>` command when the template image already provides `working_dir` (`OH-45`) | none |
+| `skip_version_check` | `False` | skip the informational startup SDK/agent-server version check when versions are pinned by the template image (`OH-45`) | none |
 
 - `pause()` suspends the environment; its filesystem stays in Substrate's snapshot.
   `resume()` waits for `/health`, which also wakes it; any request wakes it as well. The address
@@ -270,7 +273,7 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   thus the two endpoints share one CA and one name. The health wait, `alive` and the SDK's REST
   client use them. Without the variables, an `https://` proxy URL verifies against Python's default
   system roots instead of `httpx`'s `certifi` bundle, matching gRPC and the event WebSocket. Each new
-  client (`alive`, each health-wait poll, and the REST client after `reset_client()` or
+  client (`alive`, each health wait, and the REST client after `reset_client()` or
   `model_copy()`) reads the TLS files again. An open REST client keeps the certificates it opened
   with until `reset_client()`, and the shared gRPC client (cached per `(api_url, api_token,
   api_token_file, SUBSTRATE_ENV_TLS_*)`) keeps the TLS files it opened with until
@@ -318,7 +321,27 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   stall its own event loop. Secret names follow the agent-server's rule
   (`^[a-zA-Z][a-zA-Z0-9_]{0,63}$`).
 - A rejected session key fails the constructor with `PermissionError`; a version difference between
-  `openhands-sdk` and the agent-server is logged as a warning.
+  `openhands-sdk` and the agent-server is logged as a warning (unless `skip_version_check=True`).
+- Attach profiling and fast-attach controls (`OH-43` to `OH-45`):
+  - `attach_timings` returns a copy of the startup sub-phase durations in seconds (`get_or_create`,
+    `set_host`, `wait_for_health`, `record_initial_identity`, `check_session_key`,
+    `ensure_working_dir`, `check_versions`, and `total_s`; skipped phases record `0.0`). `resume()`
+    does not update `attach_timings`.
+  - `_wait_for_health` retries with adaptive backoff `(0.05, 0.1, 0.25, 0.5, 1.0)` seconds over one
+    pooled `httpx.Client` per health wait (honoring numeric `Retry-After` on `503` responses, capped
+    at `1.0` s and remaining deadline).
+  - Set `ATE_ENV_ATTACH_TRACE_DIR` to append one `v1` JSONL sidecar record
+    (`record_type="openhands_attach"`, `op="attach"`, `dur_ms`, `ok`, `err` recording only the
+    exception class and failing phase with no free-form exception or response text, and
+    string-valued `tags["phase_<phase>_ms"]` formatted to 3 decimal places) per startup to
+    `$ATE_ENV_ATTACH_TRACE_DIR/openhands-attach-<pid>.jsonl` (mode `0o600`, `O_NOFOLLOW`, best-effort
+    warning on write failure). `run_id` and `job` are read from `ATE_BENCH_RUN_ID` and
+    `ATE_BENCH_JOB_NAME`. When `ATE_ENV_TRACE_DIR` is set, paths equal to, inside, or containing
+    `ATE_ENV_TRACE_DIR` (including symlinked equivalents) are rejected with `ValueError` before
+    creating or attaching; operators must still keep `ATE_ENV_ATTACH_TRACE_DIR` outside
+    `<bundle>/traces/` and `<bundle>/results/traces/` manually (including siblings of
+    `<bundle>/traces/<job>`). Because filenames are keyed by PID (`openhands-attach-<pid>.jsonl`), separate pods
+    or containers sharing one directory should use distinct subdirectories to avoid PID collisions.
 - The health wait stops at once on an answer that waiting cannot change: 401 or 403 from the proxy
   (`PermissionError`: a missing or wrong `api_token`, or a refused origin), 400 (`ValueError`: the
   proxy refused the port or the id), and 404 when the environment no longer exists. While it

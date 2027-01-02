@@ -168,13 +168,14 @@ def test_a_health_attempt_can_wait_for_the_whole_remaining_budget(stack, tmp_pat
     import ate_env_openhands.workspace as wsmod
 
     seen: list = []
-    real_get = httpx.get
+    real_get = httpx.Client.get
 
-    def recording_get(url, **kw):
-        seen.append(kw["timeout"])
-        return real_get(url, **kw)
+    def recording_get(self, url, **kw):
+        if str(url).endswith("/health"):
+            seen.append(kw["timeout"])
+        return real_get(self, url, **kw)
 
-    monkeypatch.setattr(wsmod.httpx, "get", recording_get)
+    monkeypatch.setattr(wsmod.httpx.Client, "get", recording_get)
     with make(api_url, state, tmp_path, health_check_timeout=100):
         pass
     assert seen, "the health wait made a request"
@@ -4389,12 +4390,12 @@ def test_oh38_workspace_health_wait_and_alive_reload_and_raise_on_bad_file(
         try:
             # 1) _wait_for_health rebuilds dict(self._headers) on each poll attempt.
             seen_auth: list[str | None] = []
-            real_get = httpx.get
+            real_get = httpx.Client.get
 
-            def rotating_get(url, **kw):
+            def rotating_get(self, url, **kw):
                 hdrs = kw.get("headers") or {}
                 seen_auth.append(hdrs.get("X-Env-Authorization"))
-                resp = real_get(url, **kw)
+                resp = real_get(self, url, **kw)
                 if len(seen_auth) == 1:
                     _atomic_write_token(token_file, "tok-v2\n")
                     state.api_token = "tok-v2"
@@ -4402,7 +4403,7 @@ def test_oh38_workspace_health_wait_and_alive_reload_and_raise_on_bad_file(
 
             state.unhealthy_polls = 2
             with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(wsmod.httpx, "get", rotating_get)
+                mp.setattr(wsmod.httpx.Client, "get", rotating_get)
                 ws._wait_for_health(timeout=15)
             assert seen_auth[0] == "Bearer tok-v1"
             assert seen_auth[1:] and all(h == "Bearer tok-v2" for h in seen_auth[1:])
