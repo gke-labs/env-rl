@@ -272,8 +272,44 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
     assert "MY_TOKEN" not in redacted
     assert "deadbeef" not in redacted
     assert " " in redacted  # whitespace-only secret did not clobber spaces
+    assert wsmod._redact_trace_err("a    b", ("    ",)) == "a    b"
     assert len(redacted.encode("utf-8")) <= wsmod._ATTACH_TRACE_MAX_ERR_BYTES
     assert redacted.endswith("...[truncated]")
+    # Capabilities are redacted BEFORE explicit secrets so 4+-char secrets cannot split them.
+    assert "deadbeef" not in wsmod._redact_trace_err(
+        cap_url, secrets_to_redact=("ate-env",)
+    )
+    import base64
+
+    b64_cap = base64.b64encode(b"ate-env-capability:v1.99999.deadbeef").decode("ascii")
+    assert "OnYx" in b64_cap and "LmRlYWRiZWVm" in b64_cap
+    assert "LmRlYWRiZWVm" not in wsmod._redact_trace_err(
+        f"Authorization: Basic {b64_cap}", secrets_to_redact=("OnYx",)
+    )
+    # _ILLEGAL_HEADER_VALUE_RE is linear on unclosed backslash runs, truncated 1025-byte 500s,
+    # 302 Invalid IPv6 address strings, and odd-backslash escapes (no ReDoS, no false ***).
+    unclosed_inputs = (
+        "Illegal header value b'" + "\\" * 40,
+        'Illegal header value b"' + "\\" * 40,
+        "Illegal header value b'" + "\\a" * 30,
+        'Illegal header value b"' + "\\a" * 30,
+        "Invalid IPv6 address: Illegal header value b'" + "\\" * 40,
+        "Illegal header value b'\\\\\\'",
+    )
+    t_redos = time.monotonic()
+    for sample in unclosed_inputs:
+        assert wsmod._redact_trace_err(sample) == sample
+        detail = wsmod._response_detail(
+            httpx.Response(500, text=sample), secrets_to_redact=()
+        )
+        assert sample in detail and "***" not in detail
+    truncated_body = "Illegal header value b'" + "a" * 1001 + "'"
+    assert len(truncated_body) == 1025
+    trunc_detail = wsmod._response_detail(
+        httpx.Response(500, text=truncated_body), secrets_to_redact=()
+    )
+    assert "***" not in trunc_detail
+    assert time.monotonic() - t_redos < 0.5
     bearer_spaced = wsmod._redact_trace_err(
         "HTTP 401: Bearer PART1 PART2", secrets_to_redact=("PART1 PART2",)
     )
@@ -341,6 +377,44 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
         # Cleanup attempted delete, which could not authenticate after tok_file was unlinked.
         assert state.deletes == []
 
+    # 4b. Unlinking api_token_file inside httpx.Client.get still redacts the sent token from
+    #     headers in the resulting ConnectError diagnostic (deterministic fake clock).
+    tok_file_hdr = tmp_path / "tok_hdr.txt"
+    tok_file_hdr.write_text("FILE_TOK_SENT_99\n")
+    with serve(FakeAteEnv(api_token="FILE_TOK_SENT_99")) as (api_url, state):
+        hdr_clock = [100.0]
+        seen_auth: list[str | None] = []
+
+        def _unlink_and_connect_err(self_client, url, *args, **kwargs):
+            seen_auth.append((kwargs.get("headers") or {}).get("X-Env-Authorization"))
+            if tok_file_hdr.exists():
+                tok_file_hdr.unlink()
+            hdr_clock[0] += 10.0
+            raise httpx.ConnectError("dial failed with FILE_TOK_SENT_99")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                wsmod,
+                "time",
+                SimpleNamespace(
+                    time=time.time,
+                    monotonic=lambda: hdr_clock[0],
+                    sleep=lambda s: hdr_clock.__setitem__(0, hdr_clock[0] + s),
+                ),
+            )
+            mp.setattr(wsmod.httpx.Client, "get", _unlink_and_connect_err)
+            with pytest.raises(wsmod.HealthTimeoutError) as hdr_exc:
+                make(
+                    api_url,
+                    state,
+                    tmp_path,
+                    api_token_file=str(tok_file_hdr),
+                    health_check_timeout=1.0,
+                )
+        assert seen_auth == ["Bearer FILE_TOK_SENT_99"]
+        assert "FILE_TOK_SENT_99" not in str(hdr_exc.value)
+        assert "ConnectError" in str(hdr_exc.value)
+
     # 5. 401 echoing both configured api_key and api_token never writes either secret to disk.
     with serve(FakeAteEnv(api_token="EXPECTED_TOKEN_77")) as (api_url, state):
 
@@ -374,6 +448,7 @@ def test_oh43_attach_trace_redacts_secrets_and_truncates_err(
         f"{rec2_type} (wait_for_health)",
         f"{type(body_exc.value).__name__} (wait_for_health)",
         "RuntimeError (wait_for_health)",
+        f"{type(hdr_exc.value).__name__} (wait_for_health)",
         "PermissionError (wait_for_health)",
     ]
 
@@ -649,6 +724,43 @@ def test_oh44_wait_for_health_uses_adaptive_backoff_and_pooled_client(
             )
             real_wait(ws, timeout=30.0)
         assert seen_cookie_headers == [None, None]
+
+        # Set-Cookie on a response that fails mid-body (httpx.HTTPError after extract_cookies)
+        # is also cleared before the next poll.
+        class _FailingBodyStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"partial"
+                raise httpx.ReadError("truncated body")
+
+        midbody_cookie_headers: list[str | None] = []
+        midbody_calls = [0]
+
+        def _midbody_cookie_handler(req: httpx.Request) -> httpx.Response:
+            midbody_cookie_headers.append(req.headers.get("cookie"))
+            midbody_calls[0] += 1
+            if midbody_calls[0] == 1:
+                return httpx.Response(
+                    503,
+                    headers={"Set-Cookie": "lb=midbody; Path=/"},
+                    stream=_FailingBodyStream(),
+                )
+            return httpx.Response(200)
+
+        midbody_transport = httpx.MockTransport(_midbody_cookie_handler)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                wsmod.httpx,
+                "Client",
+                lambda *a, **kw: real_client(transport=midbody_transport),
+            )
+            mp.setattr(ws, "_raise_if_state_is_final", lambda *a, **kw: None)
+            mp.setattr(
+                wsmod,
+                "time",
+                SimpleNamespace(monotonic=time.monotonic, sleep=lambda _s: None),
+            )
+            real_wait(ws, timeout=30.0)
+        assert midbody_cookie_headers == [None, None]
 
     assert sleeps == [0.05, 0.1, 0.25, 0.5, 1.0, 1.0]
     health_clients = [c for c in created_clients if int(c["health_gets"]) > 0]

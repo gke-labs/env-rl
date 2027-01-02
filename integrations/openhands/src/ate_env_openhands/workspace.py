@@ -171,7 +171,9 @@ _MIN_SECRET_REDACT_LEN = 4
 # Serializes append writes to openhands-attach-<pid>.jsonl across threads in one process.
 _ATTACH_TRACE_LOCK = threading.Lock()
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
-_ILLEGAL_HEADER_VALUE_RE = re.compile(r"Illegal header value b(['\"])(?:\\.|(?!\1).)*\1")
+_ILLEGAL_HEADER_VALUE_RE = re.compile(
+    r"""Illegal header value b(?:'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")"""
+)
 # Upper bound for timeout fields, matching _MAX_TIMEOUT_S in ate_env_rl.client.
 _MAX_TIMEOUT_S = 3_153_600_000.0
 # Non-retryable gRPC status codes that fresh-sandbox retries cannot fix.
@@ -499,10 +501,11 @@ def _validate_attach_trace_dir() -> str:
 
 
 def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str:
-    """Redact illegal header echoes, explicit secrets, capabilities, and bearer tokens."""
+    """Redact illegal header echoes, capabilities, explicit secrets, and bearer tokens."""
     if not text:
         return ""
     out = _ILLEGAL_HEADER_VALUE_RE.sub("Illegal header value ***", text)
+    out = _redact(out)
     candidates: list[str] = []
     seen: set[str] = set()
     for raw in secrets_to_redact:
@@ -518,7 +521,6 @@ def _redact_trace_err(text: str, secrets_to_redact: tuple[str, ...] = ()) -> str
     candidates.sort(key=len, reverse=True)
     for secret in candidates:
         out = out.replace(secret, "***")
-    out = _redact(out)
     out = _BEARER_TOKEN_RE.sub("Bearer ***", out)
     raw_bytes = out.encode("utf-8", errors="replace")
     if len(raw_bytes) > _ATTACH_TRACE_MAX_ERR_BYTES:
@@ -2275,7 +2277,6 @@ class AteEnvWorkspace(RemoteWorkspace):
                             "SUBSTRATE_ENV_TLS_CA_FILE, _SERVER_NAME and _CLIENT_CERT"
                         ) from exc
                 else:
-                    pool.cookies.clear()
                     code = resp.status_code
                     if 200 <= code < 300:
                         if not strict or time.monotonic() <= deadline:
@@ -2302,6 +2303,8 @@ class AteEnvWorkspace(RemoteWorkspace):
                         checked_at_deadline = time.monotonic() >= deadline
                     if code == 503:
                         retry_after = _parse_retry_after(resp)
+                finally:
+                    pool.cookies.clear()
                 if time.monotonic() >= next_state_check:
                     state_timeout = _read_timeout(deadline, strict=strict)
                     if strict and state_timeout <= 0:
